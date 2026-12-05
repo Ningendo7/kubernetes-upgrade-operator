@@ -19,15 +19,13 @@ package controller
 import (
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 func TestBuildDesiredChild_HeuristicGroupFailsClosed(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ku-1", Namespace: "default"},
+		Name: "ku-1", Namespace: "default",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:      "ng-1",
@@ -49,7 +47,7 @@ func TestBuildDesiredChild_HeuristicGroupFailsClosed(t *testing.T) {
 
 func TestBuildDesiredChild_HeuristicGroupUnpausedByExplicitStrategyOverride(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ku-1", Namespace: "default"},
+		Name: "ku-1", Namespace: "default",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:      "ng-1",
@@ -76,7 +74,7 @@ func TestBuildDesiredChild_HeuristicGroupUnpausedByExplicitStrategyOverride(t *t
 
 func TestBuildDesiredChild_UnrelatedOverrideDoesNotConfirmHeuristic(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ku-1", Namespace: "default"},
+		Name: "ku-1", Namespace: "default",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:      "ng-1",
@@ -100,7 +98,7 @@ func TestBuildDesiredChild_UnrelatedOverrideDoesNotConfirmHeuristic(t *testing.T
 
 func TestBuildDesiredChild_NonHeuristicGroupNotPaused(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ku-1", Namespace: "default"},
+		Name: "ku-1", Namespace: "default",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:     "control-plane",

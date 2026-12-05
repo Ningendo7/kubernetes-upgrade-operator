@@ -9,3 +9,6 @@
 # Re-include Go module files
 !go.mod
 !go.sum
+
+# Re-include files embedded with go:embed (the build fails without them)
+!pkg/checksums/checksums.yaml

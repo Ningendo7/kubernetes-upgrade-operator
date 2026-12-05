@@ -18,10 +18,13 @@ package k8sutil
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -35,10 +38,8 @@ func cpNode(name string, ready bool) *corev1.Node {
 		status = corev1.ConditionTrue
 	}
 	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   name,
-			Labels: map[string]string{ControlPlaneLabelKey: ""},
-		},
+		Name:   name,
+		Labels: map[string]string{ControlPlaneLabelKey: ""},
 		Status: corev1.NodeStatus{
 			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status}},
 		},
@@ -59,8 +60,16 @@ func TestCheckControlPlaneHealth(t *testing.T) {
 	}{
 		{name: "no control-plane nodes (managed control plane)", nodes: nil, wantHealthy: true},
 		{name: "single node, ready", nodes: []client.Object{cpNode("cp-1", true)}, wantHealthy: true},
-		{name: "3 nodes, 2 ready - quorum met", nodes: []client.Object{cpNode("cp-1", true), cpNode("cp-2", true), cpNode("cp-3", false)}, wantHealthy: true},
-		{name: "3 nodes, 1 ready - quorum lost", nodes: []client.Object{cpNode("cp-1", true), cpNode("cp-2", false), cpNode("cp-3", false)}, wantHealthy: false},
+		{
+			name:        "3 nodes, 2 ready - quorum met",
+			nodes:       []client.Object{cpNode("cp-1", true), cpNode("cp-2", true), cpNode("cp-3", false)},
+			wantHealthy: true,
+		},
+		{
+			name:        "3 nodes, 1 ready - quorum lost",
+			nodes:       []client.Object{cpNode("cp-1", true), cpNode("cp-2", false), cpNode("cp-3", false)},
+			wantHealthy: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -99,13 +108,53 @@ func TestCheckEtcdHealthzEndpoints_MajorityHealthy(t *testing.T) {
 	healthyB := healthzServer(t, http.StatusOK)
 	unhealthy := healthzServer(t, http.StatusInternalServerError)
 
-	status := checkEtcdHealthzEndpoints(context.Background(), http.DefaultClient, []string{healthyA, healthyB, unhealthy})
+	status := checkEtcdHealthzEndpoints(
+		context.Background(),
+		http.DefaultClient,
+		map[string]string{"cp1": healthyA, "cp2": healthyB, "cp3": unhealthy},
+	)
 
 	if !status.Healthy {
 		t.Errorf("expected healthy with a 2/3 majority, got %+v", status)
 	}
 	if status.HealthyMembers != 2 || status.TotalMembers != 3 {
 		t.Errorf("got HealthyMembers=%d TotalMembers=%d, want 2 and 3", status.HealthyMembers, status.TotalMembers)
+	}
+	if fmt.Sprint(status.HealthyNodes) != "[cp1 cp2]" {
+		t.Errorf("HealthyNodes = %v, want [cp1 cp2]", status.HealthyNodes)
+	}
+}
+
+// TestEtcdQuorumStatus_ToleratesLosing: a batch may only start if the
+// healthy members outside it still form a quorum on their own.
+func TestEtcdQuorumStatus_ToleratesLosing(t *testing.T) {
+	cases := []struct {
+		name    string
+		total   int
+		healthy []string
+		batch   []string
+		want    bool
+	}{
+		{"all healthy, one node upgraded", 3, []string{"cp1", "cp2", "cp3"}, []string{"cp1"}, true},
+		{"one member down, upgrading a healthy node", 3, []string{"cp1", "cp2"}, []string{"cp1"}, false},
+		{"one member down, upgrading the unhealthy node", 3, []string{"cp1", "cp2"}, []string{"cp3"}, true},
+		{"five members, one down, one upgraded", 5, []string{"cp1", "cp2", "cp3", "cp4"}, []string{"cp1"}, true},
+		{"five members, two down, one upgraded", 5, []string{"cp1", "cp2", "cp3"}, []string{"cp1"}, false},
+		{"single member", 1, []string{"cp1"}, []string{"cp1"}, false},
+		{"no batch yet, majority healthy", 3, []string{"cp1", "cp2"}, nil, true},
+		{"nothing to check", 0, nil, []string{"cp1"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := EtcdQuorumStatus{TotalMembers: tc.total, HealthyMembers: len(tc.healthy), HealthyNodes: tc.healthy}
+			got, reason := s.ToleratesLosing(tc.batch)
+			if got != tc.want {
+				t.Fatalf("ToleratesLosing(%v) = %v (%s), want %v", tc.batch, got, reason, tc.want)
+			}
+			if !got && reason == "" {
+				t.Error("expected a reason when refusing")
+			}
+		})
 	}
 }
 
@@ -117,7 +166,11 @@ func TestCheckEtcdHealthzEndpoints_NoQuorum(t *testing.T) {
 	unhealthyA := healthzServer(t, http.StatusInternalServerError)
 	unhealthyB := healthzServer(t, http.StatusInternalServerError)
 
-	status := checkEtcdHealthzEndpoints(context.Background(), http.DefaultClient, []string{healthy, unhealthyA, unhealthyB})
+	status := checkEtcdHealthzEndpoints(
+		context.Background(),
+		http.DefaultClient,
+		map[string]string{"cp1": healthy, "cp2": unhealthyA, "cp3": unhealthyB},
+	)
 
 	if status.Healthy {
 		t.Errorf("expected unhealthy with only 1/3 reporting healthy, got %+v", status)
@@ -131,16 +184,19 @@ func TestCheckEtcdHealthzEndpoints_UnreachableCountsAsUnhealthy(t *testing.T) {
 	// Nothing listens on this address. A network error (as opposed to a
 	// non-200 response) must still count against quorum, not be silently
 	// skipped - we have zero evidence that apiserver is fine, so it must
-	// never count toward the majority. Failing open here would be exactly
-	// the kind of "good enough" gap this whole review has been about
-	// closing.
-	status := checkEtcdHealthzEndpoints(context.Background(), http.DefaultClient, []string{"http://127.0.0.1:1"})
+	// never count toward the majority. Failing open here would let an
+	// upgrade proceed on no evidence at all.
+	status := checkEtcdHealthzEndpoints(
+		context.Background(),
+		http.DefaultClient,
+		map[string]string{"cp1": "http://127.0.0.1:1", "cp2": ""},
+	)
 
 	if status.Healthy {
 		t.Errorf("expected an unreachable endpoint to count as unhealthy, got %+v", status)
 	}
-	if status.HealthyMembers != 0 || status.TotalMembers != 1 {
-		t.Errorf("got HealthyMembers=%d TotalMembers=%d, want 0 and 1", status.HealthyMembers, status.TotalMembers)
+	if status.HealthyMembers != 0 || status.TotalMembers != 2 {
+		t.Errorf("got HealthyMembers=%d TotalMembers=%d, want 0 and 2", status.HealthyMembers, status.TotalMembers)
 	}
 }
 
@@ -165,8 +221,10 @@ func TestGetRunningEtcdVersion(t *testing.T) {
 		{
 			name: "strips the Kubernetes build revision suffix and adds v prefix",
 			pods: []client.Object{&corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "etcd-master", Namespace: "kube-system", Labels: map[string]string{"component": "etcd"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.k8s.io/etcd:3.5.24-0"}}},
+				Name:      "etcd-master",
+				Namespace: "kube-system",
+				Labels:    map[string]string{"component": "etcd"},
+				Spec:      corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.k8s.io/etcd:3.5.24-0"}}},
 			}},
 			want: "v3.5.24",
 		},
@@ -178,8 +236,10 @@ func TestGetRunningEtcdVersion(t *testing.T) {
 		{
 			name: "image with no tag at all",
 			pods: []client.Object{&corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "etcd-master", Namespace: "kube-system", Labels: map[string]string{"component": "etcd"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.k8s.io/etcd"}}},
+				Name:      "etcd-master",
+				Namespace: "kube-system",
+				Labels:    map[string]string{"component": "etcd"},
+				Spec:      corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.k8s.io/etcd"}}},
 			}},
 			wantErr: true,
 		},
@@ -203,6 +263,211 @@ func TestGetRunningEtcdVersion(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// apiServerStub serves /readyz and /version the way one control-plane
+// node's API server would.
+func apiServerStub(t *testing.T, ready bool, gitVersion string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/readyz":
+			if !ready {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("ok"))
+		case "/version":
+			_, _ = w.Write([]byte(`{"major":"1","gitVersion":"` + gitVersion + `"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func TestCheckAPIServerVersions(t *testing.T) {
+	cases := []struct {
+		name      string
+		endpoints func(t *testing.T) map[string]string
+		wantOK    bool
+	}{
+		{"all at target", func(t *testing.T) map[string]string {
+			return map[string]string{
+				"cp-1": apiServerStub(t, true, "v1.31.0"),
+				"cp-2": apiServerStub(t, true, "v1.31.0"),
+			}
+		}, true},
+		{"newer than target is fine", func(t *testing.T) map[string]string {
+			return map[string]string{"cp-1": apiServerStub(t, true, "v1.31.4")}
+		}, true},
+		{"one still old", func(t *testing.T) map[string]string {
+			return map[string]string{
+				"cp-1": apiServerStub(t, true, "v1.31.0"),
+				"cp-2": apiServerStub(t, true, "v1.30.14"),
+			}
+		}, false},
+		{"at target but not ready", func(t *testing.T) map[string]string {
+			return map[string]string{"cp-1": apiServerStub(t, false, "v1.31.0")}
+		}, false},
+		{"unreachable", func(t *testing.T) map[string]string {
+			return map[string]string{"cp-1": "http://127.0.0.1:1"}
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, reason := checkAPIServerVersions(context.Background(), http.DefaultClient, tc.endpoints(t), "v1.31.0")
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v (reason %q), want %v", ok, reason, tc.wantOK)
+			}
+			if !ok && reason == "" {
+				t.Error("expected a reason when not ok")
+			}
+		})
+	}
+}
+
+func newSystemPodsClient(objs ...client.Object) client.Client {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	return fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithIndex(&corev1.Pod{}, NodeNameIndexField, PodNodeName).
+		WithObjects(objs...).
+		Build()
+}
+
+type podOpt func(*corev1.Pod)
+
+func ownedByDaemonSet(name string) podOpt {
+	return func(p *corev1.Pod) {
+		p.OwnerReferences = []metav1.OwnerReference{
+			{APIVersion: "apps/v1", Kind: "DaemonSet", Name: name, UID: "uid-ds"},
+		}
+	}
+}
+
+func mirror() podOpt {
+	return func(p *corev1.Pod) { p.Annotations = map[string]string{"kubernetes.io/config.mirror": "hash"} }
+}
+
+func waiting(reason string) podOpt {
+	return func(p *corev1.Pod) {
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}},
+		}
+	}
+}
+
+func sysPod(name, node string, ready bool, opts ...podOpt) *corev1.Pod {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	p := &corev1.Pod{
+		Name: name, Namespace: "kube-system",
+		Spec: corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
+		},
+	}
+	for _, o := range opts {
+		o(p)
+	}
+	return p
+}
+
+func daemonSet(name string, numberReady int32) *appsv1.DaemonSet {
+	return &appsv1.DaemonSet{
+		Name: name, Namespace: "kube-system",
+		Status: appsv1.DaemonSetStatus{NumberReady: numberReady},
+	}
+}
+
+func TestCheckNodeSystemPods(t *testing.T) {
+	cases := []struct {
+		name       string
+		objs       []client.Object
+		wantOK     bool
+		wantReason string
+	}{
+		{
+			name: "all system pods ready",
+			objs: []client.Object{
+				sysPod("kube-proxy-a", "n1", true, ownedByDaemonSet("kube-proxy")), daemonSet("kube-proxy", 3),
+				sysPod("kube-apiserver-n1", "n1", true, mirror()),
+			},
+			wantOK: true,
+		},
+		{
+			// The failure mode a too-new kubelet causes: the node is Ready,
+			// but no DaemonSet pod can start on it while they run elsewhere.
+			name: "DaemonSet pod stuck here but ready elsewhere",
+			objs: []client.Object{
+				sysPod(
+					"kube-proxy-a",
+					"n1",
+					false,
+					ownedByDaemonSet("kube-proxy"),
+					waiting("CreateContainerConfigError"),
+				),
+				daemonSet("kube-proxy", 2),
+			},
+			wantOK:     false,
+			wantReason: "kube-system/kube-proxy-a (CreateContainerConfigError)",
+		},
+		{
+			name: "DaemonSet broken everywhere does not block",
+			objs: []client.Object{
+				sysPod("broken-agent-a", "n1", false, ownedByDaemonSet("broken-agent")), daemonSet("broken-agent", 0),
+			},
+			wantOK: true,
+		},
+		{
+			name:       "static pod not ready",
+			objs:       []client.Object{sysPod("etcd-n1", "n1", false, mirror())},
+			wantOK:     false,
+			wantReason: "kube-system/etcd-n1",
+		},
+		{
+			name:   "ordinary workload pods are not system pods",
+			objs:   []client.Object{sysPod("web-1", "n1", false)},
+			wantOK: true,
+		},
+		{
+			name: "pods on other nodes are ignored",
+			objs: []client.Object{
+				sysPod("kube-proxy-b", "n2", false, ownedByDaemonSet("kube-proxy")), daemonSet("kube-proxy", 2),
+			},
+			wantOK: true,
+		},
+		{
+			name: "completed pods are ignored",
+			objs: []client.Object{func() client.Object {
+				p := sysPod("installer", "n1", false, mirror())
+				p.Status.Phase = corev1.PodSucceeded
+				return p
+			}()},
+			wantOK: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, reason, err := CheckNodeSystemPods(context.Background(), newSystemPodsClient(tc.objs...), "n1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v (reason %q), want %v", ok, reason, tc.wantOK)
+			}
+			if tc.wantReason != "" && !strings.Contains(reason, tc.wantReason) {
+				t.Errorf("reason %q does not mention %q", reason, tc.wantReason)
 			}
 		})
 	}

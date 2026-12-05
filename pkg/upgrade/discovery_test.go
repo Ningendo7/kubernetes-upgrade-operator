@@ -29,12 +29,10 @@ import (
 
 func node(name string, labels, annotations map[string]string, providerID string) corev1.Node {
 	return corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        name,
-			Labels:      labels,
-			Annotations: annotations,
-		},
-		Spec: corev1.NodeSpec{ProviderID: providerID},
+		Name:        name,
+		Labels:      labels,
+		Annotations: annotations,
+		Spec:        corev1.NodeSpec{ProviderID: providerID},
 	}
 }
 
@@ -78,7 +76,8 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 				if ref == nil || ref.AWSEKS == nil {
 					t.Fatalf("expected AWSEKS providerRef, got %+v", ref)
 				}
-				if ref.AWSEKS.NodeGroupName != "ng-1" || ref.AWSEKS.ClusterName != "my-cluster" || ref.AWSEKS.Region != "us-east-1" {
+				if ref.AWSEKS.NodeGroupName != "ng-1" || ref.AWSEKS.ClusterName != "my-cluster" ||
+					ref.AWSEKS.Region != "us-east-1" {
 					t.Fatalf("unexpected AWSEKS ref: %+v", ref.AWSEKS)
 				}
 			},
@@ -107,7 +106,8 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 			wantGroup:     "pool-1",
 			wantHeuristic: false,
 			checkRef: func(t *testing.T, ref *upgradev1alpha1.ProviderRef) {
-				if ref == nil || ref.LinodeLKE == nil || ref.LinodeLKE.PoolID != "pool-1" || ref.LinodeLKE.ClusterID != "12345" {
+				if ref == nil || ref.LinodeLKE == nil || ref.LinodeLKE.PoolID != "pool-1" ||
+					ref.LinodeLKE.ClusterID != "12345" {
 					t.Fatalf("unexpected LinodeLKE ref: %+v", ref)
 				}
 			},
@@ -220,15 +220,14 @@ func TestDiscoverGroups_ScopeFiltersNodes(t *testing.T) {
 
 func nodeWithVersion(name, kubeletVersion string) corev1.Node {
 	return corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Name: name,
 		Status: corev1.NodeStatus{
 			NodeInfo: corev1.NodeSystemInfo{KubeletVersion: kubeletVersion},
 		},
 	}
 }
 
-// TestGroupCurrentVersion covers the bug found via real-cluster testing:
-// a group's own current version must come from its actual member nodes,
+// TestGroupCurrentVersion: a group's own current version must come from its actual member nodes,
 // not the apiserver's version - a group that started behind the rest of
 // the cluster (e.g. a previous upgrade paused partway through) has its
 // own, different current version.

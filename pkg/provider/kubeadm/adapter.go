@@ -20,10 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -54,9 +57,22 @@ func (a *Adapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
 	return s == upgradev1alpha1.StrategyInPlace
 }
 
+// StagesControlPlane: a kubeadm control-plane kubelet reaches the API
+// servers through the control-plane endpoint (usually a load balancer), so
+// it can talk to any of them. Upgrading one node completely (components
+// and kubelet) before the next would leave a new kubelet talking to old
+// API servers, which the version skew policy forbids and which breaks in
+// practice: a newer kubelet can send requests an older API server rejects,
+// and then cannot start any pod on its node. So every node's components
+// are upgraded first, then the kubelets.
+func (a *Adapter) StagesControlPlane() bool { return true }
+
 // Precheck gates on control-plane health before touching any node in the
 // group - both when this group *is* the control plane (the per-CP-node
-// quorum/health gate) and defensively for worker groups too.
+// quorum/health gate) and defensively for worker groups too. For a
+// control-plane group it runs before each batch is dispatched, and the
+// etcd checks require that quorum survives taking that batch's members
+// down, not merely that a majority is healthy right now.
 func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
 	health, err := k8sutil.CheckControlPlaneHealth(ctx, uc.Client)
 	if err != nil {
@@ -94,6 +110,10 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 		if !apiserverQuorum.Healthy {
 			return false, apiserverQuorum.Reason, nil
 		}
+		batch := activeBatchNames(uc.Group)
+		if ok, reason := apiserverQuorum.ToleratesLosing(batch); !ok {
+			return false, "apiserver etcd checks: " + reason, nil
+		}
 
 		etcdVersion, err := k8sutil.GetRunningEtcdVersion(ctx, uc.Client)
 		if err != nil {
@@ -110,18 +130,151 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 		if !etcdctlQuorum.Healthy {
 			return false, etcdctlQuorum.Reason, nil
 		}
+		if ok, reason := etcdctlQuorum.ToleratesLosing(batch); !ok {
+			return false, "etcdctl checks: " + reason, nil
+		}
 	}
 
 	return true, "", nil
 }
 
-// BeginBatch creates one executor Job per node in the batch. At most one
-// node across the whole group's upgrade of this hop ever runs "kubeadm
-// upgrade apply" - the first control-plane node, determined by checking
-// whether any node has already completed this exact target version.
+// Preflight runs the target kubeadm's own preflight checks on every node
+// of the group still below the target, one Job per node, all at once (see
+// buildPreflightJob). A check kubeadm makes fatal for "upgrade node" but
+// only a warning for "upgrade apply" would otherwise pass on the first
+// control-plane node and stop the second, leaving the control plane split
+// across versions. The node that will run "upgrade apply" is checked with
+// apply's checks, the rest with "upgrade node"'s.
+//
+// Finished Jobs are left in place: they are the record of each node's
+// verdict, so asking again gives the same answer without rerunning
+// anything. That matters because the caller waits for every group, and a
+// group that cleared its Jobs on reaching its own verdict would start over
+// on the next pass while another group was still running. Their TTL
+// removes them, as does Abandon; a failed one stays readable until then. A
+// later upgrade replaces them, since a Job made for another group says
+// nothing about this one.
+func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
+	if uc.Group == nil {
+		return true, "", nil
+	}
+	nodes, err := nodesBelowTarget(ctx, uc)
+	if err != nil {
+		return false, "", err
+	}
+	// BeginBatch gives "apply" to the first node it dispatches, which is the
+	// first node in spec order still below the target.
+	applyNode := ""
+	if uc.Group.Spec.Role == upgradev1alpha1.RoleControlPlane && len(nodes) > 0 &&
+		isFirstControlPlaneUpgrade(uc.Group, uc.TargetVersion) {
+		applyNode = nodes[0].Name
+	}
+	owner := groupUID(uc.Group)
+
+	pending := 0
+	var finished []batchv1.Job
+	for i := range nodes {
+		node := &nodes[i]
+		var job batchv1.Job
+		key := client.ObjectKey{Namespace: ExecutorNamespace, Name: preflightJobName(node.Name, uc.TargetVersion)}
+		getErr := uc.Reader().Get(ctx, key, &job)
+		switch {
+		case apierrors.IsNotFound(getErr):
+			sums, sumErr := pinnedSumsFor(uc.TargetVersion, *node)
+			if sumErr != nil {
+				// The upgrade itself would refuse this node for the same
+				// reason, so it is a preflight failure, not an error to retry.
+				return true, sumErr.Error(), nil //nolint:nilerr // a refusal is the verdict, not a retryable error
+			}
+			mode := "node"
+			if node.Name == applyNode {
+				mode = "apply"
+			}
+			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums.kubeadm)
+			if owner != "" {
+				newJob.Labels[groupUIDLabel] = owner
+			}
+			if createErr := uc.Client.Create(ctx, newJob); createErr != nil && !apierrors.IsAlreadyExists(createErr) {
+				return false, "", fmt.Errorf("creating preflight job for node %q: %w", node.Name, createErr)
+			}
+			pending++
+			continue
+		case getErr != nil:
+			return false, "", fmt.Errorf("getting preflight job for node %q: %w", node.Name, getErr)
+		}
+
+		// A preflight Job changes nothing, so one made for another group can
+		// be deleted even while it runs, and this group's created next pass.
+		if owner != "" && job.Labels[groupUIDLabel] != owner {
+			uid := job.UID
+			if delErr := uc.Client.Delete(ctx, &job, client.Preconditions{UID: &uid},
+				client.PropagationPolicy(metav1.DeletePropagationBackground)); delErr != nil && !apierrors.IsNotFound(delErr) {
+				return false, "", fmt.Errorf("deleting preflight job %s left by another upgrade: %w", job.Name, delErr)
+			}
+			pending++
+			continue
+		}
+		if jobConditionState(&job) == jobRunning {
+			pending++
+			continue
+		}
+		finished = append(finished, job)
+	}
+	if pending > 0 {
+		return false, "", nil
+	}
+
+	var failures []string
+	for i := range finished {
+		job := &finished[i]
+		if jobConditionState(job) == jobComplete {
+			continue
+		}
+		detail := jobFailureDetail(ctx, uc.Client, job)
+		if detail == "" {
+			detail = fmt.Sprintf("preflight job %s failed", job.Name)
+		}
+		failures = append(failures, fmt.Sprintf("node %s: %s", job.Labels[nodeNameLabel], detail))
+	}
+	return true, strings.Join(failures, "; "), nil
+}
+
+// nodesBelowTarget returns the group's nodes, in spec order, whose kubelet
+// is still below the target. Nodes already there are skipped by the
+// upgrade too (see skipNodesAtTarget in the controller), and a node that
+// no longer exists has nothing to check.
+func nodesBelowTarget(ctx context.Context, uc provider.UpgradeContext) ([]corev1.Node, error) {
+	nodes := make([]corev1.Node, 0, len(uc.Group.Spec.Nodes))
+	for _, name := range uc.Group.Spec.Nodes {
+		var node corev1.Node
+		if err := uc.Client.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("getting node %q: %w", name, err)
+		}
+		// An unparsable version is checked anyway, as the upgrade would
+		// try it.
+		cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, uc.TargetVersion)
+		if err == nil && cmp >= 0 {
+			continue
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes, nil
+}
+
+// BeginBatch creates one executor Job per node in the batch, doing the
+// steps for the group's stage (see stepsFor). At most one node across the
+// whole group's upgrade of this hop ever runs "kubeadm upgrade apply" -
+// the first control-plane node, determined by checking whether any node
+// has already completed this exact target version. The kubelet stage runs
+// no kubeadm at all, so it never claims "apply".
 func (a *Adapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) error {
+	stage := stageOf(uc.Group)
 	isControlPlane := uc.Group != nil && uc.Group.Spec.Role == upgradev1alpha1.RoleControlPlane
-	applyAvailable := isControlPlane && isFirstControlPlaneUpgrade(uc.Group, uc.TargetVersion)
+	applyAvailable := isControlPlane && stage != upgradev1alpha1.StageKubelet &&
+		isFirstControlPlaneUpgrade(uc.Group, uc.TargetVersion)
 
 	var errs []error
 	for _, node := range batch {
@@ -134,15 +287,117 @@ func (a *Adapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, ba
 			continue
 		}
 
-		job := buildUpgradeJob(node.Name, uc.TargetVersion, useApply, sums)
-		if err := uc.Client.Create(ctx, job); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				continue // already started this pass or a prior one; idempotent
-			}
-			errs = append(errs, fmt.Errorf("creating upgrade job for node %q: %w", node.Name, err))
+		job := buildUpgradeJob(node.Name, uc.TargetVersion, stage, stepsFor(stage, useApply), sums)
+		if owner := groupUID(uc.Group); owner != "" {
+			job.Labels[groupUIDLabel] = owner
+		}
+		if err := createOrClaimJob(ctx, uc, job); err != nil {
+			errs = append(errs, fmt.Errorf("creating upgrade job for node %q: %w", job.Labels[nodeNameLabel], err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// createOrClaimJob creates job, or settles what to do with an existing Job
+// of the same name:
+//   - created by this group (an earlier pass): nothing to do.
+//   - still running for another group, e.g. one deleted mid-upgrade: adopt
+//     it. It is doing this same step on this node, and starting a second
+//     kubeadm or package install on the host alongside it would be unsafe.
+//   - finished for another group: its result says nothing about this
+//     upgrade, so delete it and start a fresh one.
+func createOrClaimJob(ctx context.Context, uc provider.UpgradeContext, job *batchv1.Job) error {
+	err := uc.Client.Create(ctx, job)
+	if err == nil || !apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	var existing batchv1.Job
+	if err := uc.Reader().Get(ctx, client.ObjectKeyFromObject(job), &existing); err != nil {
+		return fmt.Errorf("reading existing job %s: %w", job.Name, err)
+	}
+	owner := job.Labels[groupUIDLabel]
+	if owner == "" || existing.Labels[groupUIDLabel] == owner {
+		return nil
+	}
+	if jobConditionState(&existing) == jobRunning {
+		uc.Log.Info(
+			"Adopting running upgrade Job left by another upgrade",
+			"job",
+			existing.Name,
+			"previousGroupUID",
+			existing.Labels[groupUIDLabel],
+		)
+		patch := client.MergeFrom(existing.DeepCopy())
+		if existing.Labels == nil {
+			existing.Labels = map[string]string{}
+		}
+		existing.Labels[groupUIDLabel] = owner
+		return uc.Client.Patch(ctx, &existing, patch)
+	}
+	uc.Log.Info(
+		"Replacing finished upgrade Job left by another upgrade",
+		"job",
+		existing.Name,
+		"previousGroupUID",
+		existing.Labels[groupUIDLabel],
+	)
+	uid := existing.UID
+	if err := uc.Client.Delete(ctx, &existing,
+		client.Preconditions{UID: &uid},
+		client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting finished job %s left by another upgrade: %w", existing.Name, err)
+	}
+	return uc.Client.Create(ctx, job)
+}
+
+// Abandon deletes the group's executor Jobs that can no longer do useful
+// work for it: finished ones, and ones whose node is NotReady or gone. A
+// Job on a dead node would otherwise rerun the upgrade when the node
+// returns, on a node the deleted group has already uncordoned and no one
+// is watching. A Job still running on a Ready node is left to finish,
+// since killing kubeadm or a package install halfway can leave the host
+// broken; an upgrade created again for the node adopts it.
+func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error {
+	owner := groupUID(uc.Group)
+	if owner == "" {
+		return nil
+	}
+	var jobs batchv1.JobList
+	if err := uc.Client.List(ctx, &jobs,
+		client.InNamespace(ExecutorNamespace), client.MatchingLabels{groupUIDLabel: owner}); err != nil {
+		return fmt.Errorf("listing executor jobs of the deleted group: %w", err)
+	}
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		// A preflight Job changes nothing on its node, so stopping it
+		// halfway is safe. Left running, it keeps downloading and checking
+		// for an upgrade that no longer exists.
+		preflight := job.Name == preflightJobName(job.Labels[nodeNameLabel], job.Labels[targetVerLabel])
+		if !preflight && jobConditionState(job) == jobRunning {
+			var node corev1.Node
+			err := uc.Client.Get(ctx, client.ObjectKey{Name: job.Labels[nodeNameLabel]}, &node)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return fmt.Errorf("getting node of job %s: %w", job.Name, err)
+			}
+			if err == nil && k8sutil.IsNodeReady(&node) {
+				uc.Log.Info("Leaving upgrade Job running on a Ready node to finish", "job", job.Name, "node", node.Name)
+				continue
+			}
+		}
+		if err := uc.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil &&
+			!apierrors.IsNotFound(err) {
+			return fmt.Errorf("deleting executor job %s: %w", job.Name, err)
+		}
+		uc.Log.Info("Deleted executor Job of the deleted group", "job", job.Name)
+	}
+	return nil
+}
+
+func groupUID(group *upgradev1alpha1.NodeGroupUpgrade) string {
+	if group == nil {
+		return ""
+	}
+	return string(group.UID)
 }
 
 // pinnedSumsFor resolves the pinned kubeadm/kubelet checksums for the
@@ -162,6 +417,13 @@ func pinnedSumsFor(targetVersion string, node corev1.Node) (pinnedChecksums, err
 	return pinnedChecksums{kubeadm: set.Kubeadm, kubeletDeb: set.KubeletDeb}, nil
 }
 
+func stageOf(group *upgradev1alpha1.NodeGroupUpgrade) upgradev1alpha1.UpgradeStage {
+	if group == nil {
+		return ""
+	}
+	return group.Status.Stage
+}
+
 func isFirstControlPlaneUpgrade(group *upgradev1alpha1.NodeGroupUpgrade, targetVersion string) bool {
 	for _, np := range group.Status.NodeProgress {
 		if np.ToVersion == targetVersion && np.CompletedAt != nil {
@@ -171,19 +433,24 @@ func isFirstControlPlaneUpgrade(group *upgradev1alpha1.NodeGroupUpgrade, targetV
 	return true
 }
 
-// PollBatch looks up each node's executor Job and maps its condition to a
-// NodeResult. A missing Job is treated as a failure: BeginBatch should
+// PollBatch looks up each node's executor Job, read from the API server
+// rather than the cache so a Job BeginBatch just created or replaced is
+// seen as it is now, and maps its condition to a NodeResult. A missing Job is treated as a failure: BeginBatch should
 // always have created one, so its absence means something deleted it out
 // from under us.
-func (a *Adapter) PollBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) ([]provider.NodeResult, error) {
+func (a *Adapter) PollBatch(
+	ctx context.Context,
+	uc provider.UpgradeContext,
+	batch []corev1.Node,
+) ([]provider.NodeResult, error) {
 	results := make([]provider.NodeResult, 0, len(batch))
 	for _, node := range batch {
 		var job batchv1.Job
 		key := client.ObjectKey{
 			Namespace: ExecutorNamespace,
-			Name:      jobNameFor(node.Name, uc.TargetVersion),
+			Name:      jobNameFor(node.Name, uc.TargetVersion, stageOf(uc.Group)),
 		}
-		if err := uc.Client.Get(ctx, key, &job); err != nil {
+		if err := uc.Reader().Get(ctx, key, &job); err != nil {
 			if apierrors.IsNotFound(err) {
 				results = append(results, provider.NodeResult{
 					NodeName: node.Name,
@@ -194,9 +461,166 @@ func (a *Adapter) PollBatch(ctx context.Context, uc provider.UpgradeContext, bat
 			}
 			return nil, fmt.Errorf("getting upgrade job for node %q: %w", node.Name, err)
 		}
-		results = append(results, jobResult(node.Name, &job))
+		// BeginBatch always leaves this group owning the Job, so a Job
+		// owned by another group means something replaced it since.
+		// Unlabelled Jobs predate ownership labels and are accepted.
+		if owner, ok := job.Labels[groupUIDLabel]; ok && groupUID(uc.Group) != "" && owner != groupUID(uc.Group) {
+			results = append(results, provider.NodeResult{
+				NodeName: node.Name,
+				Phase:    provider.NodePhaseFailed,
+				Error: fmt.Errorf(
+					"upgrade job %s for node %q belongs to another upgrade (group UID %s)",
+					job.Name,
+					node.Name,
+					owner,
+				),
+			})
+			continue
+		}
+		result := jobResult(node.Name, &job)
+		if result.Phase == provider.NodePhaseInProgress {
+			releaseStrandedPods(ctx, uc, &job, &node, time.Now())
+		}
+		if result.Phase == provider.NodePhaseFailed {
+			if detail := jobFailureDetail(ctx, uc.Client, &job); detail != "" {
+				result.Error = fmt.Errorf("%w: %s", result.Error, detail)
+			}
+		}
+		results = append(results, result)
 	}
 	return results, nil
+}
+
+// strandedPodGrace is how long a Job pod may stay unstarted after its node
+// became Ready again before it counts as stranded. A healthy pod on a Ready
+// node with its image already present starts within seconds.
+const strandedPodGrace = 2 * time.Minute
+
+// releaseStrandedPods deletes Job pods stranded by a node restart, so the
+// Job controller replaces them (within the Job's backoffLimit) and the
+// upgrade runs again. When a node reboots while an upgrade pod is running,
+// the pod's container dies with it, and on return the kubelet can leave a
+// restartPolicy Never pod Pending indefinitely, never restarting or
+// failing it. The Job then stays active until activeDeadlineSeconds and
+// the node fails, although rerunning the idempotent upgrade would have
+// succeeded. Best-effort: errors leave the Job to its deadline.
+func releaseStrandedPods(
+	ctx context.Context,
+	uc provider.UpgradeContext,
+	job *batchv1.Job,
+	node *corev1.Node,
+	now time.Time,
+) {
+	var pods corev1.PodList
+	if err := uc.Client.List(ctx, &pods,
+		client.InNamespace(job.Namespace), client.MatchingLabels{"job-name": job.Name}); err != nil {
+		return
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !strandedByNodeRestart(pod, node, now) {
+			continue
+		}
+		uc.Log.Info("Deleting upgrade pod stranded by a node restart so the Job retries it",
+			"pod", pod.Name, "node", node.Name, "podStarted", pod.Status.StartTime.Time)
+		_ = uc.Client.Delete(ctx, pod)
+	}
+}
+
+// strandedByNodeRestart reports whether pod started before node last became
+// Ready, still has no running or finished container, and has stayed that
+// way for strandedPodGrace since the node came back.
+func strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now time.Time) bool {
+	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending || pod.Status.StartTime == nil {
+		return false
+	}
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Running != nil || cs.State.Terminated != nil {
+			return false
+		}
+	}
+	var readySince time.Time
+	for _, cond := range node.Status.Conditions {
+		if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+			readySince = cond.LastTransitionTime.Time
+		}
+	}
+	if readySince.IsZero() || !readySince.After(pod.Status.StartTime.Time) {
+		return false
+	}
+	return now.Sub(readySince) > strandedPodGrace
+}
+
+// jobFailureDetail returns the line of a failed Job's output that best
+// explains the failure, taken from its most recently terminated pod's
+// termination message. Without it the group's status says only that the
+// Job hit its backoff limit, and the actual cause (a kubeadm preflight
+// refusal, a checksum mismatch) is only in pod logs that may already be
+// gone. Best-effort: an empty string means nothing useful was found.
+func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) string {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods,
+		client.InNamespace(job.Namespace), client.MatchingLabels{"job-name": job.Name}); err != nil {
+		return ""
+	}
+	var latest *corev1.ContainerStateTerminated
+	for i := range pods.Items {
+		for _, cs := range pods.Items[i].Status.ContainerStatuses {
+			t := cs.State.Terminated
+			if t == nil || t.ExitCode == 0 || t.Message == "" {
+				continue
+			}
+			if latest == nil || t.FinishedAt.After(latest.FinishedAt.Time) {
+				latest = t
+			}
+		}
+	}
+	if latest == nil {
+		return ""
+	}
+	return explainingLine(latest.Message)
+}
+
+// explainingLine picks the line of a failed Job's output that says why it
+// failed: kubeadm's [ERROR ...] preflight lines, joined, when there are
+// any; otherwise its FATAL line; otherwise the last line, which is where
+// the executor script and most tools report why they stopped. kubeadm
+// follows the real error with hints about ignoring preflight errors or
+// getting a stack trace, so the last line alone would hide it.
+func explainingLine(output string) string {
+	var errs []string
+	fatal, last := "", ""
+	for line := range strings.SplitSeq(output, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "" || isKubeadmHint(line):
+		case strings.HasPrefix(line, "[ERROR"):
+			errs = append(errs, line)
+		case strings.Contains(line, "FATAL"):
+			fatal = line
+		default:
+			last = line
+		}
+	}
+	pick := last
+	switch {
+	case len(errs) > 0:
+		pick = strings.Join(errs, "; ")
+	case fatal != "":
+		pick = fatal
+	}
+	const maxLen = 300
+	if len(pick) > maxLen {
+		pick = pick[:maxLen] + "..."
+	}
+	return pick
+}
+
+// isKubeadmHint reports whether a line is advice kubeadm prints after an
+// error rather than the error itself.
+func isKubeadmHint(line string) bool {
+	return strings.HasPrefix(line, "To see the stack trace") ||
+		strings.Contains(line, "--ignore-preflight-errors")
 }
 
 func jobResult(nodeName string, job *batchv1.Job) provider.NodeResult {
@@ -214,8 +638,11 @@ func jobResult(nodeName string, job *batchv1.Job) provider.NodeResult {
 			return provider.NodeResult{
 				NodeName: nodeName,
 				Phase:    provider.NodePhaseFailed,
-				Error:    fmt.Errorf("upgrade job failed for node %q failed: %s", nodeName, cond.Message),
+				Error:    fmt.Errorf("upgrade job for node %q failed: %s", nodeName, cond.Message),
 			}
+		default:
+			// Suspended, FailureTarget and SuccessCriteriaMet come before the
+			// terminal Complete or Failed condition; keep waiting for it.
 		}
 	}
 	return provider.NodeResult{
@@ -226,11 +653,49 @@ func jobResult(nodeName string, job *batchv1.Job) provider.NodeResult {
 
 // Verify re-checks control-plane health after a batch completes, on top of
 // the generic node-ready/version checks the NodeGroupUpgrade controller
-// already performs via pkg/k8sutil.
+// already performs via pkg/k8sutil. After the components stage, the
+// kubelet still runs the old version, so the controller's version check
+// says nothing; instead each batch node's own API server must be ready
+// and serving the target version.
 func (a *Adapter) Verify(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
 	health, err := k8sutil.CheckControlPlaneHealth(ctx, uc.Client)
 	if err != nil {
 		return false, "", err
 	}
-	return health.Healthy, health.Reason, nil
+	if !health.Healthy {
+		return false, health.Reason, nil
+	}
+	if stageOf(uc.Group) != upgradev1alpha1.StageControlPlaneComponents {
+		return true, "", nil
+	}
+
+	if uc.RestConfig == nil {
+		return false, "", fmt.Errorf(
+			"cannot verify the upgraded API servers: no RestConfig configured for the kubeadm adapter",
+		)
+	}
+	var batch []corev1.Node
+	for _, name := range activeBatchNames(uc.Group) {
+		var node corev1.Node
+		if err := uc.Client.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+			return false, "", fmt.Errorf("getting node %q: %w", name, err)
+		}
+		batch = append(batch, node)
+	}
+	return k8sutil.CheckAPIServersAtVersion(ctx, uc.RestConfig, batch, uc.TargetVersion)
+}
+
+// activeBatchNames names the nodes of the group's current batch: started
+// and not yet completed.
+func activeBatchNames(group *upgradev1alpha1.NodeGroupUpgrade) []string {
+	if group == nil {
+		return nil
+	}
+	var names []string
+	for _, np := range group.Status.NodeProgress {
+		if np.StartedAt != nil && np.CompletedAt == nil {
+			names = append(names, np.Name)
+		}
+	}
+	return names
 }

@@ -18,7 +18,7 @@ package upgrade
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -79,10 +79,10 @@ func DiscoverGroups(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([
 
 	result := make([]DiscoveredGroup, 0, len(groups))
 	for _, g := range groups {
-		sort.Strings(g.Nodes)
+		slices.Sort(g.Nodes)
 		result = append(result, *g)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	slices.SortFunc(result, func(a, b DiscoveredGroup) int { return strings.Compare(a.Name, b.Name) })
 	return result, nil
 }
 

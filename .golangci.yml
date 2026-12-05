@@ -4,6 +4,7 @@ run:
 linters:
   default: none
   enable:
+    # Kubebuilder scaffold defaults.
     - copyloopvar
     - depguard
     - dupl
@@ -14,8 +15,9 @@ linters:
     - govet
     - ineffassign
     - lll
-    - modernize
+    - logcheck
     - misspell
+    - modernize
     - nakedret
     - prealloc
     - revive
@@ -23,18 +25,68 @@ linters:
     - unconvert
     - unparam
     - unused
-    - logcheck
+    # Added for an operator that drives host-level changes from a state machine.
+    - bodyclose # HTTP response bodies from the API server health checks must be closed
+    - durationcheck # catches duration * duration mistakes in timeouts
+    - errorlint # wrapped errors must be inspected with errors.Is/As, or IsNotFound checks silently miss
+    - exhaustive # every phase/stage/enum switch must handle every value or say why not
+    - forcetypeassert # an unchecked type assertion panics the manager
+    - gocritic
+    - gosec
+    - kubeapilinter
+    - nilerr # returning nil after checking err != nil hides failures
+    - noctx # outbound HTTP must carry the reconcile context so it can be cancelled
+    - nolintlint # every nolint must name its linter and stay needed
+    - usestdlibvars
+    - wastedassign
   settings:
     custom:
       logcheck:
         type: "module"
         description: Checks Go logging calls for Kubernetes logging conventions.
+      kubeapilinter:
+        type: "module"
+        description: Lints the CRD types against the Kubernetes API conventions.
+        settings:
+          linters:
+            disable:
+              # phase is the one-word summary kubectl get prints; conditions
+              # already carry the detail alongside it.
+              - nophase
+              # Optional fields here mean the same unset or zero (false, 0,
+              # ""), so pointers would only add nil checks. A field whose
+              # default differs from its zero value must still be a pointer,
+              # or the zero value cannot be set (see DrainPolicy).
+              - optionalfields
+          lintersConfig:
+            # Custom resources do not support strategic merge patch or
+            # protobuf, so those tags would only mislead.
+            conditions:
+              useProtobuf: Forbid
+              usePatchStrategy: Forbid
     depguard:
       rules:
         forbid-sort-pkg:
           deny:
             - pkg: sort
               desc: Should be replaced with slices package
+    exhaustive:
+      # A default case counts as handling the remaining values, so a switch
+      # only needs to list the values it treats specially.
+      default-signifies-exhaustive: true
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # struct layout for memory, not correctness
+        - shadow # err shadowing is idiomatic and reviewed by errcheck/nilerr
+    gosec:
+      excludes:
+        # Integer conversions here are node counts and version components,
+        # nowhere near the limits of the narrower type.
+        - G115
+    nolintlint:
+      require-specific: true
+      require-explanation: false
     revive:
       rules:
         - name: comment-spacings
@@ -53,6 +105,22 @@ linters:
           - dupl
           - lll
         path: internal/*
+      # Repeated literals in tests are fixtures, not magic values, and test
+      # code runs only on a developer's machine or in CI.
+      - linters:
+          - goconst
+          - dupl
+          - gosec
+        path: (_test\.go|^test/)
+      # Node membership changes mid-upgrade are written but not yet called
+      # from Reconcile. Remove this once they are wired in.
+      - linters:
+          - unused
+        path: internal/controller/nodegroupupgrade_membership\.go
+      # kube-api-linter only applies to CRD types.
+      - linters:
+          - kubeapilinter
+        path-except: ^api/
     paths:
       - third_party$
       - builtin$

@@ -39,6 +39,20 @@ type UpgradeContext struct {
 	// address (e.g. a control-plane node's own apiserver instance,
 	// bypassing any load balancer) - see pkg/provider/kubeadm's Precheck.
 	RestConfig *rest.Config
+
+	// APIReader reads straight from the API server, bypassing the
+	// informer cache. An adapter that creates or replaces an object and
+	// reads it back in the same reconcile uses it, so it never acts on a
+	// stale or not-yet-seen copy. Nil means use Client.
+	APIReader client.Reader
+}
+
+// Reader returns APIReader, or Client when it is not set.
+func (uc UpgradeContext) Reader() client.Reader {
+	if uc.APIReader != nil {
+		return uc.APIReader
+	}
+	return uc.Client
 }
 
 // NodePhase is a single node's progress within an adapter's batch
@@ -89,4 +103,61 @@ type Adapter interface {
 	// the group as a whole, beyond the generic node-ready/version checks
 	// the controller already performs via pkg/k8sutil.
 	Verify(ctx context.Context, uc UpgradeContext) (verified bool, reason string, err error)
+}
+
+// StagedControlPlane is implemented by adapters that upgrade a
+// control-plane group in two passes (see upgradev1alpha1.UpgradeStage):
+// first the control-plane components on every node, then each node's
+// kubelet. Their BeginBatch, PollBatch and Verify act on the stage in
+// uc.Group.Status.Stage.
+type StagedControlPlane interface {
+	StagesControlPlane() bool
+}
+
+// StagesControlPlane reports whether adapter a upgrades control-plane
+// groups in two passes.
+func StagesControlPlane(a Adapter) bool {
+	s, ok := a.(StagedControlPlane)
+	return ok && s.StagesControlPlane()
+}
+
+// Preflighter is implemented by adapters that can check, before the
+// upgrade touches any node, that every node of a group will accept it.
+// Precheck answers "may the next batch start now" and runs batch by batch,
+// so a node that is going to refuse the upgrade is otherwise only found
+// when its turn comes, possibly after other nodes have already changed.
+//
+// Preflight is called repeatedly until done. done is false while checks
+// are still running. Once done, an empty failure means every node passed;
+// otherwise failure says which nodes would refuse and why. Preflight must
+// not change any node.
+type Preflighter interface {
+	Preflight(ctx context.Context, uc UpgradeContext) (done bool, failure string, err error)
+}
+
+// Preflight calls a's Preflight if it has one. An adapter without one has
+// nothing to check, which counts as passing.
+func Preflight(ctx context.Context, a Adapter, uc UpgradeContext) (done bool, failure string, err error) {
+	if p, ok := a.(Preflighter); ok {
+		return p.Preflight(ctx, uc)
+	}
+	return true, "", nil
+}
+
+// Abandoner is implemented by adapters that leave resources behind for a
+// group, such as executor Jobs, that must not outlive it. Abandon runs
+// when the group is deleted. It must stop work that can no longer finish
+// or that nobody is waiting for, without interrupting work still running
+// on a live node: killing a host upgrade halfway is worse than letting it
+// complete.
+type Abandoner interface {
+	Abandon(ctx context.Context, uc UpgradeContext) error
+}
+
+// Abandon calls a's Abandon if it has one.
+func Abandon(ctx context.Context, a Adapter, uc UpgradeContext) error {
+	if ab, ok := a.(Abandoner); ok {
+		return ab.Abandon(ctx, uc)
+	}
+	return nil
 }

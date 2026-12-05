@@ -20,17 +20,25 @@ import (
 	"fmt"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/checksums"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 )
+
+// MaxMinorHops caps how many minor versions one KubernetesUpgrade may
+// cross. A target this far ahead of the cluster is almost certainly a
+// typo, and each hop is a full control-plane and fleet upgrade.
+const MaxMinorHops = 5
 
 // ComputeStepPlan breaks an upgrade from current to target into a sequence
 // of single-minor-version hops, since Kubernetes only supports upgrading
 // one minor version at a time. A nil, nil result means current already
-// equals target. Downgrades are rejected unless allowDowngrade is true, in
-// which case a single direct hop to target is returned (Kubernetes has no
-// supported "downgrade one minor at a time" path, so we don't simulate one).
-func ComputeStepPlan(current, target string, allowDowngrade bool,
-) ([]upgradev1alpha1.UpgradeStep, error) {
+// equals target.
+//
+// A target lower than current is always an error. Node groups are only
+// ever moved to a newer version (see NextGroupTarget), so a downgrade plan
+// would walk every group, drain nodes, change none of them, and still end
+// with the upgrade reported complete.
+func ComputeStepPlan(current, target string) ([]upgradev1alpha1.UpgradeStep, error) {
 	cmp, err := k8sutil.CompareVersions(current, target)
 	if err != nil {
 		return nil, err
@@ -41,17 +49,27 @@ func ComputeStepPlan(current, target string, allowDowngrade bool,
 	}
 
 	if cmp > 0 {
-		if !allowDowngrade {
-			return nil, fmt.Errorf("target version %q is lower than current version %q; set spec.safety.allowDowngrade to permit this", target, current)
-		}
-		return []upgradev1alpha1.UpgradeStep{
-			{FromVersion: current, ToVersion: target},
-		}, nil
+		return nil, fmt.Errorf(
+			"target version %q is lower than current version %q; downgrades are not supported",
+			target,
+			current,
+		)
 	}
 
 	diff, err := k8sutil.MinorDiff(current, target)
 	if err != nil {
 		return nil, err
+	}
+
+	if diff > MaxMinorHops {
+		return nil, fmt.Errorf(
+			"target version %q is %d minor versions ahead of current version %q; "+
+				"at most %d are allowed in one upgrade, which usually means a typo",
+			target,
+			diff,
+			current,
+			MaxMinorHops,
+		)
 	}
 
 	if diff == 0 {
@@ -78,7 +96,7 @@ func ComputeStepPlan(current, target string, allowDowngrade bool,
 			// any patch/prerelease detail the caller actually asked for.
 			to = target
 		} else {
-			to = fmt.Sprintf("v%d.%d.0", major, minor+i)
+			to = waypoint(uint64(major), uint64(minor+i))
 		}
 		steps = append(steps, upgradev1alpha1.UpgradeStep{
 			FromVersion: from,
@@ -132,5 +150,18 @@ func NextGroupTarget(groupCurrent, hopTarget string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("v%d.%d.0", cv.Major(), cv.Minor()+1), nil
+	return waypoint(cv.Major(), cv.Minor()+1), nil
+}
+
+// waypoint picks the version an intermediate, one-minor hop lands on: the
+// newest pinned patch of that minor, falling back to its .0 release when
+// none is pinned (providers that need no pins, or a minor not yet added).
+// A .0 release is usually the least stable patch of its minor, and is
+// often older than the patch a cluster is upgrading from - v1.31.0 was
+// released before v1.30.14 - so it carries fixes the cluster already had.
+func waypoint(major, minor uint64) string {
+	if v, ok := checksums.LatestPinnedPatch(major, minor); ok {
+		return v
+	}
+	return fmt.Sprintf("v%d.%d.0", major, minor)
 }

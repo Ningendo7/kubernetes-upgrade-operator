@@ -24,33 +24,67 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// Cordon marks a node unschedulable, preventing new pods from being
-// scheduled onto it. It is a no-op if the node is already cordoned.
-func Cordon(ctx context.Context, c client.Client, nodeName string) error {
-	return setUnschedulable(ctx, c, nodeName, true)
-}
+// CordonedByAnnotation names the upgrade that cordoned a node. The
+// operator only ever uncordons nodes carrying its own name here, so a node
+// someone cordoned for their own reasons (a disk replacement, an
+// investigation) stays cordoned after it is upgraded, and deleting an
+// upgrade can find and release exactly the nodes it took out of service.
+const CordonedByAnnotation = "upgrade.k8s-upgrade-operator/cordoned-by"
 
-// Uncordon marks a node schedulable again. It is a no-op if the node is
-// already schedulable.
-func Uncordon(ctx context.Context, c client.Client, nodeName string) error {
-	return setUnschedulable(ctx, c, nodeName, false)
-}
-
-func setUnschedulable(ctx context.Context, c client.Client, nodeName string, unschedulable bool) error {
+// Cordon marks a node unschedulable on behalf of owner. When this call is
+// what cordons the node, owner is recorded in CordonedByAnnotation in the
+// same patch. A node that is already cordoned is left as it is, without
+// taking ownership of someone else's cordon.
+func Cordon(ctx context.Context, c client.Client, nodeName, owner string) error {
 	var node corev1.Node
 	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
 		return fmt.Errorf("getting node %q: %w", nodeName, err)
 	}
-
-	if node.Spec.Unschedulable == unschedulable {
+	if node.Spec.Unschedulable {
 		return nil
 	}
 
-	patch := client.MergeFrom(node.DeepCopy())
-	node.Spec.Unschedulable = unschedulable
-
+	// Whether this call takes ownership depends on the node being
+	// schedulable when read, so the patch only applies to that version:
+	// a cordon added since would otherwise be claimed, and later lifted,
+	// as ours.
+	patch := client.MergeFromWithOptions(node.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	node.Spec.Unschedulable = true
+	if node.Annotations == nil {
+		node.Annotations = map[string]string{}
+	}
+	node.Annotations[CordonedByAnnotation] = owner
 	if err := c.Patch(ctx, &node, patch); err != nil {
-		return fmt.Errorf("patching node %q unschedulable=%v: %w", nodeName, unschedulable, err)
+		return fmt.Errorf("cordoning node %q: %w", nodeName, err)
 	}
 	return nil
+}
+
+// Uncordon marks a node schedulable again if owner cordoned it, and clears
+// CordonedByAnnotation. It reports whether the node is now schedulable
+// because of this call or already was; false means someone else cordoned
+// it and it was left cordoned.
+func Uncordon(ctx context.Context, c client.Client, nodeName, owner string) (bool, error) {
+	var node corev1.Node
+	if err := c.Get(ctx, client.ObjectKey{Name: nodeName}, &node); err != nil {
+		return false, fmt.Errorf("getting node %q: %w", nodeName, err)
+	}
+	return UncordonNode(ctx, c, &node, owner)
+}
+
+// UncordonNode is Uncordon for a node the caller has already fetched.
+func UncordonNode(ctx context.Context, c client.Client, node *corev1.Node, owner string) (bool, error) {
+	ownedByUs := node.Annotations[CordonedByAnnotation] == owner
+	if !ownedByUs {
+		return !node.Spec.Unschedulable, nil
+	}
+
+	// Only applies to the version whose ownership was just checked.
+	patch := client.MergeFromWithOptions(node.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	node.Spec.Unschedulable = false
+	delete(node.Annotations, CordonedByAnnotation)
+	if err := c.Patch(ctx, node, patch); err != nil {
+		return false, fmt.Errorf("uncordoning node %q: %w", node.Name, err)
+	}
+	return true, nil
 }

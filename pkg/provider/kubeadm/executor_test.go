@@ -17,36 +17,78 @@ limitations under the License.
 package kubeadm
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+
+	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
 
 func TestBuildUpgradeJob_NodeNameSetDirectlyBypassesCordon(t *testing.T) {
-	job := buildUpgradeJob("worker-1", "v1.30.0", false, pinnedChecksums{})
+	job := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
 	if job.Spec.Template.Spec.NodeName != "worker-1" {
 		t.Fatalf("expected pod to be pinned via spec.nodeName, got %q", job.Spec.Template.Spec.NodeName)
 	}
 }
 
 func TestBuildUpgradeJob_Deterministic(t *testing.T) {
-	a := buildUpgradeJob("worker-1", "v1.30.0", false, pinnedChecksums{})
-	b := buildUpgradeJob("worker-1", "v1.30.0", false, pinnedChecksums{})
+	a := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
+	b := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
 	if a.Name != b.Name {
 		t.Fatalf("expected the same (node, version) to produce the same Job name, got %q and %q", a.Name, b.Name)
 	}
 
-	c := buildUpgradeJob("worker-2", "v1.30.0", false, pinnedChecksums{})
+	c := buildUpgradeJob("worker-2", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
 	if a.Name == c.Name {
 		t.Fatalf("expected different nodes to produce different Job names")
 	}
 }
 
-func TestBuildUpgradeJob_HardenedHostAccess(t *testing.T) {
-	job := buildUpgradeJob("worker-1", "v1.30.0", false, pinnedChecksums{})
+// TestExecutorJobs_HardenedHostAccess pins the pod both kubeadm Jobs share.
+// The preflight Job must run in exactly the upgrade Job's pod: a check
+// that passes with more privilege than the upgrade has proves nothing
+// about the upgrade.
+func TestExecutorJobs_HardenedHostAccess(t *testing.T) {
+	cases := []struct {
+		name      string
+		job       *batchv1.Job
+		container string
+	}{
+		{
+			name:      "upgrade",
+			job:       buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
+			container: "kubeadm-upgrade",
+		},
+		{
+			name:      "preflight",
+			job:       buildPreflightJob("worker-1", "v1.30.0", "node", ""),
+			container: "kubeadm-preflight",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertHardenedExecutorPod(t, tc.job, tc.container)
+		})
+	}
+}
+
+func assertHardenedExecutorPod(t *testing.T, job *batchv1.Job, containerName string) {
+	t.Helper()
 	pod := job.Spec.Template.Spec
 	container := pod.Containers[0]
 
+	if container.Name != containerName {
+		t.Errorf("expected container %q, got %q", containerName, container.Name)
+	}
+	if pod.NodeName != "worker-1" {
+		t.Errorf("expected pod to be pinned via spec.nodeName, got %q", pod.NodeName)
+	}
 	if !pod.HostPID {
 		t.Errorf("expected HostPID true (required for nsenter --target 1)")
 	}
@@ -56,8 +98,14 @@ func TestBuildUpgradeJob_HardenedHostAccess(t *testing.T) {
 	if pod.ActiveDeadlineSeconds == nil {
 		t.Errorf("expected ActiveDeadlineSeconds to be set")
 	}
+	if job.Spec.TTLSecondsAfterFinished == nil {
+		t.Errorf("expected TTLSecondsAfterFinished to be set")
+	}
 	if pod.ServiceAccountName != executorServiceAccount {
 		t.Errorf("expected dedicated executor ServiceAccount, got %q", pod.ServiceAccountName)
+	}
+	if container.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Errorf("expected the log tail as termination message, got %q", container.TerminationMessagePolicy)
 	}
 
 	sc := container.SecurityContext
@@ -74,18 +122,27 @@ func TestBuildUpgradeJob_HardenedHostAccess(t *testing.T) {
 		t.Errorf("expected ReadOnlyRootFilesystem true")
 	}
 	if sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" {
-		t.Errorf("expected capabilities to drop ALL, got %+v", sc.Capabilities)
+		t.Fatalf("expected capabilities to drop ALL, got %+v", sc.Capabilities)
 	}
-	if sc.Capabilities == nil || !containsCapability(sc.Capabilities.Add, "SYS_ADMIN") {
-		t.Errorf("expected SYS_ADMIN capability to be added, got %+v", sc.Capabilities)
-	}
-	if sc.Capabilities == nil || !containsCapability(sc.Capabilities.Add, "SYS_PTRACE") {
-		t.Errorf("expected SYS_PTRACE capability to be added (required to open /proc/1/ns/* before setns), got %+v", sc.Capabilities)
+	// Exactly these: SYS_PTRACE to open /proc/1/ns/*, SYS_ADMIN to setns
+	// into them, SYS_CHROOT for nsenter --mount, DAC_OVERRIDE for kubeadm's
+	// preflight writes under /sys/fs/cgroup. A new one must be a decision.
+	want := []corev1.Capability{"DAC_OVERRIDE", "SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"}
+	got := slices.Clone(sc.Capabilities.Add)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("expected added capabilities %v, got %v", want, got)
 	}
 
-	const wantAppArmorAnnotation = "container.apparmor.security.beta.kubernetes.io/kubeadm-upgrade"
-	if got := job.Spec.Template.ObjectMeta.Annotations[wantAppArmorAnnotation]; got != "unconfined" {
-		t.Errorf("expected pod template annotation %q to be %q (containerd's default AppArmor profile denies ptrace regardless of capabilities), got %q", wantAppArmorAnnotation, "unconfined", got)
+	wantAppArmorAnnotation := "container.apparmor.security.beta.kubernetes.io/" + containerName
+	if got := job.Spec.Template.Annotations[wantAppArmorAnnotation]; got != "unconfined" {
+		t.Errorf(
+			"expected pod template annotation %q to be %q (containerd's default AppArmor profile "+
+				"denies ptrace regardless of capabilities), got %q",
+			wantAppArmorAnnotation,
+			"unconfined",
+			got,
+		)
 	}
 
 	if len(container.VolumeMounts) != 0 {
@@ -96,25 +153,66 @@ func TestBuildUpgradeJob_HardenedHostAccess(t *testing.T) {
 	}
 }
 
-// TestBuildUpgradeJob_ContainerdSocketGID covers a real bug found via
-// real-cluster testing: some hosts run containerd with its CRI socket
-// owned by a non-root group, which this capability-limited (no
-// CAP_DAC_OVERRIDE) process cannot connect to via UID 0 alone. When
-// configured, the pod-level SupplementalGroups must carry that GID.
+func TestBuildPreflightJob(t *testing.T) {
+	job := buildPreflightJob("cp-1", "v1.30.0", "apply", "abc123")
+	container := job.Spec.Template.Spec.Containers[0]
+
+	if !slices.Equal(container.Command, []string{"/usr/local/bin/preflight.sh"}) {
+		t.Errorf("expected the preflight script as command, got %v", container.Command)
+	}
+	for name, want := range map[string]string{
+		"TARGET_VERSION":           "v1.30.0",
+		"PREFLIGHT_MODE":           "apply",
+		"KUBEADM_SHA256":           "abc123",
+		"ALLOW_UNPINNED_CHECKSUMS": "false",
+	} {
+		if got := envValue(container, name); got != want {
+			t.Errorf("expected %s=%q, got %q", name, want, got)
+		}
+	}
+	if job.Labels[nodeNameLabel] != "cp-1" || job.Labels[targetVerLabel] != "v1.30.0" {
+		t.Errorf("expected node and target labels, got %v", job.Labels)
+	}
+
+	if again := buildPreflightJob("cp-1", "v1.30.0", "node", ""); again.Name != job.Name {
+		t.Errorf("expected the same (node, version) to produce the same name, got %q and %q", job.Name, again.Name)
+	}
+	if other := buildPreflightJob("cp-2", "v1.30.0", "apply", ""); other.Name == job.Name {
+		t.Errorf("expected different nodes to produce different names")
+	}
+	if next := buildPreflightJob("cp-1", "v1.31.0", "apply", ""); next.Name == job.Name {
+		t.Errorf("expected different targets to produce different names")
+	}
+	stages := []upgradev1alpha1.UpgradeStage{
+		"", upgradev1alpha1.StageControlPlaneComponents, upgradev1alpha1.StageKubelet,
+	}
+	for _, stage := range stages {
+		if jobNameFor("cp-1", "v1.30.0", stage) == job.Name {
+			t.Errorf("expected preflight and upgrade Jobs never to share a name (stage %q)", stage)
+		}
+	}
+}
+
+// TestBuildUpgradeJob_ContainerdSocketGID: when configured, the
+// pod-level SupplementalGroups must carry the CRI socket's group, so
+// configurations that set it keep working.
 func TestBuildUpgradeJob_ContainerdSocketGID(t *testing.T) {
 	t.Cleanup(func() { ContainerdSocketGID = nil })
 
 	t.Run("unset by default", func(t *testing.T) {
 		ContainerdSocketGID = nil
-		job := buildUpgradeJob("worker-1", "v1.30.0", false, pinnedChecksums{})
+		job := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
 		if job.Spec.Template.Spec.SecurityContext != nil {
-			t.Errorf("expected no pod-level SecurityContext when unset, got %+v", job.Spec.Template.Spec.SecurityContext)
+			t.Errorf(
+				"expected no pod-level SecurityContext when unset, got %+v",
+				job.Spec.Template.Spec.SecurityContext,
+			)
 		}
 	})
 
 	t.Run("added as a supplemental group when configured", func(t *testing.T) {
 		SetContainerdSocketGID(1000)
-		job := buildUpgradeJob("worker-1", "v1.30.0", false, pinnedChecksums{})
+		job := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
 		sc := job.Spec.Template.Spec.SecurityContext
 		if sc == nil || len(sc.SupplementalGroups) != 1 || sc.SupplementalGroups[0] != 1000 {
 			t.Errorf("expected SupplementalGroups [1000], got %+v", sc)
@@ -123,23 +221,65 @@ func TestBuildUpgradeJob_ContainerdSocketGID(t *testing.T) {
 }
 
 func containsCapability(caps []corev1.Capability, want corev1.Capability) bool {
-	for _, c := range caps {
-		if c == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(caps, want)
 }
 
 func TestBuildUpgradeJob_ApplyVsNodeCommandSelection(t *testing.T) {
-	applyJob := buildUpgradeJob("cp-1", "v1.30.0", true, pinnedChecksums{})
-	nodeJob := buildUpgradeJob("cp-2", "v1.30.0", false, pinnedChecksums{})
+	applyJob := buildUpgradeJob("cp-1", "v1.30.0", "", stepsFor("", true), pinnedChecksums{})
+	nodeJob := buildUpgradeJob("cp-2", "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
 
 	if mode := envValue(applyJob.Spec.Template.Spec.Containers[0], "UPGRADE_MODE"); mode != "apply" {
 		t.Errorf("expected THE first control-plane node's Job  to set UPGRADE_MODE=apply, got: %s", mode)
 	}
 	if mode := envValue(nodeJob.Spec.Template.Spec.Containers[0], "UPGRADE_MODE"); mode != "node" {
 		t.Errorf("expected subsequent nodes' Jobs to set UPGRADE_MODE=node, got: %s", mode)
+	}
+}
+
+// TestBuildUpgradeJob_StageSelectsSteps pins what each stage runs: the
+// components stage must never touch the kubelet (it would run ahead of
+// older API servers), the kubelet stage must never re-run kubeadm, and a
+// single-pass group does both.
+func TestBuildUpgradeJob_StageSelectsSteps(t *testing.T) {
+	cases := []struct {
+		name        string
+		stage       upgradev1alpha1.UpgradeStage
+		useApply    bool
+		wantMode    string
+		wantKubelet string
+	}{
+		{"components stage, first node", upgradev1alpha1.StageControlPlaneComponents, true, "apply", "false"},
+		{"components stage, later node", upgradev1alpha1.StageControlPlaneComponents, false, "node", "false"},
+		{"kubelet stage ignores apply", upgradev1alpha1.StageKubelet, true, "none", "true"},
+		{"kubelet stage", upgradev1alpha1.StageKubelet, false, "none", "true"},
+		{"single pass", "", false, "node", "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			job := buildUpgradeJob("cp-1", "v1.31.0", tc.stage, stepsFor(tc.stage, tc.useApply), pinnedChecksums{})
+			c := job.Spec.Template.Spec.Containers[0]
+			if got := envValue(c, "UPGRADE_MODE"); got != tc.wantMode {
+				t.Errorf("UPGRADE_MODE = %q, want %q", got, tc.wantMode)
+			}
+			if got := envValue(c, "UPGRADE_KUBELET"); got != tc.wantKubelet {
+				t.Errorf("UPGRADE_KUBELET = %q, want %q", got, tc.wantKubelet)
+			}
+		})
+	}
+}
+
+// TestJobNameFor_DistinctPerStage: a finished components-stage Job can
+// still exist (TTL) when the kubelet stage starts on the same node, and
+// must not be picked up as the kubelet Job.
+func TestJobNameFor_DistinctPerStage(t *testing.T) {
+	names := map[string]upgradev1alpha1.UpgradeStage{}
+	stages := []upgradev1alpha1.UpgradeStage{"", upgradev1alpha1.StageControlPlaneComponents, upgradev1alpha1.StageKubelet}
+	for _, stage := range stages {
+		n := jobNameFor("cp-1", "v1.31.0", stage)
+		if prev, dup := names[n]; dup {
+			t.Fatalf("stages %q and %q share Job name %q", prev, stage, n)
+		}
+		names[n] = stage
 	}
 }
 
@@ -150,4 +290,63 @@ func envValue(container corev1.Container, name string) string {
 		}
 	}
 	return ""
+}
+
+// hostBodyStart marks where each executor script hands a single-quoted
+// body to a shell running in the host's namespaces.
+const hostBodyStart = "/bin/sh -c '\n"
+
+// TestExecutorScriptsParse syntax-checks the scripts baked into the
+// executor image, which nothing else in `make test` exercises. Each script
+// is checked twice: as a whole, and the host-side body passed to
+// `nsenter ... /bin/sh -c '...'` on its own, since that body is just a
+// string to the outer shell. A single apostrophe in a comment inside the
+// body (e.g. "the Job's") ends the quoted string early and breaks every
+// upgrade.
+func TestExecutorScriptsParse(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	scripts, err := filepath.Glob(filepath.Join("..", "..", "..", "images", "kubeadm-executor", "*.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scripts) == 0 {
+		t.Fatal("found no executor scripts to check")
+	}
+
+	for _, path := range scripts {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.CommandContext(t.Context(), sh, "-n", path).CombinedOutput(); err != nil {
+				t.Fatalf("script does not parse: %v\n%s", err, out)
+			}
+
+			text := string(src)
+			_, body, found := strings.Cut(text, hostBodyStart)
+			if !found {
+				t.Fatalf("no %q host body found", strings.TrimSpace(hostBodyStart))
+			}
+			end := strings.LastIndex(body, "\n'")
+			if end == -1 {
+				t.Fatal("host body has no closing quote")
+			}
+			body = body[:end]
+			if strings.Contains(body, "'") {
+				t.Fatal(
+					"host body contains a single quote, which ends the quoted string early; use double quotes instead",
+				)
+			}
+
+			check := exec.CommandContext(t.Context(), sh, "-n")
+			check.Stdin = strings.NewReader(body)
+			if out, err := check.CombinedOutput(); err != nil {
+				t.Fatalf("host body does not parse: %v\n%s", err, out)
+			}
+		})
+	}
 }

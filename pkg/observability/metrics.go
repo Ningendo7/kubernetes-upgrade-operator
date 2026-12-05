@@ -32,6 +32,13 @@ import (
 // aws-autoscaling-group, linode-lke, generic).
 const providerLabel = "provider"
 
+// Label names used by more than one metric.
+const (
+	namespaceLabel = "namespace"
+	nameLabel      = "name"
+	nodeGroupLabel = "nodegroup"
+)
+
 // All metrics here register into controller-runtime's own metrics.Registry,
 // so they are exposed on the same /metrics endpoint the operator already
 // serves - no separate server, port, or scrape config needed.
@@ -59,7 +66,7 @@ var (
 			Name: "kuo_kubernetesupgrade_phase_info",
 			Help: "Always 1; identifies a live KubernetesUpgrade's current phase, by namespace, name, and phase.",
 		},
-		[]string{"namespace", "name", "phase"},
+		[]string{namespaceLabel, nameLabel, "phase"},
 	)
 
 	// KubernetesUpgradePhaseStartTimestampSeconds is when the CURRENT
@@ -78,7 +85,7 @@ var (
 			Name: "kuo_kubernetesupgrade_phase_start_timestamp_seconds",
 			Help: "Unix timestamp when a live KubernetesUpgrade entered its current phase, by namespace and name.",
 		},
-		[]string{"namespace", "name"},
+		[]string{namespaceLabel, nameLabel},
 	)
 
 	// NodeGroupNodesByPhase is a live count of nodes in each phase within
@@ -93,9 +100,10 @@ var (
 	NodeGroupNodesByPhase = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kuo_nodegroup_nodes_by_phase",
-			Help: "Current count of nodes in each phase for a NodeGroupUpgrade, by namespace, kubernetesupgrade, nodegroup, provider, and phase.",
+			Help: "Current count of nodes in each phase for a NodeGroupUpgrade, " +
+				"by namespace, kubernetesupgrade, nodegroup, provider, and phase.",
 		},
-		[]string{"namespace", "kubernetesupgrade", "nodegroup", providerLabel, "phase"},
+		[]string{namespaceLabel, "kubernetesupgrade", nodeGroupLabel, providerLabel, "phase"},
 	)
 
 	// AdapterOperationTotal counts every provider.Adapter interface call
@@ -111,7 +119,8 @@ var (
 	AdapterOperationTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "kuo_adapter_operation_total",
-			Help: "Total provider.Adapter interface calls, by provider, operation (Precheck, BeginBatch, PollBatch, Verify), and outcome (ok, not_ready, error).",
+			Help: "Total provider.Adapter interface calls, by provider, " +
+				"operation (Precheck, BeginBatch, PollBatch, Verify), and outcome (ok, not_ready, error).",
 		},
 		[]string{providerLabel, "operation", "outcome"},
 	)
@@ -132,17 +141,17 @@ var (
 	// this operator creates (see SECURITY.md), by provider, kind (upgrade
 	// or etcd_healthcheck), and outcome. This is arguably the single most
 	// important operational signal in this codebase: these Jobs are the
-	// highest-risk, most failure-prone operation this operator performs -
-	// real-cluster testing found and fixed half a dozen distinct ways
-	// they could fail (capability gaps, AppArmor, missing dependencies,
-	// ownership mismatches) before this metric even existed. Answers "are
+	// highest-risk, most failure-prone operation this operator performs,
+	// and they fail in host-specific ways (capability gaps, AppArmor,
+	// missing dependencies, file ownership). Answers "are
 	// the actual host-mutating/host-reading operations succeeding, and
 	// for which kind" - alert on a sustained rate of outcome="failed",
 	// same reasoning as AdapterOperationTotal.
 	ExecutorJobTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "kuo_executor_job_total",
-			Help: "Total privileged executor Jobs created, by provider, kind (upgrade, etcd_healthcheck), and outcome (succeeded, failed).",
+			Help: "Total privileged executor Jobs created, by provider, " +
+				"kind (upgrade, etcd_healthcheck), and outcome (succeeded, failed).",
 		},
 		[]string{providerLabel, "kind", "outcome"},
 	)
@@ -160,7 +169,8 @@ var (
 	EtcdQuorumHealthy = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kuo_etcd_quorum_healthy",
-			Help: "Whether the most recent etcd quorum check reported healthy (1) or not (0), by method (apiserver_proxy, etcdctl).",
+			Help: "Whether the most recent etcd quorum check reported healthy (1) or not (0), " +
+				"by method (apiserver_proxy, etcdctl).",
 		},
 		[]string{"method"},
 	)
@@ -175,7 +185,8 @@ var (
 	UpgradeLeaseAcquiredTimestampSeconds = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "kuo_upgrade_lease_acquired_timestamp_seconds",
-			Help: "Unix timestamp when the cluster-wide upgrade mutual-exclusion Lease was last acquired. Absent when no upgrade currently holds it.",
+			Help: "Unix timestamp when the cluster-wide upgrade mutual-exclusion Lease was last acquired. " +
+				"Absent when no upgrade currently holds it.",
 		},
 	)
 
@@ -191,7 +202,7 @@ var (
 			Name: "kuo_drain_blocked_total",
 			Help: "Total pod evictions blocked by a PodDisruptionBudget during a drain, by namespace, nodegroup, and provider.",
 		},
-		[]string{"namespace", "nodegroup", providerLabel},
+		[]string{namespaceLabel, nodeGroupLabel, providerLabel},
 	)
 )
 
@@ -204,8 +215,8 @@ var (
 // KubernetesUpgradePhaseStartTimestampSeconds for why.
 func SetPhase(namespace, name, phase string) {
 	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{
-		"namespace": namespace,
-		"name":      name,
+		namespaceLabel: namespace,
+		nameLabel:      name,
 	})
 	KubernetesUpgradePhaseInfo.WithLabelValues(namespace, name, phase).Set(1)
 	KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues(namespace, name).Set(float64(time.Now().Unix()))
@@ -218,8 +229,8 @@ func SetPhase(namespace, name, phase string) {
 // resolves it, which in practice means deleting the object.
 func DeleteKubernetesUpgrade(namespace, name string) {
 	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{
-		"namespace": namespace,
-		"name":      name,
+		namespaceLabel: namespace,
+		nameLabel:      name,
 	})
 	KubernetesUpgradePhaseStartTimestampSeconds.DeleteLabelValues(namespace, name)
 }
@@ -231,7 +242,8 @@ func DeleteKubernetesUpgrade(namespace, name string) {
 // no longer does sitting at a stale nonzero value forever.
 func SetNodeGroupNodesByPhase(namespace, kubernetesUpgrade, nodeGroup, provider string, counts map[string]int32) {
 	for phase, count := range counts {
-		NodeGroupNodesByPhase.WithLabelValues(namespace, kubernetesUpgrade, nodeGroup, provider, phase).Set(float64(count))
+		NodeGroupNodesByPhase.WithLabelValues(namespace, kubernetesUpgrade, nodeGroup, provider, phase).
+			Set(float64(count))
 	}
 }
 
@@ -241,9 +253,9 @@ func SetNodeGroupNodesByPhase(namespace, kubernetesUpgrade, nodeGroup, provider 
 // DeleteKubernetesUpgrade.
 func DeleteNodeGroupUpgrade(namespace, kubernetesUpgrade, nodeGroup string) {
 	NodeGroupNodesByPhase.DeletePartialMatch(prometheus.Labels{
-		"namespace":         namespace,
+		namespaceLabel:      namespace,
 		"kubernetesupgrade": kubernetesUpgrade,
-		"nodegroup":         nodeGroup,
+		nodeGroupLabel:      nodeGroup,
 	})
 }
 

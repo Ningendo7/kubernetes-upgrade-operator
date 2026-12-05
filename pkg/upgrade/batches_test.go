@@ -40,8 +40,18 @@ func TestResolveConcurrency(t *testing.T) {
 		{name: "batchSize wins and is used directly", total: 10, batchSize: int32ptr(3), want: 3},
 		{name: "batchSize clamped to total", total: 2, batchSize: int32ptr(5), want: 2},
 		{name: "maxUnavailable as absolute int", total: 10, maxUnavailable: ptrIntOrString(intstr.FromInt(2)), want: 2},
-		{name: "maxUnavailable as percent", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("25%")), want: 2},
-		{name: "maxUnavailable resolving to 0 is floored to 1", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("5%")), want: 1},
+		{
+			name:           "maxUnavailable as percent",
+			total:          10,
+			maxUnavailable: ptrIntOrString(intstr.FromString("25%")),
+			want:           2,
+		},
+		{
+			name:           "maxUnavailable resolving to 0 is floored to 1",
+			total:          10,
+			maxUnavailable: ptrIntOrString(intstr.FromString("5%")),
+			want:           1,
+		},
 	}
 
 	for _, tt := range tests {

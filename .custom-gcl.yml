@@ -3,9 +3,15 @@
 # with all the plugins listed below.
 #
 # See: https://golangci-lint.run/plugins/module-plugins/
-version: v2.12.2
+# Keep version in step with GOLANGCI_LINT_VERSION in the Makefile, and pin plugins
+# so lint results do not change underneath a commit.
+version: v2.15.0
 plugins:
   # logcheck validates structured logging calls and parameters (e.g., balanced key-value pairs)
   - module: "sigs.k8s.io/logtools"
     import: "sigs.k8s.io/logtools/logcheck/gclplugin"
-    version: latest
+    version: v0.11.0
+  # kube-api-linter checks the CRD types in api/ against the Kubernetes API conventions.
+  # It has no releases yet, so it is pinned to a pseudo-version.
+  - module: "sigs.k8s.io/kube-api-linter"
+    version: v0.0.0-20261030144752-d90122c89087

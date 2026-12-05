@@ -83,7 +83,12 @@ func TestEmbeddedTableIsWellFormed(t *testing.T) {
 				t.Errorf("kubernetes %s/%s: kubeadm checksum %q is not a valid sha256", version, arch, set.Kubeadm)
 			}
 			if !sha256Hex.MatchString(set.KubeletDeb) {
-				t.Errorf("kubernetes %s/%s: kubelet_deb checksum %q is not a valid sha256", version, arch, set.KubeletDeb)
+				t.Errorf(
+					"kubernetes %s/%s: kubelet_deb checksum %q is not a valid sha256",
+					version,
+					arch,
+					set.KubeletDeb,
+				)
 			}
 		}
 	}
@@ -93,8 +98,26 @@ func TestEmbeddedTableIsWellFormed(t *testing.T) {
 	for version, byArch := range parsed.Etcd {
 		for arch, set := range byArch {
 			if !sha256Hex.MatchString(set.EtcdctlTarball) {
-				t.Errorf("etcd %s/%s: etcdctl_tarball checksum %q is not a valid sha256", version, arch, set.EtcdctlTarball)
+				t.Errorf(
+					"etcd %s/%s: etcdctl_tarball checksum %q is not a valid sha256",
+					version,
+					arch,
+					set.EtcdctlTarball,
+				)
 			}
 		}
+	}
+}
+
+func TestLatestPinnedPatch(t *testing.T) {
+	if got, ok := LatestPinnedPatch(1, 31); !ok || got != "v1.31.14" {
+		t.Errorf(
+			"LatestPinnedPatch(1, 31) = %q, %v; want v1.31.14 (newest of v1.31.0, v1.31.9, v1.31.14 by semver, not by string)",
+			got,
+			ok,
+		)
+	}
+	if got, ok := LatestPinnedPatch(1, 99); ok {
+		t.Errorf("LatestPinnedPatch(1, 99) = %q, want none", got)
 	}
 }

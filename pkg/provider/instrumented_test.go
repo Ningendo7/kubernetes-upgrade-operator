@@ -53,9 +53,11 @@ func (s *stubAdapter) Verify(context.Context, UpgradeContext) (bool, string, err
 	return s.verified, "", s.err
 }
 
-func operationCount(t *testing.T, provider, operation, outcome string) float64 {
+// genericOperationCount reads the operation counter for the Generic
+// provider, the one the instrumentation tests register.
+func genericOperationCount(t *testing.T, operation, outcome string) float64 {
 	t.Helper()
-	return testutil.ToFloat64(obs.AdapterOperationTotal.WithLabelValues(provider, operation, outcome))
+	return testutil.ToFloat64(obs.AdapterOperationTotal.WithLabelValues("Generic", operation, outcome))
 }
 
 func TestInstrumentedAdapter_OutcomeClassification(t *testing.T) {
@@ -66,7 +68,6 @@ func TestInstrumentedAdapter_OutcomeClassification(t *testing.T) {
 		obs.AdapterOperationDuration.Reset()
 	})
 
-	const p = "Generic"
 	ctx := context.Background()
 	boom := errors.New("boom")
 
@@ -74,33 +75,33 @@ func TestInstrumentedAdapter_OutcomeClassification(t *testing.T) {
 	_, _, _ = instrument(&stubAdapter{ready: true}).Precheck(ctx, UpgradeContext{})
 	_, _, _ = instrument(&stubAdapter{ready: false}).Precheck(ctx, UpgradeContext{})
 	_, _, _ = instrument(&stubAdapter{err: boom}).Precheck(ctx, UpgradeContext{})
-	if got := operationCount(t, p, "Precheck", "ok"); got != 1 {
+	if got := genericOperationCount(t, "Precheck", "ok"); got != 1 {
 		t.Errorf("Precheck ok = %v, want 1", got)
 	}
-	if got := operationCount(t, p, "Precheck", "not_ready"); got != 1 {
+	if got := genericOperationCount(t, "Precheck", "not_ready"); got != 1 {
 		t.Errorf("Precheck not_ready = %v, want 1", got)
 	}
-	if got := operationCount(t, p, "Precheck", "error"); got != 1 {
+	if got := genericOperationCount(t, "Precheck", "error"); got != 1 {
 		t.Errorf("Precheck error = %v, want 1", got)
 	}
 
 	// BeginBatch / PollBatch: only ok vs error.
 	_ = instrument(&stubAdapter{}).BeginBatch(ctx, UpgradeContext{}, nil)
 	_ = instrument(&stubAdapter{err: boom}).BeginBatch(ctx, UpgradeContext{}, nil)
-	if got := operationCount(t, p, "BeginBatch", "ok"); got != 1 {
+	if got := genericOperationCount(t, "BeginBatch", "ok"); got != 1 {
 		t.Errorf("BeginBatch ok = %v, want 1", got)
 	}
-	if got := operationCount(t, p, "BeginBatch", "error"); got != 1 {
+	if got := genericOperationCount(t, "BeginBatch", "error"); got != 1 {
 		t.Errorf("BeginBatch error = %v, want 1", got)
 	}
 
 	// Verify: verified -> ok, not verified -> not_ready.
 	_, _, _ = instrument(&stubAdapter{verified: true}).Verify(ctx, UpgradeContext{})
 	_, _, _ = instrument(&stubAdapter{verified: false}).Verify(ctx, UpgradeContext{})
-	if got := operationCount(t, p, "Verify", "ok"); got != 1 {
+	if got := genericOperationCount(t, "Verify", "ok"); got != 1 {
 		t.Errorf("Verify ok = %v, want 1", got)
 	}
-	if got := operationCount(t, p, "Verify", "not_ready"); got != 1 {
+	if got := genericOperationCount(t, "Verify", "not_ready"); got != 1 {
 		t.Errorf("Verify not_ready = %v, want 1", got)
 	}
 
@@ -147,7 +148,101 @@ func TestRegistry_RegisterInstrumentsButKeepsTypeAndStrategy(t *testing.T) {
 	// Registering an already-instrumented adapter must not double-wrap.
 	reg.Register(got)
 	again, _ := reg.Get(upgradev1alpha1.ProviderGeneric)
-	if inner := again.(*instrumentedAdapter).inner; inner != got.(*instrumentedAdapter).inner {
+	first, ok1 := got.(*instrumentedAdapter)
+	second, ok2 := again.(*instrumentedAdapter)
+	if !ok1 || !ok2 {
+		t.Fatalf("registered adapters should be instrumented, got %T and %T", got, again)
+	}
+	if second.inner != first.inner {
 		t.Errorf("double-registration should not re-wrap")
+	}
+}
+
+type abandoningStubAdapter struct {
+	stubAdapter
+	abandoned bool
+}
+
+func (s *abandoningStubAdapter) Abandon(context.Context, UpgradeContext) error {
+	s.abandoned = true
+	return nil
+}
+
+// TestInstrumentedAdapter_PassesAbandonThrough: a wrapped adapter's cleanup
+// must still run when its group is deleted.
+func TestInstrumentedAdapter_PassesAbandonThrough(t *testing.T) {
+	inner := &abandoningStubAdapter{}
+	if err := Abandon(context.Background(), instrument(inner), UpgradeContext{}); err != nil {
+		t.Fatal(err)
+	}
+	if !inner.abandoned {
+		t.Error("expected the wrapper to call the inner adapter's Abandon")
+	}
+	if err := Abandon(context.Background(), instrument(&stubAdapter{}), UpgradeContext{}); err != nil {
+		t.Errorf("an adapter without Abandon should be a no-op, got %v", err)
+	}
+}
+
+type stagedStubAdapter struct{ stubAdapter }
+
+func (s *stagedStubAdapter) StagesControlPlane() bool { return true }
+
+// TestInstrumentedAdapter_PassesStagedControlPlaneThrough: every adapter is
+// wrapped on registration, so the wrapper must not hide the optional
+// capability, or a control-plane group would silently fall back to one
+// pass.
+func TestInstrumentedAdapter_PassesStagedControlPlaneThrough(t *testing.T) {
+	if !StagesControlPlane(instrument(&stagedStubAdapter{})) {
+		t.Error("expected the wrapper to report the inner adapter's StagesControlPlane")
+	}
+	if StagesControlPlane(instrument(&stubAdapter{})) {
+		t.Error("expected an adapter without the capability to stay single-pass when wrapped")
+	}
+}
+
+type preflightStubAdapter struct {
+	stubAdapter
+	done    bool
+	failure string
+	calls   int
+}
+
+func (s *preflightStubAdapter) Preflight(context.Context, UpgradeContext) (bool, string, error) {
+	s.calls++
+	return s.done, s.failure, s.err
+}
+
+// TestInstrumentedAdapter_PassesPreflightThrough: every adapter is wrapped
+// on registration, so a wrapper hiding Preflight would skip every node's
+// preflight without a trace.
+func TestInstrumentedAdapter_PassesPreflightThrough(t *testing.T) {
+	obs.AdapterOperationTotal.Reset()
+	t.Cleanup(func() { obs.AdapterOperationTotal.Reset() })
+	ctx := context.Background()
+
+	inner := &preflightStubAdapter{done: true, failure: "node w-1: refused"}
+	done, failure, err := Preflight(ctx, instrument(inner), UpgradeContext{})
+	if inner.calls != 1 || !done || failure != "node w-1: refused" || err != nil {
+		t.Errorf("expected the inner verdict passed through, got (%v, %q, %v) after %d calls",
+			done, failure, err, inner.calls)
+	}
+
+	_, _, _ = Preflight(ctx, instrument(&preflightStubAdapter{done: true}), UpgradeContext{})
+	_, _, _ = Preflight(ctx, instrument(&preflightStubAdapter{done: false}), UpgradeContext{})
+	failing := &preflightStubAdapter{err: errors.New("boom")}
+	_, _, _ = Preflight(ctx, instrument(failing), UpgradeContext{})
+	for outcome, want := range map[string]float64{"ok": 1, "not_ready": 2, "error": 1} {
+		if got := genericOperationCount(t, "Preflight", outcome); got != want {
+			t.Errorf("Preflight %s = %v, want %v", outcome, got, want)
+		}
+	}
+
+	// An adapter with nothing to check passes, and records nothing.
+	done, failure, err = Preflight(ctx, instrument(&stubAdapter{}), UpgradeContext{})
+	if !done || failure != "" || err != nil {
+		t.Errorf("an adapter without Preflight should pass, got (%v, %q, %v)", done, failure, err)
+	}
+	if got := genericOperationCount(t, "Preflight", "ok"); got != 1 {
+		t.Errorf("an adapter without Preflight should record no operation, ok = %v", got)
 	}
 }

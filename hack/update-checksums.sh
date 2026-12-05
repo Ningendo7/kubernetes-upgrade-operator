@@ -23,10 +23,19 @@ KUBE_VERSIONS=(
   v1.31.9
   v1.31.14
   v1.32.13
+  v1.33.13
+  v1.34.13
 )
+# Every etcd version that a pinned Kubernetes version installs must be
+# listed too, or the control-plane etcd health check fails closed on the
+# next upgrade. Find it with that version's own kubeadm binary:
+#   kubeadm config images list --kubernetes-version <ver> | grep etcd
 ETCD_VERSIONS=(
+  v3.5.12
+  v3.5.15
   v3.5.16
   v3.5.24
+  v3.6.5
 )
 ARCHES=(amd64 arm64)
 
@@ -44,6 +53,8 @@ kubeadm_sha() { # version arch
 kubelet_deb_sha() { # version arch  (version without leading v)
   local ver="${1#v}" arch="$2" minor base tmp
   minor="$(printf %s "$ver" | cut -d. -f1,2)"
+  # KUBE_DEB_REPO_BASE is a printf template with one %s for the minor.
+  # shellcheck disable=SC2059
   base="$(printf "$KUBE_DEB_REPO_BASE" "$minor")"
   tmp="$(mktemp)"
   curl -fsSL "${base}/Packages" >"$tmp"

@@ -24,6 +24,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,6 +33,7 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
 const (
@@ -48,17 +50,163 @@ func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku
 	}
 	for i := range nodes.Items {
 		if !k8sutil.IsNodeReady(&nodes.Items[i]) {
-			log.Info("waiting for node to become Ready before proceeding",
+			log.Info("Waiting for Node to become Ready before proceeding",
 				"node", nodes.Items[i].Name, "reason", k8sutil.NodeNotReadyReason(&nodes.Items[i]))
 			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 		}
 	}
 
-	setKUPhase(ku, nextPhaseAfterPrechecks(ku.Status.DiscoveredGroups))
-	if err := r.Status().Update(ctx, ku); err != nil {
+	passed, err := r.preflightGroups(ctx, ku)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{Requeue: true}, nil
+	if !passed {
+		return ctrl.Result{RequeueAfter: preflightPollInterval}, nil
+	}
+	if ku.Status.Phase == upgradev1alpha1.PhaseFailed {
+		return ctrl.Result{}, nil
+	}
+
+	setKUPhase(ku, nextPhaseAfterPrechecks(ku.Status.DiscoveredGroups))
+	if err := r.updateStatus(ctx, ku); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+const (
+	preflightConditionType = "Preflight"
+	preflightPollInterval  = 10 * time.Second
+	// preflightTimeout bounds the wait for every group's preflight. The
+	// kubeadm Jobs have their own deadlines, so reaching this means checks
+	// that could not even start, such as a Job pod that never schedules.
+	preflightTimeout = 10 * time.Minute
+)
+
+// preflightGroups runs each discovered group's adapter preflight (see
+// provider.Preflighter) while every child is still held, so a node that
+// would refuse this hop stops the upgrade before any node is touched. It
+// returns passed once every group has passed. A failure, or a wait longer
+// than preflightTimeout, marks the upgrade Failed, written here; passed is
+// then true so the caller stops waiting, and sees the Failed phase.
+func (r *KubernetesUpgradeReconciler) preflightGroups(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (bool, error) {
+	if r.Adapters == nil {
+		return true, nil
+	}
+	cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType)
+	if cond == nil {
+		// Marks when this hop's preflight started, for preflightTimeout.
+		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
+			Type:    preflightConditionType,
+			Status:  metav1.ConditionUnknown,
+			Reason:  "Running",
+			Message: "Running preflight checks on every node",
+		})
+		return false, r.updateStatus(ctx, ku)
+	}
+	if cond.Status == metav1.ConditionTrue {
+		return true, nil
+	}
+
+	var waitingOn []string
+	checked := false
+	for _, g := range ku.Status.DiscoveredGroups {
+		done, failure, needed, err := r.preflightGroup(ctx, ku, g)
+		if err != nil {
+			return false, fmt.Errorf("preflight of group %q: %w", g.Name, err)
+		}
+		checked = checked || needed
+		if failure != "" {
+			return true, r.failPreflight(ctx, ku, fmt.Sprintf("preflight failed for group %q: %s", g.Name, failure))
+		}
+		if !done {
+			waitingOn = append(waitingOn, g.Name)
+		}
+	}
+	if len(waitingOn) > 0 {
+		if time.Since(cond.LastTransitionTime.Time) > preflightTimeout {
+			return true, r.failPreflight(ctx, ku, fmt.Sprintf(
+				"preflight did not finish within %s for groups %v", preflightTimeout, waitingOn))
+		}
+		logf.FromContext(ctx).Info("Waiting for preflight checks", "groups", waitingOn)
+		return false, nil
+	}
+
+	passed := metav1.Condition{
+		Type:    preflightConditionType,
+		Status:  metav1.ConditionTrue,
+		Reason:  "Passed",
+		Message: "Every node passed its preflight checks",
+	}
+	if !checked {
+		passed.Reason = "NothingToCheck"
+		passed.Message = "No node needed preflight checks: every node is already at or past its group's target"
+	}
+	meta.SetStatusCondition(&ku.Status.Conditions, passed)
+	return true, nil
+}
+
+// preflightGroup runs the preflight of one discovered group's child.
+// needed reports whether the group has any node left to upgrade; a group
+// without one is not checked at all.
+func (r *KubernetesUpgradeReconciler) preflightGroup(
+	ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade,
+	g upgradev1alpha1.DiscoveredGroupStatus,
+) (done bool, failure string, needed bool, err error) {
+	adapter, ok := r.Adapters.Get(g.Provider)
+	if !ok {
+		// The child fails on its own with a clearer message when it runs.
+		return true, "", false, nil
+	}
+	var child upgradev1alpha1.NodeGroupUpgrade
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ku.Namespace, Name: g.ChildRefName}, &child); err != nil {
+		return false, "", false, fmt.Errorf("getting NodeGroupUpgrade %s: %w", g.ChildRefName, err)
+	}
+	needed, err = r.anyNodeBelow(ctx, child.Spec.Nodes, child.Spec.TargetVersion)
+	if err != nil || !needed {
+		return !needed, "", needed, err
+	}
+	done, failure, err = provider.Preflight(ctx, adapter, provider.UpgradeContext{
+		Client:        r.Client,
+		Log:           logf.FromContext(ctx).WithValues("nodeGroup", child.Name),
+		Group:         &child,
+		TargetVersion: child.Spec.TargetVersion,
+		APIReader:     r.APIReader,
+	})
+	return done, failure, true, err
+}
+
+// anyNodeBelow reports whether any existing node in names runs a kubelet
+// older than target. A version that cannot be compared counts as older,
+// so the node is checked rather than silently passed over.
+func (r *KubernetesUpgradeReconciler) anyNodeBelow(ctx context.Context, names []string, target string) (bool, error) {
+	for _, name := range names {
+		var node corev1.Node
+		if err := r.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("getting node %q: %w", name, err)
+		}
+		cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, target)
+		if err != nil || cmp < 0 {
+			return true, nil //nolint:nilerr // an unreadable version means the node gets checked, not an error
+		}
+	}
+	return false, nil
+}
+
+func (r *KubernetesUpgradeReconciler) failPreflight(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade, msg string) error {
+	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
+		Type:    preflightConditionType,
+		Status:  metav1.ConditionFalse,
+		Reason:  "Failed",
+		Message: msg,
+	})
+	setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+	ku.Status.Message = msg
+	return r.updateStatus(ctx, ku)
 }
 
 // nextPhaseAfterPrechecks skips ControlPlaneUpgrade entirely when this
@@ -86,10 +234,8 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 	err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
 	if apierrors.IsNotFound(err) {
 		lease = coordinationv1.Lease{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      upgradeLeaseName,
-				Namespace: r.OperatorNamespace,
-			},
+			Name:      upgradeLeaseName,
+			Namespace: r.OperatorNamespace,
 			Spec: coordinationv1.LeaseSpec{
 				HolderIdentity: &holderID,
 				RenewTime:      &now,

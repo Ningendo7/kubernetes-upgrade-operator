@@ -40,26 +40,53 @@ spec:
             description: spec defines the desired state of NodeGroupUpgrade
             properties:
               batchSize:
+                description: |-
+                  batchSize is how many nodes are upgraded at once. Takes precedence
+                  over maxUnavailable. Always 1 for a control-plane group.
                 format: int32
                 type: integer
+              controlPlaneHealthTimeoutSeconds:
+                default: 900
+                description: |-
+                  controlPlaneHealthTimeoutSeconds bounds how long the provider's
+                  precheck (control-plane health, etcd quorum) may keep failing before
+                  the next batch starts. When it runs out the group fails with the
+                  precheck's reason instead of waiting forever.
+                format: int32
+                minimum: 1
+                type: integer
               drain:
-                description: DrainPolicy controls how nodes in this group are cordoned/drained.
+                description: drain controls how each node is drained before its kubelet
+                  is upgraded.
                 properties:
                   deleteEmptyDirData:
                     default: true
+                    description: |-
+                      deleteEmptyDirData allows evicting pods that use emptyDir volumes,
+                      whose data is lost when the pod leaves the node. Defaults to true;
+                      when false, such pods block the drain.
                     type: boolean
                   force:
-                    default: false
-                    description: force, if true, force-evicts pods after timeoutSeconds
-                      instead of pausing.
+                    description: force force-evicts pods after timeoutSeconds instead
+                      of pausing.
                     type: boolean
                   gracePeriodSeconds:
+                    description: gracePeriodSeconds overrides each evicted pod's termination
+                      grace period.
                     format: int32
                     type: integer
                   ignoreDaemonSets:
                     default: true
+                    description: |-
+                      ignoreDaemonSets leaves DaemonSet pods on the node; draining them is
+                      pointless because their controller puts them straight back. Defaults
+                      to true. A pointer, so that false survives serialization rather than
+                      being dropped and defaulted back to true.
                     type: boolean
                   timeoutSeconds:
+                    description: |-
+                      timeoutSeconds is how long a drain may stay blocked, for example by a
+                      PodDisruptionBudget, before force decides what happens next.
                     format: int32
                     type: integer
                 type: object
@@ -72,7 +99,21 @@ spec:
                 anyOf:
                 - type: integer
                 - type: string
+                description: |-
+                  maxUnavailable is how many nodes may be upgraded at once, as a count
+                  or a percentage of the group. Ignored when batchSize is set.
                 x-kubernetes-int-or-string: true
+              nodeReadyTimeoutSeconds:
+                default: 600
+                description: |-
+                  nodeReadyTimeoutSeconds bounds how long a batch may take to verify
+                  once its upgrade finished: nodes Ready at the target version, their
+                  system pods running, and the provider's own checks. When it runs
+                  out the group fails, leaving the batch cordoned for a human, rather
+                  than waiting forever on a node that is not coming back healthy.
+                format: int32
+                minimum: 1
+                type: integer
               nodeSelector:
                 description: nodeSelector is how group membership is computed live,
                   each reconcile.
@@ -121,16 +162,22 @@ spec:
                 type: object
                 x-kubernetes-map-type: atomic
               nodes:
-                description: nodes is a stable snapshot of member node names, used
-                  for ordering/progress tracking.
+                description: |-
+                  nodes is a stable snapshot of member node names, used for ordering/progress tracking.
+                  Discovery replaces it as a whole.
                 items:
                   type: string
                 type: array
+                x-kubernetes-list-type: atomic
               paused:
+                description: |-
+                  paused halts this group when true. The parent KubernetesUpgrade sets
+                  it from groupOverrides[].pause, and for a group whose provider was
+                  only guessed until someone confirms it.
                 type: boolean
               provider:
-                description: ProviderType identifies which provider adapter manages
-                  this group's nodes.
+                description: provider selects the adapter that upgrades the group's
+                  nodes.
                 enum:
                 - Kubeadm
                 - AWSEKSManagedNodeGroup
@@ -144,51 +191,54 @@ spec:
                   should be set, matching Provider.
                 properties:
                   awsASG:
+                    description: awsASG identifies a self-managed AWS Auto Scaling
+                      group.
                     properties:
                       asgName:
+                        description: asgName is the Auto Scaling group's name.
                         type: string
                       region:
+                        description: region is the AWS region the group runs in.
                         type: string
-                    required:
-                    - asgName
-                    - region
                     type: object
                   awsEKS:
+                    description: awsEKS identifies an EKS managed node group.
                     properties:
                       clusterName:
+                        description: clusterName is the EKS cluster's name.
                         type: string
                       nodeGroupName:
+                        description: nodeGroupName is the managed node group's name.
                         type: string
                       region:
+                        description: region is the AWS region the cluster runs in.
                         type: string
-                    required:
-                    - clusterName
-                    - nodeGroupName
-                    - region
                     type: object
                   linodeLKE:
+                    description: linodeLKE identifies a Linode LKE node pool.
                     properties:
                       clusterID:
+                        description: clusterID is the LKE cluster's ID.
                         type: string
                       poolID:
+                        description: poolID is the node pool's ID.
                         type: string
-                    required:
-                    - clusterID
-                    - poolID
                     type: object
                 type: object
                 x-kubernetes-validations:
                 - message: only one providerRef variant may be set
                   rule: (has(self.awsEKS)?1:0)+(has(self.awsASG)?1:0)+(has(self.linodeLKE)?1:0)<=1
               role:
-                description: NodeGroupRole says whether this group is control-plane
-                  or worker nodes.
+                description: role says whether the group holds control-plane or worker
+                  nodes.
                 enum:
                 - ControlPlane
                 - Worker
                 type: string
               strategy:
-                description: NodeGroupStrategy is how nodes in this group get upgraded.
+                description: |-
+                  strategy is how the group's nodes are upgraded: in place, or by
+                  replacing each node with a new one.
                 enum:
                 - InPlace
                 - Replace
@@ -196,6 +246,8 @@ spec:
               targetVersion:
                 description: targetVersion is always a single-minor-version hop, set
                   by the parent KubernetesUpgrade.
+                maxLength: 64
+                minLength: 1
                 type: string
             required:
             - provider
@@ -268,38 +320,62 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               message:
+                description: |-
+                  message explains the current phase in a sentence, including why the
+                  group failed or paused.
                 type: string
               nodeProgress:
+                description: nodeProgress tracks each node through the current pass.
                 items:
                   description: NodeProgress tracks one node's upgrade progress within
                     the group.
                   properties:
                     completedAt:
+                      description: completedAt is when the node finished its current
+                        pass.
                       format: date-time
                       type: string
                     error:
+                      description: error is why the node's upgrade failed, if it did.
                       type: string
                     fromVersion:
+                      description: fromVersion is the node's kubelet version when
+                        its pass started.
                       type: string
                     name:
+                      description: name is the node's name.
+                      maxLength: 253
+                      minLength: 1
                       type: string
                     phase:
+                      description: |-
+                        phase is the node's step in the current pass, such as Draining,
+                        Upgrading, Upgraded, Ready or Failed. Empty means not started.
                       type: string
                     startedAt:
+                      description: startedAt is when the node's current pass started.
                       format: date-time
                       type: string
                     toVersion:
+                      description: toVersion is the version the node is being upgraded
+                        to.
                       type: string
                   required:
                   - name
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               observedGeneration:
+                description: observedGeneration is the spec generation the group started
+                  from.
                 format: int64
                 type: integer
               phase:
-                description: NodeGroupUpgradePhase is the current phase of this group's
-                  batch loop.
+                description: |-
+                  phase is where the group is in its batch loop. Conditions carry the
+                  detail; phase is the one-word summary shown by kubectl get.
                 enum:
                 - Pending
                 - Draining
@@ -309,12 +385,31 @@ spec:
                 - Failed
                 - Paused
                 type: string
+              stage:
+                description: |-
+                  stage is set only on control-plane groups whose provider upgrades in
+                  two passes (see UpgradeStage); empty means a single pass that
+                  upgrades each node completely.
+                enum:
+                - ControlPlaneComponents
+                - Kubelet
+                type: string
               totalNodes:
+                description: totalNodes is the number of nodes in the group.
                 format: int32
                 type: integer
               upgradedNodes:
+                description: upgradedNodes is how many of them finished the current
+                  pass.
                 format: int32
                 type: integer
+              waitingSince:
+                description: |-
+                  waitingSince is when the group started waiting on its current
+                  precheck or batch verification; it is what the timeouts in spec are
+                  measured from. Cleared when the wait ends or the group is paused.
+                format: date-time
+                type: string
             type: object
         required:
         - spec

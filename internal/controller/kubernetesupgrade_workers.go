@@ -61,7 +61,7 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 		case upgradev1alpha1.NGFailed:
 			setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 			ku.Status.Message = fmt.Sprintf("Worker group %q failed: %s", child.Name, child.Status.Message)
-			return ctrl.Result{}, r.Status().Update(ctx, ku)
+			return ctrl.Result{}, r.updateStatus(ctx, ku)
 		default:
 			allComplete = false
 		}
@@ -73,5 +73,5 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 	}
 
 	setKUPhase(ku, upgradev1alpha1.PhasePostchecks)
-	return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ku)
+	return ctrl.Result{}, r.updateStatus(ctx, ku)
 }

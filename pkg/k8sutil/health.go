@@ -18,12 +18,17 @@ package k8sutil
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -42,7 +47,49 @@ type EtcdQuorumStatus struct {
 	Healthy        bool
 	TotalMembers   int
 	HealthyMembers int
-	Reason         string
+	// HealthyNodes names the control-plane nodes whose member reported
+	// healthy, so ToleratesLosing can tell which members a batch would
+	// take down.
+	HealthyNodes []string
+	Reason       string
+}
+
+// ToleratesLosing reports whether etcd keeps its quorum while the members
+// on nodes are down. Upgrading a control-plane node restarts its member,
+// and a member that is already unhealthy cannot vote either, so the
+// healthy members outside nodes must still be a majority of all members.
+// A plain majority check is not enough: with one of three members already
+// down, 2/3 passes, and upgrading either healthy node then leaves 1/3.
+// Upgrading the unhealthy node itself is allowed, since that takes no vote
+// away.
+func (s EtcdQuorumStatus) ToleratesLosing(nodes []string) (bool, string) {
+	if s.TotalMembers == 0 {
+		return true, ""
+	}
+	disrupted := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		disrupted[n] = true
+	}
+	remaining := 0
+	for _, n := range s.HealthyNodes {
+		if !disrupted[n] {
+			remaining++
+		}
+	}
+	quorum := s.TotalMembers/2 + 1
+	if remaining >= quorum {
+		return true, ""
+	}
+	healthy := append([]string(nil), s.HealthyNodes...)
+	slices.Sort(healthy)
+	return false, fmt.Sprintf(
+		"upgrading %v would leave %d/%d etcd members healthy (healthy now: %v), need at least %d to keep quorum",
+		nodes,
+		remaining,
+		s.TotalMembers,
+		healthy,
+		quorum,
+	)
 }
 
 // CheckEtcdQuorumViaAPIServers queries each control-plane node's own
@@ -55,7 +102,11 @@ type EtcdQuorumStatus struct {
 // connection look healthy," not a raft-level view of the whole etcd
 // cluster (see the README for the tradeoff and the deferred, more
 // thorough etcdctl-based alternative).
-func CheckEtcdQuorumViaAPIServers(ctx context.Context, cfg *rest.Config, nodes []corev1.Node) (EtcdQuorumStatus, error) {
+func CheckEtcdQuorumViaAPIServers(
+	ctx context.Context,
+	cfg *rest.Config,
+	nodes []corev1.Node,
+) (EtcdQuorumStatus, error) {
 	transport, err := rest.TransportFor(cfg)
 	if err != nil {
 		return EtcdQuorumStatus{}, fmt.Errorf("building transport for control-plane health checks: %w", err)
@@ -65,28 +116,39 @@ func CheckEtcdQuorumViaAPIServers(ctx context.Context, cfg *rest.Config, nodes [
 		Timeout:   5 * time.Second,
 	}
 
-	urls := make([]string, 0, len(nodes))
+	// A node without an address still counts as a member: there is no
+	// evidence its etcd is healthy, so it must count against quorum.
+	endpoints := make(map[string]string, len(nodes))
 	for i := range nodes {
+		endpoints[nodes[i].Name] = ""
 		if addr := nodeInternalIP(&nodes[i]); addr != "" {
-			urls = append(urls, fmt.Sprintf("https://%s:6443/healthz/etcd", addr))
+			endpoints[nodes[i].Name] = fmt.Sprintf("https://%s:6443/healthz/etcd", addr)
 		}
 	}
-	return checkEtcdHealthzEndpoints(ctx, httpClient, urls), nil
+	return checkEtcdHealthzEndpoints(ctx, httpClient, endpoints), nil
 }
 
 // checkEtcdHealthzEndpoints is the directly-testable core: given a set of
 // /healthz/etcd URLs and an http.Client already configured with whatever
-// TLS/auth it needs, report whether a majority respond 200 OK.
-func checkEtcdHealthzEndpoints(ctx context.Context, httpClient *http.Client, urls []string) EtcdQuorumStatus {
-	if len(urls) == 0 {
+// TLS/auth it needs, report whether a majority respond 200 OK. endpoints
+// maps each node to its URL; an empty URL counts as unhealthy.
+func checkEtcdHealthzEndpoints(
+	ctx context.Context,
+	httpClient *http.Client,
+	endpoints map[string]string,
+) EtcdQuorumStatus {
+	if len(endpoints) == 0 {
 		return EtcdQuorumStatus{
 			Healthy: true,
 			Reason:  "no control-plane apiservers to check",
 		}
 	}
 
-	healthy := 0
-	for _, url := range urls {
+	var healthyNodes []string
+	for node, url := range endpoints {
+		if url == "" {
+			continue
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
 			continue
@@ -98,22 +160,122 @@ func checkEtcdHealthzEndpoints(ctx context.Context, httpClient *http.Client, url
 		ok := resp.StatusCode == http.StatusOK
 		_ = resp.Body.Close()
 		if ok {
-			healthy++
+			healthyNodes = append(healthyNodes, node)
 		}
 	}
+	slices.Sort(healthyNodes)
 
-	total := len(urls)
+	total := len(endpoints)
+	healthy := len(healthyNodes)
 	quorum := total/2 + 1
 	status := EtcdQuorumStatus{
 		TotalMembers:   total,
 		HealthyMembers: healthy,
+		HealthyNodes:   healthyNodes,
 	}
 	if healthy >= quorum {
 		status.Healthy = true
 		return status
 	}
-	status.Reason = fmt.Sprintf("only %d/%d control-plane apiservers report etcd healthy, need at least %d", healthy, total, quorum)
+	status.Reason = fmt.Sprintf(
+		"only %d/%d control-plane apiservers report etcd healthy, need at least %d",
+		healthy,
+		total,
+		quorum,
+	)
 	return status
+}
+
+// CheckAPIServersAtVersion asks each given control-plane node's own API
+// server - by IP, bypassing any load balancer - whether it is ready and
+// serving targetVersion or newer. ok is false (with a reason) until every
+// one is.
+// Unlike node or mirror-pod status, this reads the answer from the
+// running process itself, so it cannot report a version the API server
+// has not actually started serving.
+func CheckAPIServersAtVersion(
+	ctx context.Context,
+	cfg *rest.Config,
+	nodes []corev1.Node,
+	targetVersion string,
+) (bool, string, error) {
+	transport, err := rest.TransportFor(cfg)
+	if err != nil {
+		return false, "", fmt.Errorf("building transport for API server version checks: %w", err)
+	}
+	httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+
+	endpoints := make(map[string]string, len(nodes))
+	for i := range nodes {
+		addr := nodeInternalIP(&nodes[i])
+		if addr == "" {
+			return false, fmt.Sprintf("node %s has no InternalIP to reach its API server on", nodes[i].Name), nil
+		}
+		endpoints[nodes[i].Name] = fmt.Sprintf("https://%s:6443", addr)
+	}
+	ok, reason := checkAPIServerVersions(ctx, httpClient, endpoints, targetVersion)
+	return ok, reason, nil
+}
+
+// checkAPIServerVersions is the directly-testable core of
+// CheckAPIServersAtVersion: endpoints maps node name to API server base URL.
+func checkAPIServerVersions(
+	ctx context.Context,
+	httpClient *http.Client,
+	endpoints map[string]string,
+	targetVersion string,
+) (bool, string) {
+	names := make([]string, 0, len(endpoints))
+	for name := range endpoints {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	for _, name := range names {
+		base := endpoints[name]
+		if code, _, err := httpGet(ctx, httpClient, base+"/readyz"); err != nil || code != http.StatusOK {
+			return false, fmt.Sprintf("API server on node %s is not ready yet", name)
+		}
+		code, body, err := httpGet(ctx, httpClient, base+"/version")
+		if err != nil || code != http.StatusOK {
+			return false, fmt.Sprintf("could not read the version of the API server on node %s", name)
+		}
+		var info struct {
+			GitVersion string `json:"gitVersion"`
+		}
+		if err := json.Unmarshal(body, &info); err != nil {
+			return false, fmt.Sprintf("API server on node %s returned an unreadable version", name)
+		}
+		cmp, err := CompareVersions(info.GitVersion, targetVersion)
+		if err != nil {
+			return false, fmt.Sprintf("API server on node %s reports unparsable version %q", name, info.GitVersion)
+		}
+		// Newer is fine: a node already past this hop is skipped, not
+		// downgraded, and must not hold the group up forever.
+		if cmp < 0 {
+			return false, fmt.Sprintf(
+				"API server on node %s serves %s, waiting for %s",
+				name,
+				info.GitVersion,
+				targetVersion,
+			)
+		}
+	}
+	return true, ""
+}
+
+func httpGet(ctx context.Context, httpClient *http.Client, url string) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, body, err
 }
 
 func nodeInternalIP(node *corev1.Node) string {
@@ -191,7 +353,12 @@ func CheckControlPlaneHealth(ctx context.Context, c client.Client) (ControlPlane
 		return health, nil
 	}
 
-	health.Reason = fmt.Sprintf("only %d/%d control-plane nodes Ready, need at least %d for quorum", ready, total, quorum)
+	health.Reason = fmt.Sprintf(
+		"only %d/%d control-plane nodes Ready, need at least %d for quorum",
+		ready,
+		total,
+		quorum,
+	)
 	return health, nil
 }
 
@@ -224,4 +391,92 @@ func GetRunningEtcdVersion(ctx context.Context, c client.Client) (string, error)
 	// "3.5.24-0") that is not part of etcd's own release versioning.
 	version, _, _ := strings.Cut(tag, "-")
 	return "v" + version, nil
+}
+
+// CheckNodeSystemPods reports whether the pods that make a node useful
+// are running on it after an upgrade: its static pods (the control plane
+// on a kubeadm control-plane node) and its DaemonSet pods (CNI,
+// kube-proxy, storage and log agents). A node can report Ready at the new
+// version while none of these can start - for example, when its kubelet
+// cannot build pod environments - and moving on would then spread the
+// breakage to the next node.
+//
+// A DaemonSet pod only counts against the node when the same DaemonSet has
+// Ready pods elsewhere, so a DaemonSet that is broken everywhere (which no
+// node upgrade caused) does not block the upgrade. Static pods must always
+// be Ready.
+func CheckNodeSystemPods(ctx context.Context, c client.Client, nodeName string) (bool, string, error) {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.MatchingFields{NodeNameIndexField: nodeName}); err != nil {
+		return false, "", fmt.Errorf("listing pods on node %q: %w", nodeName, err)
+	}
+
+	var notReady []string
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded {
+			continue
+		}
+		if podReady(pod) {
+			continue
+		}
+		switch {
+		case isMirrorPod(pod):
+			notReady = append(notReady, describeNotReady(pod))
+		case isDaemonSetPod(pod):
+			worksElsewhere, err := daemonSetReadyElsewhere(ctx, c, pod)
+			if err != nil {
+				return false, "", err
+			}
+			if worksElsewhere {
+				notReady = append(notReady, describeNotReady(pod))
+			}
+		}
+	}
+	if len(notReady) == 0 {
+		return true, "", nil
+	}
+	slices.Sort(notReady)
+	return false, fmt.Sprintf("system pods on node %s are not ready: %v", nodeName, notReady), nil
+}
+
+// daemonSetReadyElsewhere reports whether the DaemonSet owning pod has at
+// least one Ready pod; pod itself is not Ready, so that pod is on another
+// node.
+func daemonSetReadyElsewhere(ctx context.Context, c client.Client, pod *corev1.Pod) (bool, error) {
+	for _, ref := range pod.OwnerReferences {
+		if ref.Kind != "DaemonSet" {
+			continue
+		}
+		var ds appsv1.DaemonSet
+		if err := c.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: ref.Name}, &ds); err != nil {
+			if apierrors.IsNotFound(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("getting DaemonSet %s/%s: %w", pod.Namespace, ref.Name, err)
+		}
+		return ds.Status.NumberReady > 0, nil
+	}
+	return false, nil
+}
+
+func podReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// describeNotReady names the pod and, when a container is stuck waiting,
+// why - the waiting reason (e.g. CreateContainerConfigError) is usually
+// what an operator needs to see.
+func describeNotReady(pod *corev1.Pod) string {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			return fmt.Sprintf("%s/%s (%s)", pod.Namespace, pod.Name, cs.State.Waiting.Reason)
+		}
+	}
+	return fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 }

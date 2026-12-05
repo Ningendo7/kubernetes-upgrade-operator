@@ -61,7 +61,12 @@ func TestCheckVersionSkew(t *testing.T) {
 	}{
 		{name: "same version", apiserverVersion: "v1.30.0", kubeletVersion: "v1.30.0", wantErr: false},
 		{name: "kubelet one minor behind", apiserverVersion: "v1.30.0", kubeletVersion: "v1.29.0", wantErr: false},
-		{name: "kubelet three minors behind (boundary)", apiserverVersion: "v1.30.0", kubeletVersion: "v1.27.0", wantErr: false},
+		{
+			name:             "kubelet three minors behind (boundary)",
+			apiserverVersion: "v1.30.0",
+			kubeletVersion:   "v1.27.0",
+			wantErr:          false,
+		},
 		{name: "kubelet four minors behind", apiserverVersion: "v1.30.0", kubeletVersion: "v1.26.0", wantErr: true},
 		{name: "kubelet newer than apiserver", apiserverVersion: "v1.29.0", kubeletVersion: "v1.30.0", wantErr: true},
 	}

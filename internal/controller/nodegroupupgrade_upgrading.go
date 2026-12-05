@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -35,18 +36,17 @@ import (
 
 func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-
 	active := activeBatch(ng.Status.NodeProgress)
 	if len(active) == 0 {
 		ng.Status.Phase = upgradev1alpha1.NGDraining
-		return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ng)
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
 	}
 
 	adapter, ok := r.Adapters.Get(ng.Spec.Provider)
 	if !ok {
 		ng.Status.Phase = upgradev1alpha1.NGFailed
 		ng.Status.Message = fmt.Sprintf("no adapter registered for provider %q", ng.Spec.Provider)
-		return ctrl.Result{}, r.Status().Update(ctx, ng)
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
 	}
 
 	uc := provider.UpgradeContext{
@@ -55,15 +55,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		Group:         ng,
 		TargetVersion: ng.Spec.TargetVersion,
 		RestConfig:    r.RestConfig,
-	}
-
-	ready, reason, err := adapter.Precheck(ctx, uc)
-	if err != nil {
-		return r.handleAdapterError(ctx, ng, "Precheck", err)
-	}
-	if !ready {
-		log.Info("adapter precheck not ready, waiting", "reason", reason)
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		APIReader:     r.APIReader,
 	}
 
 	batch, err := r.activeBatchNodes(ctx, active)
@@ -71,50 +63,54 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		return ctrl.Result{}, err
 	}
 
-	// A node can already be at or past ng.Spec.TargetVersion before this
-	// batch even starts - its group's target is computed from another,
-	// older member of the SAME group (see upgrade.GroupCurrentVersion,
-	// which takes the group's oldest node), or this KubernetesUpgrade was
-	// recreated and is re-processing a node it already finished on a
-	// prior run. Skip it entirely rather than dispatching a Job that
-	// would otherwise try to install an OLDER version over a newer one -
-	// this is the same regression class NextGroupTarget guards against
-	// at the group level, but a single NodeGroupUpgrade has one
-	// TargetVersion for every member node, so an individual node within
-	// the group needs its own guard here too.
-	remaining := make([]corev1.Node, 0, len(batch))
-	statusChanged := false
-	for _, node := range batch {
-		idx := findNodeProgress(ng.Status.NodeProgress, node.Name)
-		if idx == -1 {
-			remaining = append(remaining, node)
-			continue
-		}
-		cmp, cmpErr := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, ng.Spec.TargetVersion)
-		if cmpErr != nil {
-			// Can't tell - don't skip on an unparsable version, let the
-			// normal dispatch path run and surface a clearer error there.
-			remaining = append(remaining, node)
-			continue
-		}
-		if cmp >= 0 {
-			log.Info("node already at or past target version, skipping",
-				"node", node.Name, "current", node.Status.NodeInfo.KubeletVersion, "target", ng.Spec.TargetVersion)
-			ng.Status.NodeProgress[idx].Phase = "Upgraded"
-			statusChanged = true
-			continue
-		}
-		remaining = append(remaining, node)
-	}
-	batch = remaining
-
+	batch, statusChanged := skipNodesAtTarget(ctx, ng, batch)
 	if statusChanged {
-		if err := r.Status().Update(ctx, ng); err != nil {
+		if err := r.updateStatus(ctx, ng); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
 	if needsBegin(ng.Status.NodeProgress, active) {
+		// Precheck gates STARTING a batch only. Once a batch is dispatched
+		// it must not run again: upgrading a control-plane node restarts
+		// etcd and the API server, so Precheck legitimately reports
+		// unhealthy (or errors) mid-upgrade. Re-running it then would block
+		// polling, launch extra etcdctl Jobs onto the node being upgraded,
+		// and could fail the group while its upgrade is still running on
+		// the host. Post-batch health is Verify's job.
+		//
+		// A Precheck error counts as "not ready" rather than failing the
+		// group outright: the checks talk to API servers and etcd over the
+		// network, and a blip (a load balancer health check flapping, a
+		// leader election) must not end an upgrade. Either way the wait is
+		// bounded by spec.controlPlaneHealthTimeoutSeconds.
+		ready, reason, err := adapter.Precheck(ctx, uc)
+		if errors.Is(err, provider.ErrNotImplemented) {
+			return r.handleAdapterError(ctx, ng, "Precheck", err)
+		}
+		if err != nil {
+			reason = err.Error()
+		}
+		if err != nil || !ready {
+			limit := controlPlaneHealthTimeout(ng)
+			expired, started, waited := trackWait(ng, limit)
+			if expired {
+				ng.Status.Phase = upgradev1alpha1.NGFailed
+				ng.Status.Message = fmt.Sprintf("precheck still not passing after %s (limit %s), not starting the next batch: %s",
+					waited.Round(time.Second), limit, reason)
+				log.Info("Precheck timed out, failing group", "waited", waited, "reason", reason)
+				return ctrl.Result{}, r.updateStatus(ctx, ng)
+			}
+			log.Info("Adapter precheck not ready, waiting", "reason", reason, "waited", waited.Round(time.Second), "limit", limit)
+			if started {
+				if err := r.updateStatus(ctx, ng); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		}
+		endWait(ng)
+
 		if err := adapter.BeginBatch(ctx, uc, batch); err != nil {
 			return r.handleAdapterError(ctx, ng, "BeginBatch", err)
 		}
@@ -123,29 +119,112 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		// would stomp the "Upgraded" phase just set on a skipped node.
 		for _, node := range batch {
 			if idx := findNodeProgress(ng.Status.NodeProgress, node.Name); idx != -1 {
-				ng.Status.NodeProgress[idx].Phase = "Upgrading"
+				ng.Status.NodeProgress[idx].Phase = progressUpgrading
 			}
 		}
-		if err := r.Status().Update(ctx, ng); err != nil {
+		if err := r.updateStatus(ctx, ng); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
+	// A PollBatch error means progress could not be read, not that the
+	// upgrade failed (adapters report that as NodePhaseFailed). Upgrading
+	// a control-plane node restarts API servers, so reads can fail for a
+	// while; retry with backoff instead of failing a running upgrade.
 	results, err := adapter.PollBatch(ctx, uc, batch)
-	if err != nil {
+	if errors.Is(err, provider.ErrNotImplemented) {
 		return r.handleAdapterError(ctx, ng, "PollBatch", err)
 	}
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("polling batch progress: %w", err)
+	}
 
-	allUpgraded := true
+	allUpgraded, failed := recordPollResults(ng, results)
+	if failed {
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
+	}
+	if !allUpgraded {
+		// A node that dies mid-upgrade leaves its executor pod reported as
+		// running and its Job active indefinitely: nothing on the node is
+		// left to finish or fail it. Bound how long an in-place batch node
+		// may stay NotReady, as Verifying does, so the group fails with the
+		// reason instead of waiting forever. A kubelet restart or a quick
+		// reboot fits well inside the limit.
+		if notReady := notReadyNodes(ng, batch); len(notReady) > 0 {
+			limit := nodeReadyTimeout(ng)
+			expired, _, waited := trackWait(ng, limit)
+			if expired {
+				ng.Status.Phase = upgradev1alpha1.NGFailed
+				ng.Status.Message = fmt.Sprintf("nodes %v stayed NotReady for %s (limit %s) while being upgraded; the node may be down",
+					notReady, waited.Round(time.Second), limit)
+				log.Info("Node stayed NotReady during its upgrade, failing group", "nodes", notReady, "waited", waited)
+				r.event(ng, corev1.EventTypeWarning, "NodeNotReadyDuringUpgrade", "Upgrade", "%s", ng.Status.Message)
+				return ctrl.Result{}, r.updateStatus(ctx, ng)
+			}
+			log.Info("Node NotReady during its upgrade, waiting", "nodes", notReady, "waited", waited.Round(time.Second), "limit", limit)
+		} else {
+			endWait(ng)
+		}
+		if err := r.updateStatus(ctx, ng); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+
+	ng.Status.Phase = upgradev1alpha1.NGVerifying
+	now := metav1.Now()
+	ng.Status.WaitingSince = &now // bounds verification by spec.nodeReadyTimeoutSeconds
+	return ctrl.Result{}, r.updateStatus(ctx, ng)
+}
+
+// skipNodesAtTarget marks batch nodes already at or past the group's
+// target as Upgraded and returns the rest, reporting whether it changed
+// status. A node can get there before its batch starts: the group's target
+// comes from its oldest member (see upgrade.GroupCurrentVersion), or a
+// recreated KubernetesUpgrade is revisiting a node it already finished.
+// Dispatching a Job anyway would install an older version over a newer
+// one. NextGroupTarget guards against that for whole groups, but a group
+// has one target for every member, so each node needs its own guard.
+func skipNodesAtTarget(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
+	batch []corev1.Node) ([]corev1.Node, bool) {
+	remaining := make([]corev1.Node, 0, len(batch))
+	changed := false
+	for _, node := range batch {
+		idx := findNodeProgress(ng.Status.NodeProgress, node.Name)
+		if idx == -1 {
+			remaining = append(remaining, node)
+			continue
+		}
+		// An unparsable version is not skipped: the normal dispatch path
+		// surfaces a clearer error for it.
+		cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, ng.Spec.TargetVersion)
+		if err != nil || cmp < 0 {
+			remaining = append(remaining, node)
+			continue
+		}
+		logf.FromContext(ctx).Info("Skipped Node already at or past the target version",
+			"node", node.Name, "current", node.Status.NodeInfo.KubeletVersion, "target", ng.Spec.TargetVersion)
+		ng.Status.NodeProgress[idx].Phase = progressUpgraded
+		changed = true
+	}
+	return remaining, changed
+}
+
+// recordPollResults copies the provider's per-node results into status.
+// It reports whether every node has finished, and whether one failed, in
+// which case the group is marked Failed and the caller should stop.
+func recordPollResults(ng *upgradev1alpha1.NodeGroupUpgrade, results []provider.NodeResult) (allUpgraded, failed bool) {
+	allUpgraded = true
 	for _, res := range results {
 		idx := findNodeProgress(ng.Status.NodeProgress, res.NodeName)
 		if idx == -1 {
 			continue
 		}
-		wasTerminal := ng.Status.NodeProgress[idx].Phase == "Upgraded" || ng.Status.NodeProgress[idx].Phase == "Failed"
+		np := &ng.Status.NodeProgress[idx]
+		wasTerminal := np.Phase == progressUpgraded || np.Phase == progressFailed
 		switch res.Phase {
 		case provider.NodePhaseUpgraded:
-			ng.Status.NodeProgress[idx].Phase = "Upgraded"
+			np.Phase = progressUpgraded
 			if !wasTerminal {
 				obs.ExecutorJobTotal.WithLabelValues(string(ng.Spec.Provider), "upgrade", "succeeded").Inc()
 			}
@@ -154,28 +233,19 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 			if res.Error != nil {
 				msg = res.Error.Error()
 			}
-			ng.Status.NodeProgress[idx].Phase = "Failed"
-			ng.Status.NodeProgress[idx].Error = msg
+			np.Phase = progressFailed
+			np.Error = msg
 			if !wasTerminal {
 				obs.ExecutorJobTotal.WithLabelValues(string(ng.Spec.Provider), "upgrade", "failed").Inc()
 			}
 			ng.Status.Phase = upgradev1alpha1.NGFailed
 			ng.Status.Message = fmt.Sprintf("node %q failed to upgrade: %s", res.NodeName, msg)
-			return ctrl.Result{}, r.Status().Update(ctx, ng)
+			return false, true
 		default:
 			allUpgraded = false
 		}
 	}
-
-	if !allUpgraded {
-		if err := r.Status().Update(ctx, ng); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-	}
-
-	ng.Status.Phase = upgradev1alpha1.NGVerifying
-	return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ng)
+	return allUpgraded, false
 }
 
 // handleAdapterError distinguishes "this provider isn't implemented yet"
@@ -185,20 +255,37 @@ func (r *NodeGroupUpgradeReconciler) handleAdapterError(ctx context.Context, ng 
 	if errors.Is(err, provider.ErrNotImplemented) {
 		ng.Status.Phase = upgradev1alpha1.NGPaused
 		ng.Status.Message = fmt.Sprintf("%s: provider %q is not yet implemented", step, ng.Spec.Provider)
-		if r.Recorder != nil {
-			r.Recorder.Event(ng, corev1.EventTypeWarning, "ProviderNotImplemented", ng.Status.Message)
-		}
-		return ctrl.Result{}, r.Status().Update(ctx, ng)
+		r.event(ng, corev1.EventTypeWarning, "ProviderNotImplemented", step, "%s", ng.Status.Message)
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
 	}
 	ng.Status.Phase = upgradev1alpha1.NGFailed
 	ng.Status.Message = fmt.Sprintf("%s: %v", step, err)
-	return ctrl.Result{}, r.Status().Update(ctx, ng)
+	return ctrl.Result{}, r.updateStatus(ctx, ng)
+}
+
+// notReadyNodes names the batch nodes still being upgraded in place that
+// are not Ready. Replace deletes nodes by design, so it is not checked.
+func notReadyNodes(ng *upgradev1alpha1.NodeGroupUpgrade, batch []corev1.Node) []string {
+	if ng.Spec.Strategy != upgradev1alpha1.StrategyInPlace {
+		return nil
+	}
+	var names []string
+	for i := range batch {
+		idx := findNodeProgress(ng.Status.NodeProgress, batch[i].Name)
+		if idx == -1 || ng.Status.NodeProgress[idx].Phase == progressUpgraded {
+			continue
+		}
+		if !k8sutil.IsNodeReady(&batch[i]) {
+			names = append(names, batch[i].Name)
+		}
+	}
+	return names
 }
 
 func needsBegin(progress []upgradev1alpha1.NodeProgress, active []string) bool {
 	for _, name := range active {
 		idx := findNodeProgress(progress, name)
-		if idx != -1 && progress[idx].Phase != "Upgrading" && progress[idx].Phase != "Upgraded" {
+		if idx != -1 && progress[idx].Phase != progressUpgrading && progress[idx].Phase != progressUpgraded {
 			return true
 		}
 	}

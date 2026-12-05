@@ -25,6 +25,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -35,8 +37,6 @@ import (
 )
 
 func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (ctrl.Result, error) {
-	// log := logf.FromContext(ctx)
-
 	active := activeBatch(ng.Status.NodeProgress)
 	if len(active) == 0 {
 		next, err := nextBatchFor(ng)
@@ -44,10 +44,19 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 			return ctrl.Result{}, err
 		}
 		if len(next) == 0 {
+			if ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents {
+				startKubeletStage(ng)
+				logf.FromContext(ctx).Info("Upgraded control-plane components on every node, starting kubelet stage")
+				return ctrl.Result{}, r.updateStatus(ctx, ng)
+			}
 			ng.Status.Phase = upgradev1alpha1.NGComplete
-			return ctrl.Result{}, r.Status().Update(ctx, ng)
+			return ctrl.Result{}, r.updateStatus(ctx, ng)
 		}
 
+		phase := progressDraining
+		if ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents {
+			phase = progressQueued
+		}
 		now := metav1.Now()
 		for _, name := range next {
 			idx := findNodeProgress(ng.Status.NodeProgress, name)
@@ -55,26 +64,37 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 				continue
 			}
 			ng.Status.NodeProgress[idx].StartedAt = &now
-			ng.Status.NodeProgress[idx].Phase = "Draining"
+			ng.Status.NodeProgress[idx].Phase = phase
 			if node, err := k8sutil.GetNode(ctx, r.Client, name); err == nil {
 				ng.Status.NodeProgress[idx].FromVersion = node.Status.NodeInfo.KubeletVersion
 			}
 		}
 		active = next
-		if err := r.Status().Update(ctx, ng); err != nil {
+		if err := r.updateStatus(ctx, ng); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
+	// Upgrading control-plane components only replaces static pods, which
+	// draining would not move anyway; workloads keep running. Nodes are
+	// drained once, before their kubelet is upgraded.
+	if ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents {
+		ng.Status.Phase = upgradev1alpha1.NGUpgrading
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
+	}
+
 	drainOpts := k8sutil.DrainOptions{
 		GracePeriodSeconds: toInt64Ptr(ng.Spec.Drain.GracePeriodSeconds),
-		IgnoreDaemonSets:   ng.Spec.Drain.IgnoreDaemonSets,
-		DeleteEmptyDirData: ng.Spec.Drain.DeleteEmptyDirData,
+		IgnoreDaemonSets:   ptr.Deref(ng.Spec.Drain.IgnoreDaemonSets, true),
+		DeleteEmptyDirData: ptr.Deref(ng.Spec.Drain.DeleteEmptyDirData, true),
+	}
+	if r.SelfPod.Name != "" {
+		drainOpts.ExemptPods = []types.NamespacedName{r.SelfPod}
 	}
 
 	allDrained := true
 	for _, name := range active {
-		if err := k8sutil.Cordon(ctx, r.Client, name); err != nil {
+		if err := k8sutil.Cordon(ctx, r.Client, name, cordonOwner(ng)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("cordoning node %q: %w", name, err)
 		}
 
@@ -91,7 +111,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 
 		if result.Remaining() == 0 {
 			if idx := findNodeProgress(ng.Status.NodeProgress, name); idx != -1 {
-				ng.Status.NodeProgress[idx].Phase = "Drained"
+				ng.Status.NodeProgress[idx].Phase = progressDrained
 			}
 			continue
 		}
@@ -103,14 +123,14 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 	}
 
 	if !allDrained {
-		if err := r.Status().Update(ctx, ng); err != nil {
+		if err := r.updateStatus(ctx, ng); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
 	ng.Status.Phase = upgradev1alpha1.NGUpgrading
-	return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ng)
+	return ctrl.Result{}, r.updateStatus(ctx, ng)
 }
 
 // handleStuckDrain reports (via a condition) or, if the caller has opted
@@ -146,16 +166,33 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 	log.Info("drain timeout exceeded and force is set, force-deleting blocked pods", "node", nodeName, "blocked", result.Blocked())
 	for _, b := range result.Blocked() {
 		pod := corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: b.Namespace,
-				Name:      b.Name,
-			},
+			Namespace: b.Namespace,
+			Name:      b.Name,
 		}
-		if err := r.Client.Delete(ctx, &pod); err != nil && !apierrors.IsNotFound(err) {
+		if err := r.Delete(ctx, &pod); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("force-deleting pod %s/%s: %w", b.Namespace, b.Name, err)
 		}
 	}
 	return nil
+}
+
+// startKubeletStage moves a control-plane group from the components stage
+// to the kubelet stage, so every node is batched again from the start.
+// Nodes Pending found needing no work in this pass stay finished: a node
+// already at the target has nothing to upgrade in either stage, and
+// batching it again would drain it for nothing.
+func startKubeletStage(ng *upgradev1alpha1.NodeGroupUpgrade) {
+	ng.Status.Stage = upgradev1alpha1.StageKubelet
+	ng.Status.UpgradedNodes = 0
+	for i := range ng.Status.NodeProgress {
+		switch ng.Status.NodeProgress[i].Phase {
+		case progressAlreadyAtTarget, progressDeferred:
+			continue
+		}
+		ng.Status.NodeProgress[i].Phase = ""
+		ng.Status.NodeProgress[i].StartedAt = nil
+		ng.Status.NodeProgress[i].CompletedAt = nil
+	}
 }
 
 func activeBatch(progress []upgradev1alpha1.NodeProgress) []string {

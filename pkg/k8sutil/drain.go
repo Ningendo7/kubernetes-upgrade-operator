@@ -25,19 +25,36 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // NodeNameIndexField is the field index key that must be registered via
-// mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, NodeNameIndexField, ...)
+// mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, NodeNameIndexField, PodNodeName)
 // before DrainNode can list pods by node.
 const NodeNameIndexField = "spec.nodeName"
+
+// PodNodeName is the indexer for NodeNameIndexField. Unscheduled pods are
+// left out of the index.
+func PodNodeName(obj client.Object) []string {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok || pod.Spec.NodeName == "" {
+		return nil
+	}
+	return []string{pod.Spec.NodeName}
+}
 
 // DrainOptions controls how DrainNode evicts pods from a node.
 type DrainOptions struct {
 	GracePeriodSeconds *int64
 	IgnoreDaemonSets   bool
 	DeleteEmptyDirData bool
+	// ExemptPods are left running on the node and reported Skipped. The
+	// operator lists its own pod here: if it evicts itself from the node
+	// it is draining, a cluster with nowhere else to run it (one worker
+	// behind a tainted control plane, or a single node) is left with
+	// nothing to finish the upgrade or uncordon the node.
+	ExemptPods []types.NamespacedName
 }
 
 // PodDrainState is one pod's explicit state within a drain pass. Every pod
@@ -127,13 +144,20 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 			result.Pods = append(result.Pods, skipped(pod, "static/mirror pod, managed directly by kubelet"))
 			continue
 		}
+		if isExemptPod(pod, opts.ExemptPods) {
+			result.Pods = append(result.Pods, skipped(pod, "exempt from drain (the upgrade operator's own pod)"))
+			continue
+		}
 		if opts.IgnoreDaemonSets && isDaemonSetPod(pod) {
 			result.Pods = append(result.Pods, skipped(pod, "DaemonSet-owned pod, ignored per drain policy"))
 			continue
 		}
 
 		if !opts.DeleteEmptyDirData && usesEmptyDir(pod) {
-			result.Pods = append(result.Pods, blocked(pod, "pod uses emptyDir volumes; set drain.deleteEmptyDirData to allow eviction"))
+			result.Pods = append(
+				result.Pods,
+				blocked(pod, "pod uses emptyDir volumes; set drain.deleteEmptyDirData to allow eviction"),
+			)
 			continue
 		}
 
@@ -146,10 +170,8 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 		}
 
 		eviction := &policyv1.Eviction{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      pod.Name,
-				Namespace: pod.Namespace,
-			},
+			Name:      pod.Name,
+			Namespace: pod.Namespace,
 			DeleteOptions: &metav1.DeleteOptions{
 				GracePeriodSeconds: opts.GracePeriodSeconds,
 			},
@@ -158,7 +180,10 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 		if err := c.SubResource("eviction").Create(ctx, pod, eviction); err != nil {
 			switch {
 			case apierrors.IsTooManyRequests(err):
-				result.Pods = append(result.Pods, blocked(pod, fmt.Sprintf("eviction blocked, likely by a PodDisruptionBudget: %v", err)))
+				result.Pods = append(
+					result.Pods,
+					blocked(pod, fmt.Sprintf("eviction blocked, likely by a PodDisruptionBudget: %v", err)),
+				)
 			case apierrors.IsNotFound(err):
 				// Already gone - not this node's concern anymore.
 			default:
@@ -188,6 +213,15 @@ func blocked(pod *corev1.Pod, reason string) PodStatus {
 func isMirrorPod(pod *corev1.Pod) bool {
 	_, ok := pod.Annotations["kubernetes.io/config.mirror"]
 	return ok
+}
+
+func isExemptPod(pod *corev1.Pod, exempt []types.NamespacedName) bool {
+	for _, e := range exempt {
+		if e.Name == pod.Name && e.Namespace == pod.Namespace {
+			return true
+		}
+	}
+	return false
 }
 
 func isDaemonSetPod(pod *corev1.Pod) bool {

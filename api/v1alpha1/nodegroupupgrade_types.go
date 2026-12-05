@@ -58,20 +58,28 @@ const (
 // NodeGroupUpgradeSpec defines the desired state of NodeGroupUpgrade
 type NodeGroupUpgradeSpec struct {
 	// targetVersion is always a single-minor-version hop, set by the parent KubernetesUpgrade.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
 	// +required
-	TargetVersion string `json:"targetVersion"`
+	TargetVersion string `json:"targetVersion,omitempty"`
 
+	// role says whether the group holds control-plane or worker nodes.
 	// +required
-	Role NodeGroupRole `json:"role"`
+	Role NodeGroupRole `json:"role,omitempty"`
+	// provider selects the adapter that upgrades the group's nodes.
 	// +required
-	Provider ProviderType `json:"provider"`
+	Provider ProviderType `json:"provider,omitempty"`
+	// strategy is how the group's nodes are upgraded: in place, or by
+	// replacing each node with a new one.
 	// +required
-	Strategy NodeGroupStrategy `json:"strategy"`
+	Strategy NodeGroupStrategy `json:"strategy,omitempty"`
 
 	// nodeSelector is how group membership is computed live, each reconcile.
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 	// nodes is a stable snapshot of member node names, used for ordering/progress tracking.
+	// Discovery replaces it as a whole.
+	// +listType=atomic
 	// +optional
 	Nodes []string `json:"nodes,omitempty"`
 
@@ -80,64 +88,123 @@ type NodeGroupUpgradeSpec struct {
 	// +optional
 	ProviderRef *ProviderRef `json:"providerRef,omitempty"`
 
+	// batchSize is how many nodes are upgraded at once. Takes precedence
+	// over maxUnavailable. Always 1 for a control-plane group.
 	// +optional
 	BatchSize *int32 `json:"batchSize,omitempty"`
+	// maxUnavailable is how many nodes may be upgraded at once, as a count
+	// or a percentage of the group. Ignored when batchSize is set.
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+	// drain controls how each node is drained before its kubelet is upgraded.
 	// +optional
 	Drain DrainPolicy `json:"drain,omitempty"`
+
+	// nodeReadyTimeoutSeconds bounds how long a batch may take to verify
+	// once its upgrade finished: nodes Ready at the target version, their
+	// system pods running, and the provider's own checks. When it runs
+	// out the group fails, leaving the batch cordoned for a human, rather
+	// than waiting forever on a node that is not coming back healthy.
+	// +optional
+	// +default=600
+	// +kubebuilder:validation:Minimum=1
+	NodeReadyTimeoutSeconds *int32 `json:"nodeReadyTimeoutSeconds,omitempty"`
+
+	// controlPlaneHealthTimeoutSeconds bounds how long the provider's
+	// precheck (control-plane health, etcd quorum) may keep failing before
+	// the next batch starts. When it runs out the group fails with the
+	// precheck's reason instead of waiting forever.
+	// +optional
+	// +default=900
+	// +kubebuilder:validation:Minimum=1
+	ControlPlaneHealthTimeoutSeconds *int32 `json:"controlPlaneHealthTimeoutSeconds,omitempty"`
 
 	// hold is set/cleared by the parent KubernetesUpgrade controller to
 	// sequence control-plane-before-workers. Not normally hand-edited.
 	// +optional
 	Hold bool `json:"hold,omitempty"`
 
+	// paused halts this group when true. The parent KubernetesUpgrade sets
+	// it from groupOverrides[].pause, and for a group whose provider was
+	// only guessed until someone confirms it.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 }
 
+// ProviderRef identifies the group in its provider's own API. Discovery
+// fills in what the nodes' labels and providerIDs reveal, so any field may
+// be empty.
 // +kubebuilder:validation:XValidation:rule="(has(self.awsEKS)?1:0)+(has(self.awsASG)?1:0)+(has(self.linodeLKE)?1:0)<=1",message="only one providerRef variant may be set"
 type ProviderRef struct {
+	// awsEKS identifies an EKS managed node group.
 	// +optional
 	AWSEKS *AWSEKSNodeGroupRef `json:"awsEKS,omitempty"`
+	// awsASG identifies a self-managed AWS Auto Scaling group.
 	// +optional
 	AWSASG *AWSAutoScalingGroupRef `json:"awsASG,omitempty"`
+	// linodeLKE identifies a Linode LKE node pool.
 	// +optional
 	LinodeLKE *LinodeLKEPoolRef `json:"linodeLKE,omitempty"`
 }
 
+// AWSEKSNodeGroupRef identifies an EKS managed node group.
 type AWSEKSNodeGroupRef struct {
-	ClusterName   string `json:"clusterName"`
-	NodeGroupName string `json:"nodeGroupName"`
-	Region        string `json:"region"`
+	// clusterName is the EKS cluster's name.
+	// +optional
+	ClusterName string `json:"clusterName,omitempty"`
+	// nodeGroupName is the managed node group's name.
+	// +optional
+	NodeGroupName string `json:"nodeGroupName,omitempty"`
+	// region is the AWS region the cluster runs in.
+	// +optional
+	Region string `json:"region,omitempty"`
 }
 
+// AWSAutoScalingGroupRef identifies a self-managed AWS Auto Scaling group.
 type AWSAutoScalingGroupRef struct {
-	ASGName string `json:"asgName"`
-	Region  string `json:"region"`
+	// asgName is the Auto Scaling group's name.
+	// +optional
+	ASGName string `json:"asgName,omitempty"`
+	// region is the AWS region the group runs in.
+	// +optional
+	Region string `json:"region,omitempty"`
 }
 
+// LinodeLKEPoolRef identifies a Linode LKE node pool.
 type LinodeLKEPoolRef struct {
-	ClusterID string `json:"clusterID"`
-	PoolID    string `json:"poolID"`
+	// clusterID is the LKE cluster's ID.
+	// +optional
+	ClusterID string `json:"clusterID,omitempty"`
+	// poolID is the node pool's ID.
+	// +optional
+	PoolID string `json:"poolID,omitempty"`
 }
 
 // DrainPolicy controls how nodes in this group are cordoned/drained.
 type DrainPolicy struct {
+	// timeoutSeconds is how long a drain may stay blocked, for example by a
+	// PodDisruptionBudget, before force decides what happens next.
 	// +optional
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
-	// force, if true, force-evicts pods after timeoutSeconds instead of pausing.
+	// force force-evicts pods after timeoutSeconds instead of pausing.
 	// +optional
-	// +kubebuilder:default=false
 	Force bool `json:"force,omitempty"`
+	// gracePeriodSeconds overrides each evicted pod's termination grace period.
 	// +optional
 	GracePeriodSeconds *int32 `json:"gracePeriodSeconds,omitempty"`
+	// ignoreDaemonSets leaves DaemonSet pods on the node; draining them is
+	// pointless because their controller puts them straight back. Defaults
+	// to true. A pointer, so that false survives serialization rather than
+	// being dropped and defaulted back to true.
 	// +optional
-	// +kubebuilder:default=true
-	IgnoreDaemonSets bool `json:"ignoreDaemonSets,omitempty"`
+	// +default=true
+	IgnoreDaemonSets *bool `json:"ignoreDaemonSets,omitempty"`
+	// deleteEmptyDirData allows evicting pods that use emptyDir volumes,
+	// whose data is lost when the pod leaves the node. Defaults to true;
+	// when false, such pods block the drain.
 	// +optional
-	// +kubebuilder:default=true
-	DeleteEmptyDirData bool `json:"deleteEmptyDirData,omitempty"`
+	// +default=true
+	DeleteEmptyDirData *bool `json:"deleteEmptyDirData,omitempty"`
 }
 
 // NodeGroupUpgradePhase is the current phase of this group's batch loop.
@@ -154,42 +221,92 @@ const (
 	NGPaused    NodeGroupUpgradePhase = "Paused"
 )
 
+// UpgradeStage is the pass a control-plane group is in when its provider
+// upgrades control-plane components and kubelets separately.
+// +kubebuilder:validation:Enum=ControlPlaneComponents;Kubelet
+type UpgradeStage string
+
+const (
+	// StageControlPlaneComponents upgrades the control-plane components
+	// (API server, controller manager, scheduler, etcd) on every node,
+	// leaving kubelets alone and nodes schedulable.
+	StageControlPlaneComponents UpgradeStage = "ControlPlaneComponents"
+	// StageKubelet then drains each node and upgrades its kubelet. It
+	// starts only once every node finished the components stage: a kubelet
+	// must never be newer than any API server it can reach, and a
+	// control-plane kubelet usually reaches all of them through the
+	// load balancer.
+	StageKubelet UpgradeStage = "Kubelet"
+)
+
 // NodeGroupUpgradeStatus defines the observed state of NodeGroupUpgrade.
 type NodeGroupUpgradeStatus struct {
-	// +optional
-	Phase NodeGroupUpgradePhase `json:"phase,omitempty"`
-	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-
 	// conditions represent the current state of the NodeGroupUpgrade resource.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// phase is where the group is in its batch loop. Conditions carry the
+	// detail; phase is the one-word summary shown by kubectl get.
+	// +optional
+	Phase NodeGroupUpgradePhase `json:"phase,omitempty"`
+	// stage is set only on control-plane groups whose provider upgrades in
+	// two passes (see UpgradeStage); empty means a single pass that
+	// upgrades each node completely.
+	// +optional
+	Stage UpgradeStage `json:"stage,omitempty"`
+	// observedGeneration is the spec generation the group started from.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// totalNodes is the number of nodes in the group.
 	// +optional
 	TotalNodes int32 `json:"totalNodes,omitempty"`
+	// upgradedNodes is how many of them finished the current pass.
 	// +optional
 	UpgradedNodes int32 `json:"upgradedNodes,omitempty"`
+	// nodeProgress tracks each node through the current pass.
+	// +listType=map
+	// +listMapKey=name
 	// +optional
 	NodeProgress []NodeProgress `json:"nodeProgress,omitempty"`
+	// message explains the current phase in a sentence, including why the
+	// group failed or paused.
 	// +optional
 	Message string `json:"message,omitempty"`
+
+	// waitingSince is when the group started waiting on its current
+	// precheck or batch verification; it is what the timeouts in spec are
+	// measured from. Cleared when the wait ends or the group is paused.
+	// +optional
+	WaitingSince *metav1.Time `json:"waitingSince,omitempty"`
 }
 
 // NodeProgress tracks one node's upgrade progress within the group.
 type NodeProgress struct {
-	Name string `json:"name"`
+	// name is the node's name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Name string `json:"name,omitempty"`
+	// phase is the node's step in the current pass, such as Draining,
+	// Upgrading, Upgraded, Ready or Failed. Empty means not started.
 	// +optional
 	Phase string `json:"phase,omitempty"`
+	// fromVersion is the node's kubelet version when its pass started.
 	// +optional
 	FromVersion string `json:"fromVersion,omitempty"`
+	// toVersion is the version the node is being upgraded to.
 	// +optional
 	ToVersion string `json:"toVersion,omitempty"`
+	// error is why the node's upgrade failed, if it did.
 	// +optional
 	Error string `json:"error,omitempty"`
+	// startedAt is when the node's current pass started.
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// completedAt is when the node finished its current pass.
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
@@ -207,7 +324,7 @@ type NodeGroupUpgrade struct {
 
 	// spec defines the desired state of NodeGroupUpgrade
 	// +required
-	Spec NodeGroupUpgradeSpec `json:"spec"`
+	Spec NodeGroupUpgradeSpec `json:"spec,omitzero"`
 
 	// status defines the observed state of NodeGroupUpgrade
 	// +optional

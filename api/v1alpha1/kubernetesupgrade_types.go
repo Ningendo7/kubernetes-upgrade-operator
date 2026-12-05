@@ -28,13 +28,20 @@ import (
 // KubernetesUpgradeSpec defines the desired state of KubernetesUpgrade
 type KubernetesUpgradeSpec struct {
 	// targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
+	// It cannot be changed: the upgrade plan is fixed when the upgrade starts, so an
+	// edit would be silently ignored. Create a new KubernetesUpgrade instead.
+	// Versions the cluster cannot reach from where it is (a downgrade without
+	// safety.allowDowngrade, or too many minor versions ahead) fail the upgrade
+	// before any node is touched, with the reason in status.message.
 	// +kubebuilder:validation:Pattern=`^v?\d+\.\d+\.\d+.*$`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="targetVersion is immutable; create a new KubernetesUpgrade to change it"
 	// +required
-	TargetVersion string `json:"targetVersion"`
+	TargetVersion string `json:"targetVersion,omitempty"`
 
 	// paused halts all reconciliation for this upgrade when true.
 	// +optional
-	// +kubebuilder:default=false
 	Paused bool `json:"paused,omitempty"`
 
 	// scope narrows which nodes are considered part of this upgrade.
@@ -49,6 +56,9 @@ type KubernetesUpgradeSpec struct {
 
 	// groupOverrides lets you tweak a specific *discovered* node group
 	// (matched by groupName) without hand-authoring the whole child object.
+	// At most one override per group.
+	// +listType=map
+	// +listMapKey=groupName
 	// +optional
 	GroupOverrides []NodeGroupOverride `json:"groupOverrides,omitempty"`
 
@@ -66,27 +76,48 @@ type UpgradeScope struct {
 
 // UpgradeDefaults are cluster-wide fallbacks for discovered node groups.
 type UpgradeDefaults struct {
+	// maxUnavailable is how many nodes of a worker group may be upgraded at
+	// once, as a count or a percentage of the group. Ignored when batchSize
+	// is set. Control-plane groups always upgrade one node at a time.
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+	// batchSize is how many nodes of a worker group are upgraded at once.
+	// Takes precedence over maxUnavailable.
 	// +optional
 	BatchSize *int32 `json:"batchSize,omitempty"`
+	// drainTimeoutSeconds is how long draining a node may be blocked, for
+	// example by a PodDisruptionBudget, before forceDrainAfterTimeout decides
+	// what happens next.
 	// +optional
 	DrainTimeoutSeconds *int32 `json:"drainTimeoutSeconds,omitempty"`
+	// forceDrainAfterTimeout force-evicts the pods still blocking
+	// a drain once drainTimeoutSeconds passes. When false, the group pauses
+	// for a human instead.
 	// +optional
 	ForceDrainAfterTimeout *bool `json:"forceDrainAfterTimeout,omitempty"`
+	// nodeReadyTimeoutSeconds bounds how long each upgraded batch may take
+	// to come back healthy (Ready at the target version, system pods
+	// running) before its group fails. Defaults to 600 on every group.
 	// +optional
+	// +kubebuilder:validation:Minimum=1
 	NodeReadyTimeoutSeconds *int32 `json:"nodeReadyTimeoutSeconds,omitempty"`
 }
 
 // NodeGroupOverride overrides discovery-computed settings for one named node group.
 type NodeGroupOverride struct {
 	// groupName must match a group name produced by discovery.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
 	// +required
-	GroupName string `json:"groupName"`
+	GroupName string `json:"groupName,omitempty"`
+	// strategy overrides how the group's nodes are upgraded. Setting it also
+	// confirms a group whose provider was only guessed (heuristic=true).
 	// +optional
 	Strategy *NodeGroupStrategy `json:"strategy,omitempty"`
+	// maxUnavailable overrides spec.defaults.maxUnavailable for this group.
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+	// batchSize overrides spec.defaults.batchSize for this group.
 	// +optional
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// pause halts only this group, leaving others to proceed.
@@ -107,15 +138,19 @@ type NodeGroupOverride struct {
 
 // SafetyPolicy holds cluster-wide guardrails.
 type SafetyPolicy struct {
-	// requireEtcdQuorum gates control-plane node upgrades on a quorum/health check.
+	// controlPlaneHealthTimeoutSeconds bounds how long the control-plane
+	// health and etcd quorum checks may keep failing before a batch starts,
+	// after which the group fails instead of waiting forever. Defaults to
+	// 900 on every group.
 	// +optional
-	// +kubebuilder:default=true
-	RequireEtcdQuorum bool `json:"requireEtcdQuorum,omitempty"`
-	// +optional
+	// +kubebuilder:validation:Minimum=1
 	ControlPlaneHealthTimeoutSeconds *int32 `json:"controlPlaneHealthTimeoutSeconds,omitempty"`
-	// allowDowngrade permits targetVersion to be lower than the cluster's current version.
+	// allowDowngrade has no effect. A targetVersion lower than the cluster's
+	// current version always fails the upgrade during discovery, before any
+	// node is touched: node groups are only ever moved to a newer version,
+	// so an accepted downgrade would drain nodes without changing them.
+	// The field is kept so existing objects that set it stay valid.
 	// +optional
-	// +kubebuilder:default=false
 	AllowDowngrade bool `json:"allowDowngrade,omitempty"`
 }
 
@@ -137,16 +172,19 @@ const (
 
 // KubernetesUpgradeStatus defines the observed state of KubernetesUpgrade.
 type KubernetesUpgradeStatus struct {
-	// +optional
-	Phase KubernetesUpgradePhase `json:"phase,omitempty"`
-	// +optional
-	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-
 	// conditions represent the current state of the KubernetesUpgrade resource.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// phase is where the upgrade is in its state machine. Conditions carry
+	// the detail; phase is the one-word summary shown by kubectl get.
+	// +optional
+	Phase KubernetesUpgradePhase `json:"phase,omitempty"`
+	// observedGeneration is the spec generation the upgrade started from.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// startingVersion is captured once, at first reconcile, as the baseline for stepPlan.
 	// +optional
@@ -154,49 +192,85 @@ type KubernetesUpgradeStatus struct {
 
 	// stepPlan is the computed sequence of single-minor-version hops needed to
 	// reach targetVersion, persisted for idempotency/resumability.
+	// +listType=atomic
 	// +optional
 	StepPlan []UpgradeStep `json:"stepPlan,omitempty"`
+	// currentStepIndex is the index in stepPlan of the hop in progress.
 	// +optional
 	CurrentStepIndex int32 `json:"currentStepIndex,omitempty"`
 
+	// controlPlane summarizes the control-plane group during this hop.
 	// +optional
 	ControlPlane ControlPlaneUpgradeStatus `json:"controlPlane,omitempty"`
+	// discoveredGroups lists the node groups found in this hop, one per
+	// NodeGroupUpgrade child, with each child's phase.
+	// +listType=map
+	// +listMapKey=name
 	// +optional
 	DiscoveredGroups []DiscoveredGroupStatus `json:"discoveredGroups,omitempty"`
 
+	// message explains the current phase in a sentence, including why the
+	// upgrade failed or paused.
 	// +optional
 	Message string `json:"message,omitempty"`
 }
 
 // UpgradeStep is one single-minor-version hop in the overall upgrade.
 type UpgradeStep struct {
-	FromVersion string       `json:"fromVersion"`
-	ToVersion   string       `json:"toVersion"`
+	// fromVersion is the version the cluster is on when this hop starts.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +required
+	FromVersion string `json:"fromVersion,omitempty"`
+	// toVersion is the version this hop upgrades to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +required
+	ToVersion string `json:"toVersion,omitempty"`
+	// completedAt is when every group reached toVersion.
+	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
 
 // ControlPlaneUpgradeStatus summarizes control-plane node progress.
 type ControlPlaneUpgradeStatus struct {
+	// totalNodes is the number of control-plane nodes.
 	// +optional
 	TotalNodes int32 `json:"totalNodes,omitempty"`
+	// upgradedNodes is how many of them finished the current pass.
 	// +optional
 	UpgradedNodes int32 `json:"upgradedNodes,omitempty"`
+	// currentNode is the control-plane node being upgraded, if any.
 	// +optional
 	CurrentNode string `json:"currentNode,omitempty"`
+	// version is the version the control plane is being upgraded to.
 	// +optional
 	Version string `json:"version,omitempty"`
 }
 
 // DiscoveredGroupStatus is a rollup of one discovered NodeGroupUpgrade child.
 type DiscoveredGroupStatus struct {
-	Name     string            `json:"name"`
-	Provider ProviderType      `json:"provider"`
-	Strategy NodeGroupStrategy `json:"strategy"`
-	Role     NodeGroupRole     `json:"role"`
+	// name is the group name discovery produced; groupOverrides match on it.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Name string `json:"name,omitempty"`
+	// provider is the provider the group's nodes were classified as.
+	// +required
+	Provider ProviderType `json:"provider,omitempty"`
+	// strategy is how the group's nodes are upgraded.
+	// +required
+	Strategy NodeGroupStrategy `json:"strategy,omitempty"`
+	// role says whether the group holds control-plane or worker nodes.
+	// +required
+	Role NodeGroupRole `json:"role,omitempty"`
+	// phase mirrors the child NodeGroupUpgrade's status.phase.
 	// +optional
 	Phase string `json:"phase,omitempty"`
+	// nodeCount is the number of nodes in the group.
 	// +optional
 	NodeCount int32 `json:"nodeCount,omitempty"`
+	// childRefName is the name of the group's NodeGroupUpgrade.
 	// +optional
 	ChildRefName string `json:"childRefName,omitempty"`
 	// heuristic is true when this group's provider classification is a
@@ -223,7 +297,7 @@ type KubernetesUpgrade struct {
 
 	// spec defines the desired state of KubernetesUpgrade
 	// +required
-	Spec KubernetesUpgradeSpec `json:"spec"`
+	Spec KubernetesUpgradeSpec `json:"spec,omitzero"`
 
 	// status defines the observed state of KubernetesUpgrade
 	// +optional

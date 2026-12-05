@@ -32,10 +32,8 @@ import (
 )
 
 // reconcilePostchecks does a single-pass cluster health check before
-// advancing. NOTE: this deliberately does not require health to be
-// *sustained* for a window (as originally sketched) - a scope cut to keep
-// this shippable; a briefly-flapping node could in theory slip through a
-// single check. Worth hardening later.
+// advancing. It does not require health to be sustained over a window, so
+// a briefly flapping node could pass a single check.
 func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -80,7 +78,7 @@ func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, k
 			log.Info("group has not yet reached this hops target, continuing",
 				"group", group.Name, "current", current, "target", hopTarget)
 			setKUPhase(ku, upgradev1alpha1.PhaseDiscovering)
-			return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ku)
+			return ctrl.Result{}, r.updateStatus(ctx, ku)
 		}
 	}
 
@@ -90,10 +88,10 @@ func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, k
 	if int(ku.Status.CurrentStepIndex)+1 < len(ku.Status.StepPlan) {
 		ku.Status.CurrentStepIndex++
 		setKUPhase(ku, upgradev1alpha1.PhaseDiscovering)
-		return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ku)
+		return ctrl.Result{}, r.updateStatus(ctx, ku)
 	}
 
 	setKUPhase(ku, upgradev1alpha1.PhaseComplete)
 	ku.Status.Message = fmt.Sprintf("upgraded to %s", ku.Spec.TargetVersion)
-	return ctrl.Result{}, r.Status().Update(ctx, ku)
+	return ctrl.Result{}, r.updateStatus(ctx, ku)
 }

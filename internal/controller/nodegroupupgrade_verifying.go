@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -36,66 +38,123 @@ func (r *NodeGroupUpgradeReconciler) reconcileVerifying(ctx context.Context, ng 
 	active := activeBatch(ng.Status.NodeProgress)
 	if len(active) == 0 {
 		ng.Status.Phase = upgradev1alpha1.NGDraining
-		return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ng)
-	}
-
-	for _, name := range active {
-		node, err := k8sutil.GetNode(ctx, r.Client, name)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		if !k8sutil.IsNodeReady(node) {
-			log.Info("waiting for node to become Ready", "node", name, "reason", k8sutil.NodeNotReadyReason(node))
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
-
-		atVersion, err := k8sutil.NodeIsAtVersion(node, ng.Spec.TargetVersion)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("checking version for node %q: %w", name, err)
-		}
-		if !atVersion {
-			log.Info("waiting for node to report target kubelet version", "node", name, "target", ng.Spec.TargetVersion)
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
 	}
 
 	adapter, ok := r.Adapters.Get(ng.Spec.Provider)
 	if !ok {
 		ng.Status.Phase = upgradev1alpha1.NGFailed
 		ng.Status.Message = fmt.Sprintf("no adapter registered for provider %q", ng.Spec.Provider)
-		return ctrl.Result{}, r.Status().Update(ctx, ng)
+		return ctrl.Result{}, r.updateStatus(ctx, ng)
 	}
 
-	uc := provider.UpgradeContext{
-		Client:        r.Client,
-		Log:           log,
-		Group:         ng,
-		TargetVersion: ng.Spec.TargetVersion,
-		RestConfig:    r.RestConfig,
-	}
-
-	verified, reason, err := adapter.Verify(ctx, uc)
-	if err != nil {
+	componentsStage := ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents
+	reason, err := r.batchNotVerifiedReason(ctx, ng, adapter, active, componentsStage)
+	if errors.Is(err, provider.ErrNotImplemented) {
 		return r.handleAdapterError(ctx, ng, "Verify", err)
 	}
-	if !verified {
-		log.Info("adapter verify not satisfied, waiting", "reason", reason)
+	if err != nil {
+		// Reads can fail while a freshly upgraded control plane settles;
+		// keep waiting, bounded by the same timeout as an unhealthy node.
+		reason = err.Error()
+	}
+	if reason != "" {
+		limit := nodeReadyTimeout(ng)
+		expired, started, waited := trackWait(ng, limit)
+		if expired {
+			ng.Status.Phase = upgradev1alpha1.NGFailed
+			ng.Status.Message = fmt.Sprintf("batch %v not healthy %s after its upgrade (limit %s): %s",
+				active, waited.Round(time.Second), limit, reason)
+			if !componentsStage {
+				ng.Status.Message += "; nodes left cordoned for investigation"
+			}
+			log.Info("Batch verification timed out, failing group", "nodes", active, "waited", waited, "reason", reason)
+			r.event(ng, corev1.EventTypeWarning, "VerifyTimedOut", "Verify", "%s", ng.Status.Message)
+			return ctrl.Result{}, r.updateStatus(ctx, ng)
+		}
+		log.Info("Waiting for upgraded batch to become healthy", "nodes", active, "reason", reason,
+			"waited", waited.Round(time.Second), "limit", limit)
+		if started {
+			if err := r.updateStatus(ctx, ng); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
+	endWait(ng)
 
 	now := metav1.Now()
 	for _, name := range active {
-		if err := k8sutil.Uncordon(ctx, r.Client, name); err != nil {
-			return ctrl.Result{}, fmt.Errorf("uncordon node %q: %w", name, err)
+		if !componentsStage {
+			schedulable, err := k8sutil.Uncordon(ctx, r.Client, name, cordonOwner(ng))
+			if err != nil {
+				return ctrl.Result{}, fmt.Errorf("uncordon node %q: %w", name, err)
+			}
+			if !schedulable {
+				log.Info("Left Node cordoned because it was cordoned before the upgrade", "node", name)
+				r.event(ng, corev1.EventTypeNormal, "NodeLeftCordoned", "Uncordon",
+					"Node %s was cordoned before the upgrade and was left cordoned", name)
+			}
 		}
 		if idx := findNodeProgress(ng.Status.NodeProgress, name); idx != -1 {
 			ng.Status.NodeProgress[idx].CompletedAt = &now
-			ng.Status.NodeProgress[idx].Phase = "Ready"
+			ng.Status.NodeProgress[idx].Phase = progressReady
 		}
 		ng.Status.UpgradedNodes++
 	}
 
 	ng.Status.Phase = upgradev1alpha1.NGDraining
-	return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ng)
+	return ctrl.Result{}, r.updateStatus(ctx, ng)
+}
+
+// batchNotVerifiedReason returns why the batch is not yet healthy after
+// its upgrade, or "" once it is: every node Ready, at the target kubelet
+// version (except in the components stage, which leaves kubelets alone),
+// its system pods running, and the provider's own checks passing.
+func (r *NodeGroupUpgradeReconciler) batchNotVerifiedReason(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade, adapter provider.Adapter, active []string, componentsStage bool) (string, error) {
+	for _, name := range active {
+		node, err := k8sutil.GetNode(ctx, r.Client, name)
+		if err != nil {
+			return "", err
+		}
+		if !k8sutil.IsNodeReady(node) {
+			return fmt.Sprintf("node %s is not Ready: %s", name, k8sutil.NodeNotReadyReason(node)), nil
+		}
+		if !componentsStage {
+			atVersion, err := k8sutil.NodeIsAtVersion(node, ng.Spec.TargetVersion)
+			if err != nil {
+				return "", fmt.Errorf("checking version for node %q: %w", name, err)
+			}
+			if !atVersion {
+				return fmt.Sprintf("node %s reports kubelet %s, waiting for %s",
+					name, node.Status.NodeInfo.KubeletVersion, ng.Spec.TargetVersion), nil
+			}
+		}
+		ok, reason, err := k8sutil.CheckNodeSystemPods(ctx, r.Client, name)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return reason, nil
+		}
+	}
+
+	verified, reason, err := adapter.Verify(ctx, provider.UpgradeContext{
+		Client:        r.Client,
+		Log:           logf.FromContext(ctx),
+		Group:         ng,
+		TargetVersion: ng.Spec.TargetVersion,
+		RestConfig:    r.RestConfig,
+		APIReader:     r.APIReader,
+	})
+	if err != nil {
+		return "", err
+	}
+	if !verified {
+		if reason == "" {
+			reason = "provider verification has not passed"
+		}
+		return reason, nil
+	}
+	return "", nil
 }

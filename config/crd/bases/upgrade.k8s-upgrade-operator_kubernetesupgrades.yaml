@@ -45,26 +45,47 @@ spec:
                   NodeGroupUpgrade child unless overridden per-group.
                 properties:
                   batchSize:
+                    description: |-
+                      batchSize is how many nodes of a worker group are upgraded at once.
+                      Takes precedence over maxUnavailable.
                     format: int32
                     type: integer
                   drainTimeoutSeconds:
+                    description: |-
+                      drainTimeoutSeconds is how long draining a node may be blocked, for
+                      example by a PodDisruptionBudget, before forceDrainAfterTimeout decides
+                      what happens next.
                     format: int32
                     type: integer
                   forceDrainAfterTimeout:
+                    description: |-
+                      forceDrainAfterTimeout force-evicts the pods still blocking
+                      a drain once drainTimeoutSeconds passes. When false, the group pauses
+                      for a human instead.
                     type: boolean
                   maxUnavailable:
                     anyOf:
                     - type: integer
                     - type: string
+                    description: |-
+                      maxUnavailable is how many nodes of a worker group may be upgraded at
+                      once, as a count or a percentage of the group. Ignored when batchSize
+                      is set. Control-plane groups always upgrade one node at a time.
                     x-kubernetes-int-or-string: true
                   nodeReadyTimeoutSeconds:
+                    description: |-
+                      nodeReadyTimeoutSeconds bounds how long each upgraded batch may take
+                      to come back healthy (Ready at the target version, system pods
+                      running) before its group fails. Defaults to 600 on every group.
                     format: int32
+                    minimum: 1
                     type: integer
                 type: object
               groupOverrides:
                 description: |-
                   groupOverrides lets you tweak a specific *discovered* node group
                   (matched by groupName) without hand-authoring the whole child object.
+                  At most one override per group.
                 items:
                   description: NodeGroupOverride overrides discovery-computed settings
                     for one named node group.
@@ -78,15 +99,21 @@ spec:
                         mechanism. Ignored for all other providers.
                       type: boolean
                     batchSize:
+                      description: batchSize overrides spec.defaults.batchSize for
+                        this group.
                       format: int32
                       type: integer
                     groupName:
                       description: groupName must match a group name produced by discovery.
+                      maxLength: 253
+                      minLength: 1
                       type: string
                     maxUnavailable:
                       anyOf:
                       - type: integer
                       - type: string
+                      description: maxUnavailable overrides spec.defaults.maxUnavailable
+                        for this group.
                       x-kubernetes-int-or-string: true
                     pause:
                       description: pause halts only this group, leaving others to
@@ -97,8 +124,9 @@ spec:
                         run entirely.
                       type: boolean
                     strategy:
-                      description: NodeGroupStrategy is how nodes in this group get
-                        upgraded.
+                      description: |-
+                        strategy overrides how the group's nodes are upgraded. Setting it also
+                        confirms a group whose provider was only guessed (heuristic=true).
                       enum:
                       - InPlace
                       - Replace
@@ -107,8 +135,10 @@ spec:
                   - groupName
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - groupName
+                x-kubernetes-list-type: map
               paused:
-                default: false
                 description: paused halts all reconciliation for this upgrade when
                   true.
                 type: boolean
@@ -116,18 +146,22 @@ spec:
                 description: safety holds cluster-wide guardrails for the upgrade.
                 properties:
                   allowDowngrade:
-                    default: false
-                    description: allowDowngrade permits targetVersion to be lower
-                      than the cluster's current version.
+                    description: |-
+                      allowDowngrade has no effect. A targetVersion lower than the cluster's
+                      current version always fails the upgrade during discovery, before any
+                      node is touched: node groups are only ever moved to a newer version,
+                      so an accepted downgrade would drain nodes without changing them.
+                      The field is kept so existing objects that set it stay valid.
                     type: boolean
                   controlPlaneHealthTimeoutSeconds:
+                    description: |-
+                      controlPlaneHealthTimeoutSeconds bounds how long the control-plane
+                      health and etcd quorum checks may keep failing before a batch starts,
+                      after which the group fails instead of waiting forever. Defaults to
+                      900 on every group.
                     format: int32
+                    minimum: 1
                     type: integer
-                  requireEtcdQuorum:
-                    default: true
-                    description: requireEtcdQuorum gates control-plane node upgrades
-                      on a quorum/health check.
-                    type: boolean
                 type: object
               scope:
                 description: |-
@@ -183,10 +217,21 @@ spec:
                     x-kubernetes-map-type: atomic
                 type: object
               targetVersion:
-                description: targetVersion is the Kubernetes version to upgrade the
-                  cluster to, e.g. "v1.30.4".
+                description: |-
+                  targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
+                  It cannot be changed: the upgrade plan is fixed when the upgrade starts, so an
+                  edit would be silently ignored. Create a new KubernetesUpgrade instead.
+                  Versions the cluster cannot reach from where it is (a downgrade without
+                  safety.allowDowngrade, or too many minor versions ahead) fail the upgrade
+                  before any node is touched, with the reason in status.message.
+                maxLength: 64
+                minLength: 1
                 pattern: ^v?\d+\.\d+\.\d+.*$
                 type: string
+                x-kubernetes-validations:
+                - message: targetVersion is immutable; create a new KubernetesUpgrade
+                    to change it
+                  rule: self == oldSelf
             required:
             - targetVersion
             type: object
@@ -255,29 +300,42 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               controlPlane:
-                description: ControlPlaneUpgradeStatus summarizes control-plane node
-                  progress.
+                description: controlPlane summarizes the control-plane group during
+                  this hop.
                 properties:
                   currentNode:
+                    description: currentNode is the control-plane node being upgraded,
+                      if any.
                     type: string
                   totalNodes:
+                    description: totalNodes is the number of control-plane nodes.
                     format: int32
                     type: integer
                   upgradedNodes:
+                    description: upgradedNodes is how many of them finished the current
+                      pass.
                     format: int32
                     type: integer
                   version:
+                    description: version is the version the control plane is being
+                      upgraded to.
                     type: string
                 type: object
               currentStepIndex:
+                description: currentStepIndex is the index in stepPlan of the hop
+                  in progress.
                 format: int32
                 type: integer
               discoveredGroups:
+                description: |-
+                  discoveredGroups lists the node groups found in this hop, one per
+                  NodeGroupUpgrade child, with each child's phase.
                 items:
                   description: DiscoveredGroupStatus is a rollup of one discovered
                     NodeGroupUpgrade child.
                   properties:
                     childRefName:
+                      description: childRefName is the name of the group's NodeGroupUpgrade.
                       type: string
                     heuristic:
                       description: |-
@@ -290,15 +348,21 @@ spec:
                         guessed provider is wrong for your environment.
                       type: boolean
                     name:
+                      description: name is the group name discovery produced; groupOverrides
+                        match on it.
+                      maxLength: 253
+                      minLength: 1
                       type: string
                     nodeCount:
+                      description: nodeCount is the number of nodes in the group.
                       format: int32
                       type: integer
                     phase:
+                      description: phase mirrors the child NodeGroupUpgrade's status.phase.
                       type: string
                     provider:
-                      description: ProviderType identifies which provider adapter
-                        manages this group's nodes.
+                      description: provider is the provider the group's nodes were
+                        classified as.
                       enum:
                       - Kubeadm
                       - AWSEKSManagedNodeGroup
@@ -307,15 +371,14 @@ spec:
                       - Generic
                       type: string
                     role:
-                      description: NodeGroupRole says whether this group is control-plane
+                      description: role says whether the group holds control-plane
                         or worker nodes.
                       enum:
                       - ControlPlane
                       - Worker
                       type: string
                     strategy:
-                      description: NodeGroupStrategy is how nodes in this group get
-                        upgraded.
+                      description: strategy is how the group's nodes are upgraded.
                       enum:
                       - InPlace
                       - Replace
@@ -327,14 +390,23 @@ spec:
                   - strategy
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               message:
+                description: |-
+                  message explains the current phase in a sentence, including why the
+                  upgrade failed or paused.
                 type: string
               observedGeneration:
+                description: observedGeneration is the spec generation the upgrade
+                  started from.
                 format: int64
                 type: integer
               phase:
-                description: KubernetesUpgradePhase is the current phase of the top-level
-                  state machine.
+                description: |-
+                  phase is where the upgrade is in its state machine. Conditions carry
+                  the detail; phase is the one-word summary shown by kubectl get.
                 enum:
                 - Pending
                 - Discovering
@@ -359,17 +431,26 @@ spec:
                     overall upgrade.
                   properties:
                     completedAt:
+                      description: completedAt is when every group reached toVersion.
                       format: date-time
                       type: string
                     fromVersion:
+                      description: fromVersion is the version the cluster is on when
+                        this hop starts.
+                      maxLength: 64
+                      minLength: 1
                       type: string
                     toVersion:
+                      description: toVersion is the version this hop upgrades to.
+                      maxLength: 64
+                      minLength: 1
                       type: string
                   required:
                   - fromVersion
                   - toVersion
                   type: object
                 type: array
+                x-kubernetes-list-type: atomic
             type: object
         required:
         - spec

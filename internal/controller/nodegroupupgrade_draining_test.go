@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,11 +26,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
 func newDrainingTestReconciler(objs ...client.Object) *NodeGroupUpgradeReconciler {
@@ -39,10 +44,10 @@ func newDrainingTestReconciler(objs ...client.Object) *NodeGroupUpgradeReconcile
 	return &NodeGroupUpgradeReconciler{Client: c}
 }
 
-func ngWithStartedNode(nodeName string, startedAt time.Time, force bool, timeoutSeconds *int32) *upgradev1alpha1.NodeGroupUpgrade {
+func ngWithStartedNode(startedAt time.Time, force bool, timeoutSeconds *int32) *upgradev1alpha1.NodeGroupUpgrade {
 	started := metav1.NewTime(startedAt)
 	return &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ng-1", Namespace: "default"},
+		Name: "ng-1", Namespace: "default",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			Drain: upgradev1alpha1.DrainPolicy{
 				Force:          force,
@@ -51,7 +56,7 @@ func ngWithStartedNode(nodeName string, startedAt time.Time, force bool, timeout
 		},
 		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
 			NodeProgress: []upgradev1alpha1.NodeProgress{
-				{Name: nodeName, StartedAt: &started},
+				{Name: "node-1", StartedAt: &started},
 			},
 		},
 	}
@@ -59,7 +64,7 @@ func ngWithStartedNode(nodeName string, startedAt time.Time, force bool, timeout
 
 func TestHandleStuckDrain_NotYetTimedOut(t *testing.T) {
 	r := newDrainingTestReconciler()
-	ng := ngWithStartedNode("node-1", time.Now(), false, nil) // just started, default 10m timeout
+	ng := ngWithStartedNode(time.Now(), false, nil) // just started, default 10m timeout
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "app-1", State: k8sutil.PodDrainBlocked}}}
 	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
@@ -74,10 +79,10 @@ func TestHandleStuckDrain_NotYetTimedOut(t *testing.T) {
 }
 
 func TestHandleStuckDrain_TimedOutWithoutForce_SetsCondition(t *testing.T) {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app-1"}}
+	pod := &corev1.Pod{Namespace: "default", Name: "app-1"}
 	r := newDrainingTestReconciler(pod)
 	timeout := int32(1) // 1 second - "started 5s ago" below is comfortably timed out
-	ng := ngWithStartedNode("node-1", time.Now().Add(-5*time.Second), false, &timeout)
+	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), false, &timeout)
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "app-1", State: k8sutil.PodDrainBlocked}}}
 	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
@@ -105,10 +110,10 @@ func TestHandleStuckDrain_TimedOutWithoutForce_SetsCondition(t *testing.T) {
 }
 
 func TestHandleStuckDrain_TimedOutWithForce_DeletesBlockedPods(t *testing.T) {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "app-1"}}
+	pod := &corev1.Pod{Namespace: "default", Name: "app-1"}
 	r := newDrainingTestReconciler(pod)
 	timeout := int32(1)
-	ng := ngWithStartedNode("node-1", time.Now().Add(-5*time.Second), true, &timeout)
+	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), true, &timeout)
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "app-1", State: k8sutil.PodDrainBlocked}}}
 	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
@@ -124,7 +129,7 @@ func TestHandleStuckDrain_TimedOutWithForce_DeletesBlockedPods(t *testing.T) {
 func TestHandleStuckDrain_AlreadyDeletedPodIsNotAnError(t *testing.T) {
 	r := newDrainingTestReconciler() // no pod created at all
 	timeout := int32(1)
-	ng := ngWithStartedNode("node-1", time.Now().Add(-5*time.Second), true, &timeout)
+	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), true, &timeout)
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "already-gone", State: k8sutil.PodDrainBlocked}}}
 	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
@@ -135,9 +140,376 @@ func TestHandleStuckDrain_AlreadyDeletedPodIsNotAnError(t *testing.T) {
 func TestHandleStuckDrain_NoNodeProgressEntryIsNoOp(t *testing.T) {
 	r := newDrainingTestReconciler()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ng-1", Namespace: "default"},
+		Name: "ng-1", Namespace: "default",
 	}
 	if err := r.handleStuckDrain(context.Background(), ng, "missing-node", k8sutil.DrainResult{}); err != nil {
 		t.Fatalf("expected no error when there's no matching NodeProgress entry: %v", err)
+	}
+}
+
+// stagedSimAdapter simulates a provider that upgrades control-plane groups
+// in two stages. It records every BeginBatch with the state of the cluster
+// at that moment, and finishes the work on the first poll: the components
+// stage marks the node's components upgraded, the kubelet stage sets the
+// node's kubelet version.
+type stagedSimAdapter struct {
+	target     string
+	staged     bool
+	components map[string]bool
+	events     []string
+	violations []string
+}
+
+func (s *stagedSimAdapter) Type() upgradev1alpha1.ProviderType {
+	return upgradev1alpha1.ProviderKubeadm
+}
+func (s *stagedSimAdapter) SupportsStrategy(upgradev1alpha1.NodeGroupStrategy) bool {
+	return true
+}
+func (s *stagedSimAdapter) StagesControlPlane() bool { return s.staged }
+func (s *stagedSimAdapter) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
+	return true, "", nil
+}
+
+func (s *stagedSimAdapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) error {
+	stage := uc.Group.Status.Stage
+	for _, n := range batch {
+		var node corev1.Node
+		if err := uc.Client.Get(ctx, client.ObjectKey{Name: n.Name}, &node); err != nil {
+			return err
+		}
+		s.events = append(s.events, fmt.Sprintf("%s:%s", stage, n.Name))
+		switch stage {
+		case upgradev1alpha1.StageControlPlaneComponents:
+			if node.Spec.Unschedulable {
+				s.violations = append(s.violations, n.Name+" was cordoned for the components stage")
+			}
+		case upgradev1alpha1.StageKubelet:
+			for _, name := range uc.Group.Spec.Nodes {
+				if !s.components[name] {
+					s.violations = append(s.violations, fmt.Sprintf("kubelet on %s upgraded while %s still ran old components", n.Name, name))
+				}
+			}
+			if !node.Spec.Unschedulable {
+				s.violations = append(s.violations, n.Name+" was not cordoned before its kubelet upgrade")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *stagedSimAdapter) PollBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) ([]provider.NodeResult, error) {
+	results := make([]provider.NodeResult, 0, len(batch))
+	for _, n := range batch {
+		switch uc.Group.Status.Stage {
+		case upgradev1alpha1.StageControlPlaneComponents:
+			s.components[n.Name] = true
+		default:
+			var node corev1.Node
+			if err := uc.Client.Get(ctx, client.ObjectKey{Name: n.Name}, &node); err != nil {
+				return nil, err
+			}
+			node.Status.NodeInfo.KubeletVersion = s.target
+			if err := uc.Client.Status().Update(ctx, &node); err != nil {
+				return nil, err
+			}
+		}
+		results = append(results, provider.NodeResult{NodeName: n.Name, Phase: provider.NodePhaseUpgraded})
+	}
+	return results, nil
+}
+
+func (s *stagedSimAdapter) Verify(context.Context, provider.UpgradeContext) (bool, string, error) {
+	return true, "", nil
+}
+
+func readyNode(name, version string) *corev1.Node {
+	return &corev1.Node{
+		Name: name,
+		Status: corev1.NodeStatus{
+			NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: version},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+}
+
+// runGroupToCompletion reconciles a group of fresh v1.30.14 nodes until it
+// is Complete or Failed.
+func runGroupToCompletion(t *testing.T, adapter provider.Adapter, role upgradev1alpha1.NodeGroupRole, nodes ...string) (*NodeGroupUpgradeReconciler, *upgradev1alpha1.NodeGroupUpgrade) {
+	t.Helper()
+	objs := make([]*corev1.Node, 0, len(nodes))
+	for _, n := range nodes {
+		objs = append(objs, readyNode(n, "v1.30.14"))
+	}
+	r, ng := newGroupHarness(t, adapter, role, objs...)
+	return r, reconcileUntilDone(t, r, ng)
+}
+
+// newGroupHarness builds a reconciler over a fake cluster holding nodes and
+// a NodeGroupUpgrade targeting v1.31.0 that covers all of them.
+func newGroupHarness(t *testing.T, adapter provider.Adapter, role upgradev1alpha1.NodeGroupRole, nodes ...*corev1.Node) (*NodeGroupUpgradeReconciler, *upgradev1alpha1.NodeGroupUpgrade) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	batchSize := int32(1)
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "control-plane", Namespace: "default",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+			TargetVersion: "v1.31.0",
+			Role:          role,
+			Provider:      upgradev1alpha1.ProviderKubeadm,
+			Strategy:      upgradev1alpha1.StrategyInPlace,
+			BatchSize:     &batchSize,
+		},
+	}
+	objs := make([]client.Object, 0, 1+len(nodes))
+	objs = append(objs, ng)
+	for _, n := range nodes {
+		ng.Spec.Nodes = append(ng.Spec.Nodes, n.Name)
+		objs = append(objs, n)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&upgradev1alpha1.NodeGroupUpgrade{}, &corev1.Node{}).
+		WithIndex(&corev1.Pod{}, k8sutil.NodeNameIndexField, k8sutil.PodNodeName).
+		WithObjects(objs...).
+		Build()
+	registry := provider.NewRegistry()
+	registry.Register(adapter)
+	return &NodeGroupUpgradeReconciler{Client: c, Adapters: registry}, ng
+}
+
+func reconcileUntilDone(t *testing.T, r *NodeGroupUpgradeReconciler, ng *upgradev1alpha1.NodeGroupUpgrade) *upgradev1alpha1.NodeGroupUpgrade {
+	t.Helper()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	for i := range 200 {
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("reconcile %d: %v", i, err)
+		}
+		if err := r.Get(context.Background(), req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+		if ng.Status.Phase == upgradev1alpha1.NGComplete || ng.Status.Phase == upgradev1alpha1.NGFailed {
+			return ng
+		}
+	}
+	t.Fatalf("group never finished; phase %q stage %q progress %+v", ng.Status.Phase, ng.Status.Stage, ng.Status.NodeProgress)
+	return nil
+}
+
+// TestStagedControlPlane_AllComponentsBeforeAnyKubelet: a kubelet must never
+// be newer than any API server it can reach, and a control-plane kubelet
+// reaches all of them through the load balancer. So no control-plane
+// kubelet may be upgraded until every control-plane node runs the new
+// components, nodes stay schedulable for the components stage, and each is
+// drained before its kubelet is upgraded.
+func TestStagedControlPlane_AllComponentsBeforeAnyKubelet(t *testing.T) {
+	adapter := &stagedSimAdapter{target: "v1.31.0", staged: true, components: map[string]bool{}}
+	r, ng := runGroupToCompletion(t, adapter, upgradev1alpha1.RoleControlPlane, "cp1", "cp2", "cp3")
+
+	if ng.Status.Phase != upgradev1alpha1.NGComplete {
+		t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	for _, v := range adapter.violations {
+		t.Error(v)
+	}
+	want := []string{
+		"ControlPlaneComponents:cp1", "ControlPlaneComponents:cp2", "ControlPlaneComponents:cp3",
+		"Kubelet:cp1", "Kubelet:cp2", "Kubelet:cp3",
+	}
+	if fmt.Sprint(adapter.events) != fmt.Sprint(want) {
+		t.Errorf("BeginBatch order = %v, want %v", adapter.events, want)
+	}
+	if ng.Status.UpgradedNodes != 3 {
+		t.Errorf("UpgradedNodes = %d, want 3", ng.Status.UpgradedNodes)
+	}
+	for _, name := range ng.Spec.Nodes {
+		node, err := k8sutil.GetNode(context.Background(), r.Client, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Spec.Unschedulable {
+			t.Errorf("%s left cordoned after the upgrade", name)
+		}
+		if node.Status.NodeInfo.KubeletVersion != "v1.31.0" {
+			t.Errorf("%s kubelet = %s, want v1.31.0", name, node.Status.NodeInfo.KubeletVersion)
+		}
+	}
+}
+
+// TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass: only
+// control-plane groups of a staging adapter take two passes.
+func TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass(t *testing.T) {
+	cases := []struct {
+		name   string
+		staged bool
+		role   upgradev1alpha1.NodeGroupRole
+	}{
+		{"worker group of a staging adapter", true, upgradev1alpha1.RoleWorker},
+		{"control-plane group of a single-pass adapter", false, upgradev1alpha1.RoleControlPlane},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := &stagedSimAdapter{target: "v1.31.0", staged: tc.staged, components: map[string]bool{}}
+			_, ng := runGroupToCompletion(t, adapter, tc.role, "n1", "n2")
+			if ng.Status.Phase != upgradev1alpha1.NGComplete {
+				t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
+			}
+			if ng.Status.Stage != "" {
+				t.Errorf("stage = %q, want empty", ng.Status.Stage)
+			}
+			if want := []string{":n1", ":n2"}; fmt.Sprint(adapter.events) != fmt.Sprint(want) {
+				t.Errorf("BeginBatch order = %v, want %v", adapter.events, want)
+			}
+		})
+	}
+}
+
+// TestAlreadyAtTarget_NodeIsNeverCordonedOrUpgraded: a node already at the
+// group's target, as after a recreated upgrade or a node replaced at the
+// new version, has nothing to do in either stage. Cordoning and draining it
+// anyway would evict its workloads for nothing.
+func TestAlreadyAtTarget_NodeIsNeverCordonedOrUpgraded(t *testing.T) {
+	cases := []struct {
+		name string
+		role upgradev1alpha1.NodeGroupRole
+		want []string
+	}{
+		{"staged control plane", upgradev1alpha1.RoleControlPlane,
+			[]string{"ControlPlaneComponents:n2", "Kubelet:n2"}},
+		{"workers", upgradev1alpha1.RoleWorker, []string{":n2"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := &stagedSimAdapter{target: "v1.31.0", staged: true, components: map[string]bool{}}
+			r, ng := newGroupHarness(t, adapter, tc.role, readyNode("n1", "v1.31.0"), readyNode("n2", "v1.30.14"))
+			var cordoned []string
+			inner, ok := r.Client.(client.WithWatch)
+			if !ok {
+				t.Fatalf("harness client %T does not support watches", r.Client)
+			}
+			r.Client = interceptor.NewClient(inner, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if node, ok := obj.(*corev1.Node); ok && node.Spec.Unschedulable {
+						cordoned = append(cordoned, node.Name)
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			ng = reconcileUntilDone(t, r, ng)
+			if ng.Status.Phase != upgradev1alpha1.NGComplete {
+				t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
+			}
+			if fmt.Sprint(adapter.events) != fmt.Sprint(tc.want) {
+				t.Errorf("BeginBatch order = %v, want %v", adapter.events, tc.want)
+			}
+			for _, name := range cordoned {
+				if name == "n1" {
+					t.Errorf("n1 was cordoned although it was already at the target")
+				}
+			}
+			if idx := findNodeProgress(ng.Status.NodeProgress, "n1"); idx == -1 ||
+				ng.Status.NodeProgress[idx].Phase != progressAlreadyAtTarget {
+				t.Errorf("n1 progress = %+v, want %s", ng.Status.NodeProgress, progressAlreadyAtTarget)
+			}
+		})
+	}
+}
+
+// TestCordon_NodeCordonedBeforeTheUpgradeStaysCordoned: someone cordoned
+// n1 for their own reasons. The upgrade still drains and upgrades it, but
+// must not hand it back to the scheduler afterwards; n2, which the upgrade
+// itself cordoned, is uncordoned as usual.
+func TestCordon_NodeCordonedBeforeTheUpgradeStaysCordoned(t *testing.T) {
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	preCordoned := readyNode("n1", "v1.30.14")
+	preCordoned.Spec.Unschedulable = true
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, preCordoned, readyNode("n2", "v1.30.14"))
+
+	ng = reconcileUntilDone(t, r, ng)
+	if ng.Status.Phase != upgradev1alpha1.NGComplete {
+		t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	for name, wantCordoned := range map[string]bool{"n1": true, "n2": false} {
+		node, err := k8sutil.GetNode(context.Background(), r.Client, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Spec.Unschedulable != wantCordoned {
+			t.Errorf("%s unschedulable = %v, want %v", name, node.Spec.Unschedulable, wantCordoned)
+		}
+		if v, ok := node.Annotations[k8sutil.CordonedByAnnotation]; ok {
+			t.Errorf("%s still carries %s=%q", name, k8sutil.CordonedByAnnotation, v)
+		}
+	}
+}
+
+// TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes: deleting a group
+// mid-upgrade (typically a Failed one) releases the nodes it cordoned and
+// leaves alone nodes that were cordoned by someone else or by another
+// group.
+func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
+	ctx := context.Background()
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	cordoned := func(name, owner string) *corev1.Node {
+		n := readyNode(name, "v1.30.14")
+		n.Spec.Unschedulable = true
+		if owner != "" {
+			n.Annotations = map[string]string{k8sutil.CordonedByAnnotation: owner}
+		}
+		return n
+	}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
+		cordoned("ours", "default/control-plane"),
+		cordoned("human", ""),
+		cordoned("other-group", "default/workers"),
+		readyNode("untouched", "v1.30.14"),
+	)
+	// A node that left spec.nodes after being cordoned is still released.
+	left := cordoned("left-the-group", "default/control-plane")
+	if err := r.Create(ctx, left); err != nil {
+		t.Fatal(err)
+	}
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+		t.Fatal(err)
+	}
+	if !controllerutil.ContainsFinalizer(ng, nodeGroupUpgradeFinalizer) {
+		t.Fatalf("finalizer not added; finalizers = %v", ng.Finalizers)
+	}
+
+	if err := r.Delete(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, req.NamespacedName, ng); !apierrors.IsNotFound(err) {
+		t.Fatalf("group still present after finalizing (err %v, finalizers %v)", err, ng.Finalizers)
+	}
+
+	want := map[string]bool{"ours": false, "left-the-group": false, "human": true, "other-group": true, "untouched": false}
+	for name, wantCordoned := range want {
+		node, err := k8sutil.GetNode(ctx, r.Client, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Spec.Unschedulable != wantCordoned {
+			t.Errorf("%s unschedulable = %v, want %v", name, node.Spec.Unschedulable, wantCordoned)
+		}
+	}
+	other, _ := k8sutil.GetNode(ctx, r.Client, "other-group")
+	if other.Annotations[k8sutil.CordonedByAnnotation] != "default/workers" {
+		t.Errorf("another group's cordon annotation was touched: %v", other.Annotations)
 	}
 }

@@ -24,10 +24,10 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 )
 
 var _ = Describe("NodeGroupUpgrade Controller", func() {
@@ -41,10 +41,10 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 
 		ctx := context.Background()
 
-		It("drains, upgrades (via the fake adapter), verifies, and completes", func() {
+		It("completes without cordoning, draining or upgrading the node", func() {
 			By("creating a synthetic Node already reporting the target version")
 			node := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: nodeName},
+				Name: nodeName,
 			}
 			Expect(k8sClient.Create(ctx, node)).To(Succeed())
 
@@ -62,7 +62,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 
 			By("creating a NodeGroupUpgrade for that node")
 			group := &upgradev1alpha1.NodeGroupUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: namespace},
+				Name: groupName, Namespace: namespace,
 				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 					TargetVersion: toVersion,
 					Role:          upgradev1alpha1.RoleWorker,
@@ -90,14 +90,16 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 
 			var final upgradev1alpha1.NodeGroupUpgrade
 			Expect(k8sClient.Get(ctx, key, &final)).To(Succeed())
-			Expect(final.Status.UpgradedNodes).To(Equal(int32(1)))
+			Expect(final.Status.UpgradedNodes).To(Equal(int32(0)))
 			Expect(final.Status.NodeProgress).To(HaveLen(1))
+			Expect(final.Status.NodeProgress[0].Phase).To(Equal(progressAlreadyAtTarget))
 			Expect(final.Status.NodeProgress[0].CompletedAt).NotTo(BeNil())
 
-			By("confirming the node was uncordoned again")
+			By("confirming the node was never cordoned")
 			var finalNode corev1.Node
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, &finalNode)).To(Succeed())
 			Expect(finalNode.Spec.Unschedulable).To(BeFalse())
+			Expect(finalNode.Annotations).NotTo(HaveKey(k8sutil.CordonedByAnnotation))
 		})
 	})
 })

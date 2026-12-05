@@ -3,7 +3,9 @@ package checksums
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
+	"github.com/Masterminds/semver/v3"
 	"sigs.k8s.io/yaml"
 )
 
@@ -67,4 +69,22 @@ func LookupEtcd(version, arch string) (EtcdSet, error) {
 		return EtcdSet{}, fmt.Errorf("no pinned checksum for etcd %s on %s", version, arch)
 	}
 	return set, nil
+}
+
+// LatestPinnedPatch returns the newest pinned release (no prerelease) of
+// the given major.minor, e.g. "v1.31.14" for 1.31, and false when none is
+// pinned.
+func LatestPinnedPatch(major, minor uint64) (string, bool) {
+	var best *semver.Version
+	bestRaw := ""
+	for raw := range parsed.Versions {
+		v, err := semver.NewVersion(strings.TrimPrefix(raw, "v"))
+		if err != nil || v.Prerelease() != "" || v.Major() != major || v.Minor() != minor {
+			continue
+		}
+		if best == nil || v.GreaterThan(best) {
+			best, bestRaw = v, raw
+		}
+	}
+	return bestRaw, best != nil
 }

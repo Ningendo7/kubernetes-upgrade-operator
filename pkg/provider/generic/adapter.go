@@ -73,7 +73,11 @@ func (a *Adapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, ba
 	return beginReplaceBatch(ctx, uc, batch)
 }
 
-func (a *Adapter) PollBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) ([]provider.NodeResult, error) {
+func (a *Adapter) PollBatch(
+	ctx context.Context,
+	uc provider.UpgradeContext,
+	batch []corev1.Node,
+) ([]provider.NodeResult, error) {
 	if isInPlace(uc) {
 		return a.inPlace.PollBatch(ctx, uc, batch)
 	}
@@ -102,7 +106,11 @@ func beginReplaceBatch(ctx context.Context, uc provider.UpgradeContext, batch []
 	return errors.Join(errs...)
 }
 
-func pollReplaceBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) ([]provider.NodeResult, error) {
+func pollReplaceBatch(
+	ctx context.Context,
+	uc provider.UpgradeContext,
+	batch []corev1.Node,
+) ([]provider.NodeResult, error) {
 	results := make([]provider.NodeResult, 0, len(batch))
 	for i := range batch {
 		node := &batch[i]

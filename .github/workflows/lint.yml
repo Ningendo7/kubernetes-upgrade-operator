@@ -27,3 +27,7 @@ jobs:
         run: make lint-config
       - name: Run linter
         run: make lint
+      - name: Check shell scripts
+        run: make shellcheck
+      - name: Check for known vulnerabilities
+        run: make vulncheck

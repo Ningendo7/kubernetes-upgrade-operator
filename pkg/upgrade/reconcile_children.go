@@ -25,7 +25,10 @@ import (
 // hard safety rule that cannot be overridden: control-plane nodes are
 // always upgraded InPlace. Replacing a control-plane node risks etcd
 // membership/quorum in ways this operator does not manage.
-func ResolveStrategy(group DiscoveredGroup, override *upgradev1alpha1.NodeGroupOverride) upgradev1alpha1.NodeGroupStrategy {
+func ResolveStrategy(
+	group DiscoveredGroup,
+	override *upgradev1alpha1.NodeGroupOverride,
+) upgradev1alpha1.NodeGroupStrategy {
 	if group.Role == upgradev1alpha1.RoleControlPlane {
 		return upgradev1alpha1.StrategyInPlace
 	}
@@ -44,7 +47,9 @@ func ResolveStrategy(group DiscoveredGroup, override *upgradev1alpha1.NodeGroupO
 
 func defaultStrategyForProvider(p upgradev1alpha1.ProviderType) upgradev1alpha1.NodeGroupStrategy {
 	switch p {
-	case upgradev1alpha1.ProviderAWSEKSManagedNodeGroup, upgradev1alpha1.ProviderLinodeLKE, upgradev1alpha1.ProviderAWSAutoScalingGroup:
+	case upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+		upgradev1alpha1.ProviderLinodeLKE,
+		upgradev1alpha1.ProviderAWSAutoScalingGroup:
 		return upgradev1alpha1.StrategyReplace
 	default: // Kubeadm, Generic
 		return upgradev1alpha1.StrategyInPlace
@@ -58,7 +63,11 @@ func defaultStrategyForProvider(p upgradev1alpha1.ProviderType) upgradev1alpha1.
 // Node object with no operator-verified mechanism confirming anything
 // recreates it, so it requires explicit acknowledgement rather than being
 // as freely available as any other override.
-func isStrategyAllowedForProvider(p upgradev1alpha1.ProviderType, s upgradev1alpha1.NodeGroupStrategy, acknowledgeReplaceRisk bool) bool {
+func isStrategyAllowedForProvider(
+	p upgradev1alpha1.ProviderType,
+	s upgradev1alpha1.NodeGroupStrategy,
+	acknowledgeReplaceRisk bool,
+) bool {
 	switch p {
 	case upgradev1alpha1.ProviderAWSEKSManagedNodeGroup, upgradev1alpha1.ProviderLinodeLKE:
 		return s == upgradev1alpha1.StrategyReplace

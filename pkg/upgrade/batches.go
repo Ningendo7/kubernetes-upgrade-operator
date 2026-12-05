@@ -57,7 +57,12 @@ func ResolveConcurrency(total int, batchSize *int32, maxUnavailable *intstr.IntO
 // start this pass, without exceeding the group's concurrency limit. It is
 // safe to call every reconcile: nodes already done or already in progress
 // are never re-selected, so resuming after a partial pass is idempotent.
-func NextBatch(nodes []string, done, inProgress map[string]bool, batchSize *int32, maxUnavailable *intstr.IntOrString) ([]string, error) {
+func NextBatch(
+	nodes []string,
+	done, inProgress map[string]bool,
+	batchSize *int32,
+	maxUnavailable *intstr.IntOrString,
+) ([]string, error) {
 	limit, err := ResolveConcurrency(len(nodes), batchSize, maxUnavailable)
 	if err != nil {
 		return nil, err

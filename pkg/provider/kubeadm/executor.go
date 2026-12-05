@@ -23,6 +23,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
 
 var (
@@ -39,17 +41,12 @@ var (
 	ExecutorNamespace = "kubernetes-upgrade-operator-executor"
 
 	// ContainerdSocketGID, when set (non-nil), is added as a supplementary
-	// group on the executor Job's pod. Some hosts run containerd with its
-	// CRI socket owned by a non-root group (e.g. a template that starts
-	// containerd as an unprivileged user rather than root:root) - kubeadm
-	// itself needs to connect to that socket directly during "upgrade
-	// apply" (to prepull images), and this process's capabilities are
-	// deliberately narrowed to exactly SYS_ADMIN/SYS_CHROOT/SYS_PTRACE, not
-	// CAP_DAC_OVERRIDE, so it cannot bypass the socket's normal permission
-	// bits. Matching its group via SupplementalGroups grants exactly the
-	// access needed through ordinary Unix permissions, rather than
-	// widening capabilities cluster-node-wide. Unset by default: this is a
-	// host-specific accommodation, not a general requirement.
+	// group on the executor Job's pod, for hosts whose containerd CRI
+	// socket is owned by a non-root group. kubeadm connects to that socket
+	// during "upgrade apply" to prepull images. The executor now holds
+	// CAP_DAC_OVERRIDE, which already lets it past the socket's permission
+	// bits, so this is no longer needed for that; it is kept so existing
+	// configurations keep working.
 	ContainerdSocketGID *int64
 
 	// AllowUnpinnedChecksums, when true, lets an upgrade proceed for a
@@ -88,6 +85,10 @@ func SetAllowUnpinnedChecksums(allow bool) {
 	AllowUnpinnedChecksums = allow
 }
 
+// allowUnpinnedEnv tells the executor scripts whether AllowUnpinnedChecksums
+// is set.
+const allowUnpinnedEnv = "ALLOW_UNPINNED_CHECKSUMS"
+
 func boolEnv(b bool) string {
 	if b {
 		return "true"
@@ -104,25 +105,60 @@ const (
 
 	nodeNameLabel  = "upgrade.k8s-upgrade-operator/node"
 	targetVerLabel = "upgrade.k8s-upgrade-operator/target-version"
+
+	// groupUIDLabel records which NodeGroupUpgrade a Job belongs to. Job
+	// names are deterministic per node, target and stage, so an upgrade
+	// that is deleted and recreated asks for the same names, and a
+	// finished Job left from the old one must not be read as the new
+	// one's result.
+	groupUIDLabel = "upgrade.k8s-upgrade-operator/group-uid"
 )
 
-// jobNameFor deterministically names the executor Job for a given node and
-// target version, so retrying or re-reconciling resolves to the same Job
-// instead of creating a duplicate. Kubernetes Job names must fit the
-// 63-character label-value limit (the Job controller stamps its pods with
-// a job-name label), so this hashes rather than concatenating the raw node
-// name, which could be much longer.
-func jobNameFor(nodeName, targetVersion string) string {
+// jobNameFor deterministically names the executor Job for a given node,
+// target version and stage, so retrying or re-reconciling resolves to the
+// same Job instead of creating a duplicate. The stage is part of the name
+// because a control-plane node runs two Jobs per hop, and the finished
+// first one must never be mistaken for the second. Kubernetes Job names
+// must fit the 63-character label-value limit (the Job controller stamps
+// its pods with a job-name label), so this hashes rather than
+// concatenating the raw node name, which could be much longer.
+func jobNameFor(nodeName, targetVersion string, stage upgradev1alpha1.UpgradeStage) string {
+	key := nodeName + "@" + targetVersion
+	if stage != "" {
+		key += "#" + string(stage)
+	}
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(nodeName + "@" + targetVersion))
+	_, _ = h.Write([]byte(key))
 	return fmt.Sprintf("kuo-upgrade-%x", h.Sum32())
 }
 
-// buildUpgradeJob constructs the privileged, node-pinned Job that performs
-// an in-place kubeadm/kubelet upgrade on nodeName. useApply selects
-// "kubeadm upgrade apply" (run exactly once, on the first control-plane
-// node upgraded for a given hop) vs "kubeadm upgrade node" (every other
-// control-plane node, and all workers).
+// upgradeSteps selects what an executor Job does on its node.
+type upgradeSteps struct {
+	// kubeadmMode is "apply" (once per hop, on the first control-plane
+	// node), "node" (every other node), or "" to skip kubeadm entirely.
+	kubeadmMode string
+	// kubelet installs the target kubelet and restarts it.
+	kubelet bool
+}
+
+// stepsFor maps a group's stage to the executor steps for one node:
+// the components stage runs only kubeadm, the kubelet stage only the
+// kubelet, and a single-pass group (workers) runs both.
+func stepsFor(stage upgradev1alpha1.UpgradeStage, useApply bool) upgradeSteps {
+	mode := "node"
+	if useApply {
+		mode = "apply"
+	}
+	switch stage {
+	case upgradev1alpha1.StageControlPlaneComponents:
+		return upgradeSteps{kubeadmMode: mode}
+	case upgradev1alpha1.StageKubelet:
+		return upgradeSteps{kubelet: true}
+	default:
+		return upgradeSteps{kubeadmMode: mode, kubelet: true}
+	}
+}
+
 // pinnedChecksums carries the SHA-256 values the executor script verifies
 // its fetches against. Zero values mean "not pinned" - only valid when
 // AllowUnpinnedChecksums is set, in which case the script falls back to a
@@ -132,27 +168,99 @@ type pinnedChecksums struct {
 	kubeletDeb string
 }
 
-func buildUpgradeJob(nodeName, targetVersion string, useApply bool, sums pinnedChecksums) *batchv1.Job {
-	backoffLimit := int32(2)
+// buildUpgradeJob constructs the privileged, node-pinned Job that performs
+// the given in-place upgrade steps on nodeName for one stage.
+func buildUpgradeJob(
+	nodeName, targetVersion string,
+	stage upgradev1alpha1.UpgradeStage,
+	steps upgradeSteps,
+	sums pinnedChecksums,
+) *batchv1.Job {
+	upgradeMode := steps.kubeadmMode
+	if upgradeMode == "" {
+		upgradeMode = "none"
+	}
+	return newExecutorJob(executorJobSpec{
+		name:          jobNameFor(nodeName, targetVersion, stage),
+		nodeName:      nodeName,
+		targetVersion: targetVersion,
+		container:     "kubeadm-upgrade",
+		backoffLimit:  2,
+		deadline:      900,
+		env: []corev1.EnvVar{
+			{Name: "TARGET_VERSION", Value: targetVersion},
+			{Name: "UPGRADE_MODE", Value: upgradeMode},
+			{Name: "UPGRADE_KUBELET", Value: boolEnv(steps.kubelet)},
+			{Name: "KUBEADM_SHA256", Value: sums.kubeadm},
+			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
+			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
+		},
+	})
+}
+
+// preflightJobName names the preflight Job for a node and target, the same
+// way jobNameFor does for upgrade Jobs.
+func preflightJobName(nodeName, targetVersion string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte("preflight@" + nodeName + "@" + targetVersion))
+	return fmt.Sprintf("kuo-preflight-%x", h.Sum32())
+}
+
+// buildPreflightJob constructs the Job that runs the target kubeadm's
+// preflight checks on nodeName without changing anything (see
+// images/kubeadm-executor/preflight.sh). It runs in the same pod as an
+// upgrade Job, so its checks see what the upgrade will see: a check that
+// passes for a more privileged process could still fail the upgrade.
+// mode is the kubeadm command the upgrade will run on the node, "apply"
+// or "node".
+func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA string) *batchv1.Job {
+	return newExecutorJob(executorJobSpec{
+		name:          preflightJobName(nodeName, targetVersion),
+		nodeName:      nodeName,
+		targetVersion: targetVersion,
+		container:     "kubeadm-preflight",
+		command:       []string{"/usr/local/bin/preflight.sh"},
+		// One retry absorbs a flaky download; a second failure is the
+		// node's answer.
+		backoffLimit: 1,
+		deadline:     300,
+		env: []corev1.EnvVar{
+			{Name: "TARGET_VERSION", Value: targetVersion},
+			{Name: "PREFLIGHT_MODE", Value: mode},
+			{Name: "KUBEADM_SHA256", Value: kubeadmSHA},
+			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
+		},
+	})
+}
+
+// executorJobSpec is what differs between the Jobs that run kubeadm on a
+// node; everything else about their pods is shared by newExecutorJob.
+type executorJobSpec struct {
+	name, nodeName, targetVersion string
+	container                     string
+	// command overrides the image entrypoint (upgrade.sh) when set.
+	command      []string
+	env          []corev1.EnvVar
+	backoffLimit int32
+	deadline     int64
+}
+
+// newExecutorJob builds a privileged, node-pinned Job that re-enters the
+// host's namespaces to run kubeadm there.
+func newExecutorJob(spec executorJobSpec) *batchv1.Job {
+	backoffLimit := spec.backoffLimit
 	ttl := int32(600)
-	activeDeadline := int64(900)
+	activeDeadline := spec.deadline
 	allowPrivilegeEscalation := false
 	readOnlyRootFS := true
 	automountToken := false
 
-	upgradeMode := "node"
-	if useApply {
-		upgradeMode = "apply"
-	}
-
 	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      jobNameFor(nodeName, targetVersion),
-			Namespace: ExecutorNamespace,
-			Labels: map[string]string{
-				nodeNameLabel:  nodeName,
-				targetVerLabel: sanitizeLabelValue(targetVersion),
-			},
+		Name:      spec.name,
+		Namespace: ExecutorNamespace,
+		Labels: map[string]string{
+			nodeNameLabel:  spec.nodeName,
+			targetVerLabel: sanitizeLabelValue(spec.targetVersion),
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
@@ -160,7 +268,7 @@ func buildUpgradeJob(nodeName, targetVersion string, useApply bool, sums pinnedC
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
-						nodeNameLabel: nodeName,
+						nodeNameLabel: spec.nodeName,
 					},
 					Annotations: map[string]string{
 						// containerd's default AppArmor profile
@@ -171,7 +279,7 @@ func buildUpgradeJob(nodeName, targetVersion string, useApply bool, sums pinnedC
 						// even open /proc/1/ns/* to re-enter the host's
 						// namespaces. Scoped to this one container only,
 						// not a cluster-wide default change.
-						"container.apparmor.security.beta.kubernetes.io/kubeadm-upgrade": "unconfined",
+						"container.apparmor.security.beta.kubernetes.io/" + spec.container: "unconfined",
 					},
 				},
 				Spec: corev1.PodSpec{
@@ -181,7 +289,7 @@ func buildUpgradeJob(nodeName, targetVersion string, useApply bool, sums pinnedC
 					// Setting NodeName directly (instead of a nodeSelector)
 					// bypasses the scheduler entirely, so this Job can still
 					// land on a node that's already been cordoned.
-					NodeName:              nodeName,
+					NodeName:              spec.nodeName,
 					HostPID:               true,
 					ActiveDeadlineSeconds: &activeDeadline,
 					// Guards against a NoExecute taint (e.g. a health
@@ -195,41 +303,31 @@ func buildUpgradeJob(nodeName, targetVersion string, useApply bool, sums pinnedC
 					},
 					Containers: []corev1.Container{
 						{
-							Name:  "kubeadm-upgrade",
-							Image: ExecutorImage,
-							Env: []corev1.EnvVar{
-								{
-									Name:  "TARGET_VERSION",
-									Value: targetVersion,
-								},
-								{
-									Name:  "UPGRADE_MODE",
-									Value: upgradeMode,
-								},
-								{
-									Name:  "KUBEADM_SHA256",
-									Value: sums.kubeadm,
-								},
-								{
-									Name:  "KUBELET_DEB_SHA256",
-									Value: sums.kubeletDeb,
-								},
-								{
-									Name:  "ALLOW_UNPINNED_CHECKSUMS",
-									Value: boolEnv(AllowUnpinnedChecksums),
-								},
-							},
+							Name:    spec.container,
+							Image:   ExecutorImage,
+							Command: spec.command,
+							// The tail of the log becomes the container's
+							// termination message, so the operator can report
+							// why a node failed (e.g. kubeadm's FATAL line)
+							// without needing pods/log access.
+							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+							Env:                      spec.env,
 							SecurityContext: &corev1.SecurityContext{
-								// Deliberately not "privileged: true" -
-								// narrowed to exactly what nsenter needs to
-								// re-enter the host's namespaces.
+								// Deliberately not "privileged: true": the
+								// capabilities below are each needed by name.
 								Capabilities: &corev1.Capabilities{
 									// SYS_PTRACE is required just to *open* another
 									// process's /proc/<pid>/ns/* handles (ptrace_may_access);
 									// SYS_ADMIN is separately required to actually setns()
-									// into them once open. Both are needed for nsenter to
-									// re-enter the host's namespaces.
-									Add:  []corev1.Capability{"SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"},
+									// into them once open, and SYS_CHROOT by nsenter --mount.
+									// DAC_OVERRIDE is what lets root write where file modes
+									// alone would refuse even root, as kubeadm expects of
+									// the root it is normally run as: its preflight checks
+									// create a test cgroup under /sys/fs/cgroup, which is
+									// mode 0555 on cgroup v2 hosts. The ceiling does not
+									// move: SYS_ADMIN in the host mount namespace is full
+									// control of the node already (see SECURITY.md).
+									Add:  []corev1.Capability{"SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE", "DAC_OVERRIDE"},
 									Drop: []corev1.Capability{"ALL"},
 								},
 								AllowPrivilegeEscalation: &allowPrivilegeEscalation,

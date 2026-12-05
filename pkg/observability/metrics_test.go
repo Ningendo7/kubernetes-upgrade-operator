@@ -43,7 +43,8 @@ func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 	resetAll(t)
 
 	SetPhase("default", "upg-1", "Discovering")
-	if got := testutil.ToFloat64(KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-1", "Discovering")); got != 1 {
+	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-1", "Discovering")
+	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Fatalf("expected Discovering series = 1, got %v", got)
 	}
 
@@ -55,7 +56,8 @@ func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 1 {
 		t.Errorf("expected exactly 1 phase series for the object, got %d", n)
 	}
-	if got := testutil.ToFloat64(KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-1", "Prechecks")); got != 1 {
+	gauge = KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-1", "Prechecks")
+	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("expected Prechecks series = 1, got %v", got)
 	}
 }
@@ -72,7 +74,8 @@ func TestSetPhase_IndependentPerObject(t *testing.T) {
 
 	// Transitioning one object must not disturb the other.
 	SetPhase("default", "upg-a", "Postchecks")
-	if got := testutil.ToFloat64(KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-b", "ControlPlaneUpgrade")); got != 1 {
+	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-b", "ControlPlaneUpgrade")
+	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("upg-b's series should be untouched, got %v", got)
 	}
 }
@@ -104,7 +107,8 @@ func TestDeleteKubernetesUpgrade_RemovesAllItsSeriesOnly(t *testing.T) {
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseStartTimestampSeconds); n != 1 {
 		t.Errorf("expected only the surviving object's timestamp series, got %d", n)
 	}
-	if got := testutil.ToFloat64(KubernetesUpgradePhaseInfo.WithLabelValues("default", "stays", "WorkersUpgrade")); got != 1 {
+	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("default", "stays", "WorkersUpgrade")
+	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("the surviving object's series should be intact, got %v", got)
 	}
 }
@@ -117,7 +121,8 @@ func TestSetNodeGroupNodesByPhase_CompleteMapZeroesDrainedPhases(t *testing.T) {
 		"Upgrading": 0,
 		"Upgraded":  0,
 	})
-	if got := testutil.ToFloat64(NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Draining")); got != 3 {
+	gauge := NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Draining")
+	if got := testutil.ToFloat64(gauge); got != 3 {
 		t.Fatalf("expected Draining = 3, got %v", got)
 	}
 
@@ -128,10 +133,12 @@ func TestSetNodeGroupNodesByPhase_CompleteMapZeroesDrainedPhases(t *testing.T) {
 		"Upgrading": 0,
 		"Upgraded":  3,
 	})
-	if got := testutil.ToFloat64(NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Draining")); got != 0 {
+	gauge = NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Draining")
+	if got := testutil.ToFloat64(gauge); got != 0 {
 		t.Errorf("expected Draining = 0 after nodes moved on, got %v", got)
 	}
-	if got := testutil.ToFloat64(NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Upgraded")); got != 3 {
+	gauge = NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Upgraded")
+	if got := testutil.ToFloat64(gauge); got != 3 {
 		t.Errorf("expected Upgraded = 3, got %v", got)
 	}
 }
@@ -151,7 +158,8 @@ func TestDeleteNodeGroupUpgrade_RemovesEveryPhaseSeriesForThatGroupOnly(t *testi
 	if n := testutil.CollectAndCount(NodeGroupNodesByPhase); n != 1 {
 		t.Errorf("expected only the control-plane group's single series to remain, got %d", n)
 	}
-	if got := testutil.ToFloat64(NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "control-plane", "kubeadm", "Upgraded")); got != 3 {
+	gauge := NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "control-plane", "kubeadm", "Upgraded")
+	if got := testutil.ToFloat64(gauge); got != 3 {
 		t.Errorf("the other group's series should be intact, got %v", got)
 	}
 }
@@ -218,8 +226,9 @@ func labelNamesOf(t *testing.T, c prometheus.Collector, metricName string) []str
 		if f.GetName() != metricName || len(f.GetMetric()) == 0 {
 			continue
 		}
-		var names []string
-		for _, lp := range f.GetMetric()[0].GetLabel() {
+		labels := f.GetMetric()[0].GetLabel()
+		names := make([]string, 0, len(labels))
+		for _, lp := range labels {
 			names = append(names, lp.GetName())
 		}
 		return names

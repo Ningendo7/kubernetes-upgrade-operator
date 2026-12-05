@@ -25,6 +25,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -71,12 +73,11 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 			startingVersion = serverVersion.GitVersion
 		}
 
-		allowDowngrade := ku.Spec.Safety != nil && ku.Spec.Safety.AllowDowngrade
-		steps, err := upgrade.ComputeStepPlan(startingVersion, ku.Spec.TargetVersion, allowDowngrade)
+		steps, err := upgrade.ComputeStepPlan(startingVersion, ku.Spec.TargetVersion)
 		if err != nil {
 			setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 			ku.Status.Message = err.Error()
-			return ctrl.Result{}, r.Status().Update(ctx, ku)
+			return ctrl.Result{}, r.updateStatus(ctx, ku)
 		}
 
 		ku.Status.StartingVersion = startingVersion
@@ -86,10 +87,10 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 		if len(steps) == 0 {
 			setKUPhase(ku, upgradev1alpha1.PhaseComplete)
 			ku.Status.Message = "cluster is already at the target version"
-			return ctrl.Result{}, r.Status().Update(ctx, ku)
+			return ctrl.Result{}, r.updateStatus(ctx, ku)
 		}
 
-		if err := r.Status().Update(ctx, ku); err != nil {
+		if err := r.updateStatus(ctx, ku); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -137,13 +138,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 			return ctrl.Result{}, fmt.Errorf("setting controller reference for group %q: %w", group.Name, err)
 		}
 
-		if err := r.Patch(
-			ctx,
-			child,
-			client.Apply,
-			client.FieldOwner(fieldOwner),
-			client.ForceOwnership,
-		); err != nil {
+		if err := r.applyChild(ctx, child); err != nil {
 			return ctrl.Result{}, fmt.Errorf("applying NodeGroupUpgrade for group %q: %w", group.Name, err)
 		}
 
@@ -183,13 +178,16 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	}
 
 	ku.Status.DiscoveredGroups = discovered
+	// Each hop's preflight checks that hop's target, so one passed for the
+	// previous hop does not carry over.
+	meta.RemoveStatusCondition(&ku.Status.Conditions, preflightConditionType)
 	setKUPhase(ku, upgradev1alpha1.PhasePrechecks)
-	if err := r.Status().Update(ctx, ku); err != nil {
+	if err := r.updateStatus(ctx, ku); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	log.Info("discovery complete", "groups", len(discovered))
-	return ctrl.Result{Requeue: true}, nil
+	return ctrl.Result{}, nil
 }
 
 func findOverride(overrides []upgradev1alpha1.NodeGroupOverride, groupName string) *upgradev1alpha1.NodeGroupOverride {
@@ -198,6 +196,31 @@ func findOverride(overrides []upgradev1alpha1.NodeGroupOverride, groupName strin
 			return &overrides[i]
 		}
 	}
+	return nil
+}
+
+// applyChild server-side applies the desired child and reads the result
+// back into it, so the caller sees the child's current status. The typed
+// object always serializes creationTimestamp and an empty status; neither
+// is something this controller sets, so they are left out of the apply
+// rather than claimed.
+func (r *KubernetesUpgradeReconciler) applyChild(ctx context.Context, child *upgradev1alpha1.NodeGroupUpgrade) error {
+	content, err := runtime.DefaultUnstructuredConverter.ToUnstructured(child)
+	if err != nil {
+		return err
+	}
+	u := &unstructured.Unstructured{Object: content}
+	unstructured.RemoveNestedField(u.Object, "metadata", "creationTimestamp")
+	unstructured.RemoveNestedField(u.Object, "status")
+	if err := r.Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
+		client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
+		return err
+	}
+	applied := &upgradev1alpha1.NodeGroupUpgrade{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, applied); err != nil {
+		return err
+	}
+	*child = *applied
 	return nil
 }
 
@@ -232,7 +255,11 @@ func buildDesiredChild(
 		spec.MaxUnavailable = defaults.MaxUnavailable
 	}
 
+	if ku.Spec.Safety != nil {
+		spec.ControlPlaneHealthTimeoutSeconds = ku.Spec.Safety.ControlPlaneHealthTimeoutSeconds
+	}
 	if defaults != nil {
+		spec.NodeReadyTimeoutSeconds = defaults.NodeReadyTimeoutSeconds
 		spec.Drain.TimeoutSeconds = defaults.DrainTimeoutSeconds
 		if defaults.ForceDrainAfterTimeout != nil {
 			spec.Drain.Force = *defaults.ForceDrainAfterTimeout
@@ -261,13 +288,11 @@ func buildDesiredChild(
 	}
 
 	child := &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      childName(ku.Name, group.Name),
-			Namespace: ku.Namespace,
-			Labels: map[string]string{
-				parentLabelKey: ku.Name,
-				groupLabelKey:  truncateLabelValue(group.Name),
-			},
+		Name:      childName(ku.Name, group.Name),
+		Namespace: ku.Namespace,
+		Labels: map[string]string{
+			parentLabelKey: ku.Name,
+			groupLabelKey:  truncateLabelValue(group.Name),
 		},
 		Spec: spec,
 	}

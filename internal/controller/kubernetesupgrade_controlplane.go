@@ -44,7 +44,7 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 			// control-plane group was discovered - but don't get stuck.
 			log.Info("no control-plane NodeGroupUpgrade found, skipping to WorkersUpgrade")
 			setKUPhase(ku, upgradev1alpha1.PhaseWorkersUpgrade)
-			return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ku)
+			return ctrl.Result{}, r.updateStatus(ctx, ku)
 		}
 		return ctrl.Result{}, fmt.Errorf("getting control-plane NodeGroupUpgrade: %w", err)
 	}
@@ -63,13 +63,13 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 	switch child.Status.Phase {
 	case upgradev1alpha1.NGComplete:
 		setKUPhase(ku, upgradev1alpha1.PhaseWorkersUpgrade)
-		return ctrl.Result{Requeue: true}, r.Status().Update(ctx, ku)
+		return ctrl.Result{}, r.updateStatus(ctx, ku)
 	case upgradev1alpha1.NGFailed:
 		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 		ku.Status.Message = fmt.Sprintf("control-plane upgrade failed: %s", child.Status.Message)
-		return ctrl.Result{}, r.Status().Update(ctx, ku)
+		return ctrl.Result{}, r.updateStatus(ctx, ku)
 	default:
-		if err := r.Status().Update(ctx, ku); err != nil {
+		if err := r.updateStatus(ctx, ku); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil

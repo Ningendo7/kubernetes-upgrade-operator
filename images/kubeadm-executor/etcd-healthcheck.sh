@@ -11,8 +11,10 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 
 # Everything from here on runs against the HOST's own namespaces - its own
 # filesystem (for etcd's client certs) and network (for etcd's own client
-# port), not this containers. Only --mount --net --pid are needed: this
-# check touches no other host subsystem.
+# port), not this container's. Only --mount --net --pid are needed: this
+# check touches no other host subsystem. The body is single-quoted so the
+# host's shell expands it, from the variables exported above.
+# shellcheck disable=SC2016
 exec nsenter --target 1 --mount --net --pid -- /bin/sh -c '
 set -eu
 

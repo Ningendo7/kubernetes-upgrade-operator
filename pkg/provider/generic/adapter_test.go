@@ -22,7 +22,6 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -50,10 +49,12 @@ func TestAdapter_SupportsBothStrategies(t *testing.T) {
 }
 
 func TestAdapter_Replace_DeletesNodeThenReportsUpgradedOnceGone(t *testing.T) {
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}
+	node := &corev1.Node{Name: "worker-1"}
 	c := newGenericTestClient(node)
 	a := &Adapter{inPlace: &kubeadm.Adapter{}}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyReplace}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyReplace},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
 	batch := []corev1.Node{*node}
 
@@ -71,10 +72,12 @@ func TestAdapter_Replace_DeletesNodeThenReportsUpgradedOnceGone(t *testing.T) {
 }
 
 func TestAdapter_Replace_StillInProgressBeforeDeletion(t *testing.T) {
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-1"}}
+	node := &corev1.Node{Name: "worker-1"}
 	c := newGenericTestClient(node)
 	a := &Adapter{inPlace: &kubeadm.Adapter{}}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyReplace}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyReplace},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
 	batch := []corev1.Node{*node}
 
@@ -91,11 +94,16 @@ func TestAdapter_Replace_StillInProgressBeforeDeletion(t *testing.T) {
 func TestAdapter_InPlace_DelegatesToKubeadmExecutor(t *testing.T) {
 	c := newGenericTestClient()
 	a := &Adapter{inPlace: &kubeadm.Adapter{}}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyInPlace, Role: upgradev1alpha1.RoleWorker}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+			Strategy: upgradev1alpha1.StrategyInPlace,
+			Role:     upgradev1alpha1.RoleWorker,
+		},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
 	batch := []corev1.Node{{
-		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
-		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{Architecture: "amd64"}},
+		Name:   "worker-1",
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{Architecture: "amd64"}},
 	}}
 
 	if err := a.BeginBatch(context.Background(), uc, batch); err != nil {
@@ -107,6 +115,9 @@ func TestAdapter_InPlace_DelegatesToKubeadmExecutor(t *testing.T) {
 		t.Fatalf("listing jobs: %v", err)
 	}
 	if len(jobs.Items) != 1 {
-		t.Fatalf("expected InPlace BeginBatch to delegate to the kubeadm executor and create 1 Job, got %d", len(jobs.Items))
+		t.Fatalf(
+			"expected InPlace BeginBatch to delegate to the kubeadm executor and create 1 Job, got %d",
+			len(jobs.Items),
+		)
 	}
 }

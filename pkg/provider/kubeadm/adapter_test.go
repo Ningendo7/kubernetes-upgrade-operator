@@ -18,12 +18,16 @@ package kubeadm
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -36,8 +40,8 @@ import (
 // BeginBatch needs to look up the pinned artifact checksums.
 func testNode(name string) corev1.Node {
 	return corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name},
-		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{Architecture: "amd64"}},
+		Name:   name,
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{Architecture: "amd64"}},
 	}
 }
 
@@ -50,17 +54,28 @@ func newAdapterTestClient(objs ...client.Object) client.Client {
 
 func jobUpgradeMode(t *testing.T, c client.Client, nodeName, targetVersion string) string {
 	t.Helper()
+	return jobEnv(t, c, nodeName, targetVersion, "", "UPGRADE_MODE")
+}
+
+func jobEnv(
+	t *testing.T,
+	c client.Client,
+	nodeName, targetVersion string,
+	stage upgradev1alpha1.UpgradeStage,
+	name string,
+) string {
+	t.Helper()
 	var job batchv1.Job
-	key := client.ObjectKey{Namespace: ExecutorNamespace, Name: jobNameFor(nodeName, targetVersion)}
+	key := client.ObjectKey{Namespace: ExecutorNamespace, Name: jobNameFor(nodeName, targetVersion, stage)}
 	if err := c.Get(context.Background(), key, &job); err != nil {
 		t.Fatalf("expected job to exist: %v", err)
 	}
 	for _, env := range job.Spec.Template.Spec.Containers[0].Env {
-		if env.Name == "UPGRADE_MODE" {
+		if env.Name == name {
 			return env.Value
 		}
 	}
-	t.Fatalf("UPGRADE_MODE env var not found on job")
+	t.Fatalf("%s env var not found on job", name)
 	return ""
 }
 
@@ -69,7 +84,9 @@ func TestAdapter_Precheck_WorkerGroupSkipsEtcdCheck(t *testing.T) {
 	// Precheck tried to run the etcd-quorum check, this would fail.
 	c := newAdapterTestClient()
 	a := &Adapter{}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group}
 
 	ready, _, err := a.Precheck(context.Background(), uc)
@@ -84,7 +101,9 @@ func TestAdapter_Precheck_WorkerGroupSkipsEtcdCheck(t *testing.T) {
 func TestAdapter_Precheck_ControlPlaneGroupRequiresRestConfig(t *testing.T) {
 	c := newAdapterTestClient()
 	a := &Adapter{}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group} // RestConfig deliberately nil
 
 	if _, _, err := a.Precheck(context.Background(), uc); err == nil {
@@ -95,7 +114,9 @@ func TestAdapter_Precheck_ControlPlaneGroupRequiresRestConfig(t *testing.T) {
 func TestAdapter_BeginBatch_FirstControlPlaneNodeUsesApply(t *testing.T) {
 	c := newAdapterTestClient()
 	a := &Adapter{}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
 
 	err := a.BeginBatch(context.Background(), uc, []corev1.Node{testNode("cp-1")})
@@ -135,7 +156,9 @@ func TestAdapter_BeginBatch_SubsequentControlPlaneNodeUsesNode(t *testing.T) {
 func TestAdapter_BeginBatch_WorkerNeverUsesApply(t *testing.T) {
 	c := newAdapterTestClient()
 	a := &Adapter{}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
 
 	err := a.BeginBatch(context.Background(), uc, []corev1.Node{testNode("worker-1")})
@@ -151,7 +174,9 @@ func TestAdapter_BeginBatch_WorkerNeverUsesApply(t *testing.T) {
 func TestAdapter_BeginBatch_IdempotentOnRetry(t *testing.T) {
 	c := newAdapterTestClient()
 	a := &Adapter{}
-	group := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker}}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
+	}
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
 	batch := []corev1.Node{testNode("worker-1")}
 
@@ -165,15 +190,21 @@ func TestAdapter_BeginBatch_IdempotentOnRetry(t *testing.T) {
 
 func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 	completeJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: jobNameFor("done-node", "v1.30.0"), Namespace: ExecutorNamespace},
-		Status:     batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}},
+		Name: jobNameFor("done-node", "v1.30.0", ""), Namespace: ExecutorNamespace,
+		Status: batchv1.JobStatus{
+			Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
+		},
 	}
 	failedJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: jobNameFor("failed-node", "v1.30.0"), Namespace: ExecutorNamespace},
-		Status:     batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "boom"}}},
+		Name: jobNameFor("failed-node", "v1.30.0", ""), Namespace: ExecutorNamespace,
+		Status: batchv1.JobStatus{
+			Conditions: []batchv1.JobCondition{
+				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "boom"},
+			},
+		},
 	}
 	runningJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: jobNameFor("running-node", "v1.30.0"), Namespace: ExecutorNamespace},
+		Name: jobNameFor("running-node", "v1.30.0", ""), Namespace: ExecutorNamespace,
 	}
 
 	c := newAdapterTestClient(completeJob, failedJob, runningJob)
@@ -181,10 +212,10 @@ func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 	uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.30.0"}
 
 	batch := []corev1.Node{
-		{ObjectMeta: metav1.ObjectMeta{Name: "done-node"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "failed-node"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "running-node"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "missing-node"}},
+		{Name: "done-node"},
+		{Name: "failed-node"},
+		{Name: "running-node"},
+		{Name: "missing-node"},
 	}
 
 	results, err := a.PollBatch(context.Background(), uc, batch)
@@ -202,5 +233,628 @@ func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 		if r.Phase != want[r.NodeName] {
 			t.Errorf("node %q: got phase %v, want %v", r.NodeName, r.Phase, want[r.NodeName])
 		}
+	}
+}
+
+// TestAdapter_PollBatch_ReportsWhyTheJobFailed: the failure carries the
+// line of executor output that explains it, from the latest failed pod,
+// rather than only the Job's "reached the backoff limit".
+func TestAdapter_PollBatch_ReportsWhyTheJobFailed(t *testing.T) {
+	name := jobNameFor("cp1", "v1.31.14", upgradev1alpha1.StageControlPlaneComponents)
+	job := &batchv1.Job{
+		Name: name, Namespace: ExecutorNamespace,
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+			Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "Job has reached the specified backoff limit",
+		}}},
+	}
+	failedPod := func(podName, message string, finished time.Time) *corev1.Pod {
+		return &corev1.Pod{
+			Name:      podName,
+			Namespace: ExecutorNamespace,
+			Labels:    map[string]string{"job-name": name},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "kubeadm-upgrade",
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 1, Message: message, FinishedAt: metav1.NewTime(finished),
+				}},
+			}}},
+		}
+	}
+	now := time.Now()
+	c := newAdapterTestClient(
+		job,
+		failedPod(
+			"older",
+			"[upgrade] Running cluster health checks\nsomething earlier went wrong\n",
+			now.Add(-time.Minute),
+		),
+		failedPod("latest", "[upgrade/staticpods] Writing new Static Pod manifests\n"+
+			"[upgrade/apply] FATAL: etcd cluster is not healthy: failed to dial endpoint https://192.168.252.7:2379\n"+
+			"To see the stack trace of this error execute with --v=5 or higher\n", now),
+	)
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{Stage: upgradev1alpha1.StageControlPlaneComponents},
+	}
+	uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.31.14", Group: group}
+
+	results, err := (&Adapter{}).PollBatch(
+		context.Background(),
+		uc,
+		[]corev1.Node{{Name: "cp1"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Phase != provider.NodePhaseFailed || results[0].Error == nil {
+		t.Fatalf("got %+v, want one failed result", results)
+	}
+	msg := results[0].Error.Error()
+	if !strings.Contains(msg, "FATAL: etcd cluster is not healthy") {
+		t.Errorf("failure %q does not say why the job failed", msg)
+	}
+	if strings.Contains(msg, "stack trace") || strings.Contains(msg, "earlier") {
+		t.Errorf("failure %q picked the wrong line", msg)
+	}
+}
+
+// workerGroup is a worker group with the given UID, so its Jobs are
+// labelled as its own.
+func workerGroup(uid string) *upgradev1alpha1.NodeGroupUpgrade {
+	return &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "workers", Namespace: "default", UID: types.UID(uid),
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
+	}
+}
+
+func leftoverJob(owner string, cond batchv1.JobConditionType) *batchv1.Job {
+	job := buildUpgradeJob("w1", "v1.31.14", "", stepsFor("", false), pinnedChecksums{})
+	job.UID = types.UID("old-job")
+	job.Labels[groupUIDLabel] = owner
+	if cond != "" {
+		job.Status.Conditions = []batchv1.JobCondition{
+			{Type: cond, Status: corev1.ConditionTrue, Message: "Job has reached the specified backoff limit"},
+		}
+	}
+	return job
+}
+
+// TestAdapter_BeginBatch_LeftoverJobsFromAnotherUpgrade: deleting a failed
+// upgrade and creating it again asks for the same Job names. A finished
+// Job from the old upgrade must be replaced, not read as the new one's
+// result; a running one must be adopted, never run twice on the host.
+func TestAdapter_BeginBatch_LeftoverJobsFromAnotherUpgrade(t *testing.T) {
+	cases := []struct {
+		name         string
+		cond         batchv1.JobConditionType
+		wantReplaced bool
+		wantPhase    provider.NodePhase
+	}{
+		{"failed job is replaced", batchv1.JobFailed, true, provider.NodePhaseInProgress},
+		{"completed job is replaced", batchv1.JobComplete, true, provider.NodePhaseInProgress},
+		{"running job is adopted", "", false, provider.NodePhaseInProgress},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newAdapterTestClient(leftoverJob("old-group", tc.cond))
+			uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.31.14", Group: workerGroup("new-group")}
+			batch := []corev1.Node{testNode("w1")}
+
+			if err := (&Adapter{}).BeginBatch(ctx, uc, batch); err != nil {
+				t.Fatalf("BeginBatch: %v", err)
+			}
+			var job batchv1.Job
+			key := client.ObjectKey{Namespace: ExecutorNamespace, Name: jobNameFor("w1", "v1.31.14", "")}
+			if err := c.Get(ctx, key, &job); err != nil {
+				t.Fatal(err)
+			}
+			if job.Labels[groupUIDLabel] != "new-group" {
+				t.Errorf("job owner = %q, want new-group", job.Labels[groupUIDLabel])
+			}
+			if replaced := job.UID != "old-job"; replaced != tc.wantReplaced {
+				t.Errorf("replaced = %v, want %v", replaced, tc.wantReplaced)
+			}
+
+			results, err := (&Adapter{}).PollBatch(ctx, uc, batch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if results[0].Phase != tc.wantPhase {
+				t.Errorf("PollBatch phase = %v (%v), want %v", results[0].Phase, results[0].Error, tc.wantPhase)
+			}
+		})
+	}
+}
+
+// TestAdapter_PollBatch_RejectsAnotherUpgradesJob: a Job owned by another
+// group is never taken as this group's result.
+func TestAdapter_PollBatch_RejectsAnotherUpgradesJob(t *testing.T) {
+	c := newAdapterTestClient(leftoverJob("old-group", batchv1.JobComplete))
+	uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.31.14", Group: workerGroup("new-group")}
+	results, err := (&Adapter{}).PollBatch(
+		context.Background(),
+		uc,
+		[]corev1.Node{{Name: "w1"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results[0].Phase != provider.NodePhaseFailed || !strings.Contains(results[0].Error.Error(), "another upgrade") {
+		t.Fatalf("got %v (%v), want a failure naming the other upgrade", results[0].Phase, results[0].Error)
+	}
+}
+
+// strandedFixture mirrors a pod left behind by a node reboot: it started at
+// podStart, the node became Ready again at readyAt, and the kubelet left it
+// Pending with an empty waiting state.
+func strandedFixture(podStart, readyAt time.Time) (*corev1.Pod, *corev1.Node) {
+	start := metav1.NewTime(podStart)
+	pod := &corev1.Pod{
+		Name: "kuo-upgrade-x-abcde", Namespace: ExecutorNamespace,
+		Status: corev1.PodStatus{
+			Phase:     corev1.PodPending,
+			StartTime: &start,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "kubeadm-upgrade", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}},
+			}},
+		},
+	}
+	node := testNode("w1")
+	node.Status.Conditions = []corev1.NodeCondition{{
+		Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(readyAt),
+	}}
+	return pod, &node
+}
+
+func TestStrandedByNodeRestart(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name   string
+		mutate func(*corev1.Pod, *corev1.Node)
+		want   bool
+	}{
+		{"node came back 3m ago, pod never restarted", func(*corev1.Pod, *corev1.Node) {}, true},
+		{"node came back only 30s ago", func(_ *corev1.Pod, n *corev1.Node) {
+			n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-30 * time.Second))
+		}, false},
+		{"node has been Ready since before the pod started", func(p *corev1.Pod, _ *corev1.Node) {
+			start := metav1.NewTime(now.Add(-time.Minute))
+			p.Status.StartTime = &start
+		}, false},
+		{"node is not Ready", func(_ *corev1.Pod, n *corev1.Node) {
+			n.Status.Conditions[0].Status = corev1.ConditionFalse
+		}, false},
+		{"container is running", func(p *corev1.Pod, _ *corev1.Node) {
+			p.Status.Phase = corev1.PodRunning
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		}, false},
+		{"pod already being deleted", func(p *corev1.Pod, _ *corev1.Node) {
+			ts := metav1.NewTime(now)
+			p.DeletionTimestamp = &ts
+		}, false},
+		{"pod never started", func(p *corev1.Pod, _ *corev1.Node) { p.Status.StartTime = nil }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, node := strandedFixture(now.Add(-6*time.Minute), now.Add(-3*time.Minute))
+			tc.mutate(pod, node)
+			if got := strandedByNodeRestart(pod, node, now); got != tc.want {
+				t.Errorf("strandedByNodeRestart = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAdapter_PollBatch_ReleasesPodStrandedByNodeRestart: polling a running
+// Job deletes its stranded pod so the Job controller retries the upgrade.
+func TestAdapter_PollBatch_ReleasesPodStrandedByNodeRestart(t *testing.T) {
+	now := time.Now()
+	job := buildUpgradeJob("w1", "v1.31.14", "", stepsFor("", false), pinnedChecksums{})
+	pod, node := strandedFixture(now.Add(-6*time.Minute), now.Add(-3*time.Minute))
+	pod.Labels = map[string]string{"job-name": job.Name}
+	c := newAdapterTestClient(job, pod)
+	uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.31.14"}
+
+	results, err := (&Adapter{}).PollBatch(context.Background(), uc, []corev1.Node{*node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results[0].Phase != provider.NodePhaseInProgress {
+		t.Errorf("phase = %v, want InProgress while the Job retries", results[0].Phase)
+	}
+	err = c.Get(context.Background(), client.ObjectKeyFromObject(pod), &corev1.Pod{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("stranded pod not deleted (err %v)", err)
+	}
+}
+
+// TestAdapter_Abandon: deleting a group stops its Jobs that can no longer
+// do useful work, and leaves an upgrade Job running on a live node to
+// finish. A running preflight Job is stopped even there: it changes
+// nothing on the node.
+func TestAdapter_Abandon(t *testing.T) {
+	ctx := context.Background()
+	job := func(node, owner string, cond batchv1.JobConditionType) *batchv1.Job {
+		j := buildUpgradeJob(node, "v1.32.13", "", stepsFor("", false), pinnedChecksums{})
+		j.Labels[groupUIDLabel] = owner
+		if cond != "" {
+			j.Status.Conditions = []batchv1.JobCondition{{Type: cond, Status: corev1.ConditionTrue}}
+		}
+		return j
+	}
+	node := func(name string, ready corev1.ConditionStatus) *corev1.Node {
+		n := testNode(name)
+		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: ready}}
+		return &n
+	}
+	jobs := map[string]*batchv1.Job{
+		"finished":         job("done", "mine", batchv1.JobFailed),
+		"on a dead node":   job("dead", "mine", ""),
+		"on a gone node":   job("gone", "mine", ""),
+		"on a live node":   job("live", "mine", ""),
+		"of another group": job("other", "theirs", batchv1.JobFailed),
+	}
+	preflight := buildPreflightJob("live", "v1.32.13", "node", "")
+	preflight.Labels[groupUIDLabel] = "mine"
+	jobs["preflight on a live node"] = preflight
+	wantKept := map[string]bool{"on a live node": true, "of another group": true}
+
+	objs := make([]client.Object, 0, 3+len(jobs))
+	objs = append(objs,
+		node("done", corev1.ConditionTrue),
+		node("dead", corev1.ConditionUnknown),
+		node("live", corev1.ConditionTrue),
+	)
+	for _, j := range jobs {
+		objs = append(objs, j)
+	}
+	c := newAdapterTestClient(objs...)
+	uc := provider.UpgradeContext{Client: c, Group: workerGroup("mine")}
+	if err := (&Adapter{}).Abandon(ctx, uc); err != nil {
+		t.Fatal(err)
+	}
+	for name, j := range jobs {
+		err := c.Get(ctx, client.ObjectKeyFromObject(j), &batchv1.Job{})
+		if kept := err == nil; kept != wantKept[name] {
+			t.Errorf("job %s: kept = %v, want %v (err %v)", name, kept, wantKept[name], err)
+		}
+	}
+}
+
+func TestExplainingLine(t *testing.T) {
+	refusal := "no pinned checksum for kubeadm v1.99.0; refusing an unverifiable fetch"
+	cases := []struct{ in, want string }{
+		{in: "fetching kubeadm\n" + refusal + "\n", want: refusal},
+		{
+			in:   "a\n[upgrade/node] FATAL: boom\nTo see the stack trace of this error execute with --v=5 or higher",
+			want: "[upgrade/node] FATAL: boom",
+		},
+		{
+			in: "\t[WARNING SystemVerification]: mkdir /sys/fs/cgroup/freezer-test: permission denied\n" +
+				"error execution phase preflight: [preflight] Some fatal errors occurred:\n" +
+				"\t[ERROR SystemVerification]: missing required cgroups: freezer\n" +
+				"[preflight] If you know what you are doing, you can make a check non-fatal with " +
+				"`--ignore-preflight-errors=...`\n" +
+				"To see the stack trace of this error execute with --v=5 or higher",
+			want: "[ERROR SystemVerification]: missing required cgroups: freezer",
+		},
+		{
+			in:   "[ERROR Port-6443]: Port 6443 is in use\n[ERROR Swap]: running with swap on is not supported\n",
+			want: "[ERROR Port-6443]: Port 6443 is in use; [ERROR Swap]: running with swap on is not supported",
+		},
+		{in: "", want: ""},
+		{in: strings.Repeat("x", 400), want: strings.Repeat("x", 300) + "..."},
+	}
+	for _, tc := range cases {
+		in, want := tc.in, tc.want
+		if got := explainingLine(in); got != want {
+			t.Errorf("explainingLine(%.40q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAdapter_StagesControlPlane(t *testing.T) {
+	if !provider.StagesControlPlane(&Adapter{}) {
+		t.Fatal("expected the kubeadm adapter to upgrade control-plane groups in two stages")
+	}
+}
+
+// TestAdapter_BeginBatch_ComponentsThenKubeletStage walks one control-plane
+// node through both stages: the components Job runs kubeadm apply only,
+// and the later kubelet Job is a separate Job that runs no kubeadm, even
+// though the components Job still exists.
+func TestAdapter_BeginBatch_ComponentsThenKubeletStage(t *testing.T) {
+	c := newAdapterTestClient()
+	a := &Adapter{}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec:   upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{Stage: upgradev1alpha1.StageControlPlaneComponents},
+	}
+	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
+	batch := []corev1.Node{testNode("cp-1")}
+
+	if err := a.BeginBatch(context.Background(), uc, batch); err != nil {
+		t.Fatalf("components BeginBatch: %v", err)
+	}
+	stage := upgradev1alpha1.StageControlPlaneComponents
+	if got := jobEnv(t, c, "cp-1", "v1.30.0", stage, "UPGRADE_MODE"); got != "apply" {
+		t.Errorf("components stage UPGRADE_MODE = %q, want apply", got)
+	}
+	if got := jobEnv(t, c, "cp-1", "v1.30.0", stage, "UPGRADE_KUBELET"); got != "false" {
+		t.Errorf("components stage UPGRADE_KUBELET = %q, want false", got)
+	}
+
+	group.Status.Stage = upgradev1alpha1.StageKubelet
+	if err := a.BeginBatch(context.Background(), uc, batch); err != nil {
+		t.Fatalf("kubelet BeginBatch: %v", err)
+	}
+	stage = upgradev1alpha1.StageKubelet
+	if got := jobEnv(t, c, "cp-1", "v1.30.0", stage, "UPGRADE_MODE"); got != "none" {
+		t.Errorf("kubelet stage UPGRADE_MODE = %q, want none", got)
+	}
+	if got := jobEnv(t, c, "cp-1", "v1.30.0", stage, "UPGRADE_KUBELET"); got != "true" {
+		t.Errorf("kubelet stage UPGRADE_KUBELET = %q, want true", got)
+	}
+
+	results, err := a.PollBatch(context.Background(), uc, batch)
+	if err != nil {
+		t.Fatalf("PollBatch: %v", err)
+	}
+	if len(results) != 1 || results[0].Phase != provider.NodePhaseInProgress {
+		t.Errorf("expected the kubelet stage to poll its own (still running) Job, got %+v", results)
+	}
+}
+
+func TestAdapter_Verify_ComponentsStageRequiresRestConfig(t *testing.T) {
+	c := newAdapterTestClient()
+	a := &Adapter{}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Spec:   upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{Stage: upgradev1alpha1.StageControlPlaneComponents},
+	}
+	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
+	if _, _, err := a.Verify(context.Background(), uc); err == nil {
+		t.Fatal("expected Verify to fail loudly without a RestConfig, not pass the components stage unchecked")
+	}
+}
+
+func nodeAt(name, kubeletVersion string) *corev1.Node {
+	n := testNode(name)
+	n.Status.NodeInfo.KubeletVersion = kubeletVersion
+	return &n
+}
+
+func preflightGroup(role upgradev1alpha1.NodeGroupRole, nodes ...string) *upgradev1alpha1.NodeGroupUpgrade {
+	return &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "group", Namespace: "default", UID: types.UID("group-uid"),
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: role, Nodes: nodes},
+	}
+}
+
+func getPreflightJob(t *testing.T, c client.Client, nodeName, target string) (batchv1.Job, bool) {
+	t.Helper()
+	var job batchv1.Job
+	key := client.ObjectKey{Namespace: ExecutorNamespace, Name: preflightJobName(nodeName, target)}
+	err := c.Get(context.Background(), key, &job)
+	if apierrors.IsNotFound(err) {
+		return job, false
+	}
+	if err != nil {
+		t.Fatalf("getting preflight job for %s: %v", nodeName, err)
+	}
+	return job, true
+}
+
+// preflightTarget is the target of the preflight tests, one with pinned
+// checksums.
+const preflightTarget = "v1.31.14"
+
+// finishPreflightJob marks a node's preflight Job for preflightTarget
+// finished. A failed one
+// gets a pod whose termination message is output.
+func finishPreflightJob(t *testing.T, c client.Client, nodeName string, cond batchv1.JobConditionType, output string) {
+	t.Helper()
+	job, ok := getPreflightJob(t, c, nodeName, preflightTarget)
+	if !ok {
+		t.Fatalf("expected a preflight job for %s", nodeName)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: cond, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(context.Background(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if output == "" {
+		return
+	}
+	pod := &corev1.Pod{
+		Name: job.Name + "-pod", Namespace: ExecutorNamespace,
+		Labels: map[string]string{"job-name": job.Name},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "kubeadm-preflight",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 1, Message: output, FinishedAt: metav1.Now(),
+			}},
+		}}},
+	}
+	if err := c.Create(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdapter_Preflight_ChecksEveryNodeBelowTargetAtOnce: every node the
+// upgrade will touch is checked before any is, the one that will run
+// "upgrade apply" with apply's checks and the rest with "upgrade node"'s.
+func TestAdapter_Preflight_ChecksEveryNodeBelowTargetAtOnce(t *testing.T) {
+	const target = preflightTarget
+	c := newAdapterTestClient(
+		nodeAt("cp-1", "v1.30.14"), nodeAt("cp-2", "v1.30.14"), nodeAt("cp-3", target),
+	)
+	group := preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-3", "cp-1", "gone", "cp-2")
+	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: target}
+	a := &Adapter{}
+
+	done, failure, err := a.Preflight(context.Background(), uc)
+	if err != nil || done || failure != "" {
+		t.Fatalf("first pass = (%v, %q, %v), want still running", done, failure, err)
+	}
+	for node, wantMode := range map[string]string{"cp-1": "apply", "cp-2": "node"} {
+		job, ok := getPreflightJob(t, c, node, target)
+		if !ok {
+			t.Fatalf("expected a preflight job for %s", node)
+		}
+		if got := envValue(job.Spec.Template.Spec.Containers[0], "PREFLIGHT_MODE"); got != wantMode {
+			t.Errorf("%s PREFLIGHT_MODE = %q, want %q", node, got, wantMode)
+		}
+		if job.Labels[groupUIDLabel] != "group-uid" {
+			t.Errorf("%s job not labelled with the group, got %v", node, job.Labels)
+		}
+	}
+	if _, ok := getPreflightJob(t, c, "cp-3", target); ok {
+		t.Errorf("expected no preflight for a node already at the target")
+	}
+
+	finishPreflightJob(t, c, "cp-1", batchv1.JobComplete, "")
+	if done, _, _ := a.Preflight(context.Background(), uc); done {
+		t.Fatalf("expected to keep waiting while cp-2's check runs")
+	}
+	if _, ok := getPreflightJob(t, c, "cp-1", target); !ok {
+		t.Fatalf("a finished check must be kept until every node's is in")
+	}
+
+	finishPreflightJob(t, c, "cp-2", batchv1.JobComplete, "")
+	// The caller waits for every group, so it asks again after this
+	// group's verdict; the answer must not change, nor anything rerun.
+	for pass := range 2 {
+		done, failure, err = a.Preflight(context.Background(), uc)
+		if err != nil || !done || failure != "" {
+			t.Fatalf("pass %d after every check finished = (%v, %q, %v), want passed", pass, done, failure, err)
+		}
+	}
+	for _, node := range []string{"cp-1", "cp-2"} {
+		job, ok := getPreflightJob(t, c, node, target)
+		if !ok || jobConditionState(&job) != jobComplete {
+			t.Errorf("expected %s's finished preflight job kept as its verdict", node)
+		}
+	}
+}
+
+func TestAdapter_Preflight_ModeForEachNode(t *testing.T) {
+	const target = preflightTarget
+	completed := metav1.Now()
+	laterControlPlaneHop := preflightGroup(upgradev1alpha1.RoleControlPlane, "n-1", "n-2")
+	laterControlPlaneHop.Status.NodeProgress = []upgradev1alpha1.NodeProgress{
+		{Name: "n-0", ToVersion: target, CompletedAt: &completed},
+	}
+	cases := []struct {
+		name  string
+		group *upgradev1alpha1.NodeGroupUpgrade
+		want  map[string]string
+	}{
+		{
+			name:  "workers never run apply",
+			group: preflightGroup(upgradev1alpha1.RoleWorker, "n-1", "n-2"),
+			want:  map[string]string{"n-1": "node", "n-2": "node"},
+		},
+		{
+			name:  "control plane after apply already ran for this target",
+			group: laterControlPlaneHop,
+			want:  map[string]string{"n-1": "node", "n-2": "node"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newAdapterTestClient(nodeAt("n-1", "v1.30.14"), nodeAt("n-2", "v1.30.14"))
+			uc := provider.UpgradeContext{Client: c, Group: tc.group, TargetVersion: target}
+			if _, _, err := (&Adapter{}).Preflight(context.Background(), uc); err != nil {
+				t.Fatal(err)
+			}
+			for node, want := range tc.want {
+				job, ok := getPreflightJob(t, c, node, target)
+				if !ok {
+					t.Fatalf("expected a preflight job for %s", node)
+				}
+				if got := envValue(job.Spec.Template.Spec.Containers[0], "PREFLIGHT_MODE"); got != want {
+					t.Errorf("%s PREFLIGHT_MODE = %q, want %q", node, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestAdapter_Preflight_ReportsWhichNodeRefusedAndWhy: the failure names
+// the node and kubeadm's own [ERROR ...] line, and the failed Job is kept
+// so its logs can still be read.
+func TestAdapter_Preflight_ReportsWhichNodeRefusedAndWhy(t *testing.T) {
+	const target = preflightTarget
+	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), nodeAt("w-2", "v1.30.14"))
+	uc := provider.UpgradeContext{
+		Client: c, Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1", "w-2"), TargetVersion: target,
+	}
+	a := &Adapter{}
+	if _, _, err := a.Preflight(context.Background(), uc); err != nil {
+		t.Fatal(err)
+	}
+	finishPreflightJob(t, c, "w-1", batchv1.JobComplete, "")
+	finishPreflightJob(t, c, "w-2", batchv1.JobFailed,
+		"kubeadm v1.31.14 preflight (node) failed on w-2:\n"+
+			"[preflight] Running pre-flight checks\n"+
+			"[ERROR SystemVerification]: could not create freezer cgroup: permission denied\n"+
+			"[preflight] If you know what you are doing, you can make a check non-fatal with `--ignore-preflight-errors=...`\n")
+
+	done, failure, err := a.Preflight(context.Background(), uc)
+	if err != nil || !done {
+		t.Fatalf("got (%v, %q, %v), want a finished verdict", done, failure, err)
+	}
+	if !strings.Contains(failure, "node w-2") || !strings.Contains(failure, "[ERROR SystemVerification]") {
+		t.Errorf("failure %q does not name the node and kubeadm's reason", failure)
+	}
+	if strings.Contains(failure, "w-1") {
+		t.Errorf("failure %q blames a node that passed", failure)
+	}
+	if _, ok := getPreflightJob(t, c, "w-2", target); !ok {
+		t.Errorf("expected the failed preflight job to be kept for its logs")
+	}
+}
+
+// TestAdapter_Preflight_ReplacesAnotherUpgradesJob: a failed upgrade's
+// kept preflight Job has the same name the next upgrade asks for, and its
+// result says nothing about the node now.
+func TestAdapter_Preflight_ReplacesAnotherUpgradesJob(t *testing.T) {
+	const target = preflightTarget
+	old := buildPreflightJob("w-1", target, "node", "")
+	old.Labels[groupUIDLabel] = "old-group"
+	old.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), old)
+	uc := provider.UpgradeContext{
+		Client: c, Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1"), TargetVersion: target,
+	}
+	a := &Adapter{}
+
+	done, failure, err := a.Preflight(context.Background(), uc)
+	if err != nil || done || failure != "" {
+		t.Fatalf("got (%v, %q, %v), want the old result discarded and still running", done, failure, err)
+	}
+	if _, ok := getPreflightJob(t, c, "w-1", target); ok {
+		t.Fatalf("expected the other upgrade's job to be deleted")
+	}
+	if _, _, err := a.Preflight(context.Background(), uc); err != nil {
+		t.Fatal(err)
+	}
+	job, ok := getPreflightJob(t, c, "w-1", target)
+	if !ok || job.Labels[groupUIDLabel] != "group-uid" {
+		t.Fatalf("expected a fresh job for this group, got %v (exists %v)", job.Labels, ok)
+	}
+}
+
+func TestAdapter_Preflight_RefusesUnpinnedTarget(t *testing.T) {
+	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"))
+	uc := provider.UpgradeContext{
+		Client: c, Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1"), TargetVersion: "v1.99.0",
+	}
+	done, failure, err := (&Adapter{}).Preflight(context.Background(), uc)
+	if err != nil || !done || !strings.Contains(failure, "refusing") {
+		t.Fatalf("got (%v, %q, %v), want a finished refusal", done, failure, err)
+	}
+	if _, ok := getPreflightJob(t, c, "w-1", "v1.99.0"); ok {
+		t.Errorf("expected no job for a target whose kubeadm cannot be verified")
 	}
 }

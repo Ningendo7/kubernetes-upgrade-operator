@@ -51,7 +51,31 @@ versions:
     arm64:
       kubeadm: 53d7235bb72f25af3613b383600e89b5fd20a902a976a29218f9c4bd1ba08316
       kubelet_deb: be920da578466116dd37b74b2942dba03a3260b18d86b2dedbabdf460523744c
+  v1.33.13:
+    amd64:
+      kubeadm: 0d7ba3cb4d8913305d0de966bdd9964f76942bc0274055eb7cb21f67bde4b2b9
+      kubelet_deb: c2854ca9f388af3b027312dad5ae6965be9d723baa3ddd790a779677feaa5f68
+    arm64:
+      kubeadm: 8b50c20ebe4600ee65bed74192c2595e89cd9b48e1f5e6e51cd8710d0b07902f
+      kubelet_deb: c46df7feff4732a0161c8b105af7009ae4c142f39d1d1d57176152e5eb0d206d
+  v1.34.13:
+    amd64:
+      kubeadm: 9978fcd64b7b32b9b5b870fc95dc2f86ea2f376d8f2a1d0541dc27304d49550d
+      kubelet_deb: a24c6d61cc15c456001121072101304ea98b9e2aea6dae498395a110f5a4364a
+    arm64:
+      kubeadm: 11917ba57993306dc9b13d858c5f92775bf8d95fe879372608f88500e342b31f
+      kubelet_deb: e092c4a5fddd179b3a99c24ac5b96bc225d1c97d86f388bf08c1077d25de2684
 etcd:
+  v3.5.12:
+    amd64:
+      etcdctl_tarball: f2ff0cb43ce119f55a85012255609b61c64263baea83aa7c8e6846c0938adca5
+    arm64:
+      etcdctl_tarball: 31f30c01918771ece28d6e553e0f33be9483ced989896ecf6bbe1edb07786141
+  v3.5.15:
+    amd64:
+      etcdctl_tarball: 3f6b48d8c2844699f2b19c1880508ecf63e1489769ed37ebb97495d5cd848a89
+    arm64:
+      etcdctl_tarball: 5aa28b435edb1f22bf6455f754e16a13e3e4eb1ad8fc7c22ad47aa8e722febf2
   v3.5.16:
     amd64:
       etcdctl_tarball: b414b27a5ad05f7cb01395c447c85d3227e3fb1c176e51757a283b817f645ccc
@@ -62,3 +86,8 @@ etcd:
       etcdctl_tarball: 042497e2ddcee06f22e5d486d81f58affa26b53ee423e2a6aaca3d3ea98c8191
     arm64:
       etcdctl_tarball: efc01f6b3fbef0f000cb53bcad4845c116d7fdd8769ca39d9c40d2fe4d2e509f
+  v3.6.5:
+    amd64:
+      etcdctl_tarball: 66bad39ed920f6fc15fd74adcb8bfd38ba9a6412f8c7852d09eb11670e88cac3
+    arm64:
+      etcdctl_tarball: 7010161787077b07de29b15b76825ceacbbcedcb77fe2e6832f509be102cab6b

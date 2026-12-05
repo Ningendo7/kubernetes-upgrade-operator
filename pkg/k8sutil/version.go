@@ -94,7 +94,12 @@ func CheckVersionSkew(apiserverVersion, kubeletVersion string) error {
 		return fmt.Errorf("kubelet version %q is newer than apiserver version %q", kubeletVersion, apiserverVersion)
 	}
 	if diff > maxMinorSkew {
-		return fmt.Errorf("kubelet version %q is more than %d minor versions behind apiserver version %q", kubeletVersion, maxMinorSkew, apiserverVersion)
+		return fmt.Errorf(
+			"kubelet version %q is more than %d minor versions behind apiserver version %q",
+			kubeletVersion,
+			maxMinorSkew,
+			apiserverVersion,
+		)
 	}
 	return nil
 }

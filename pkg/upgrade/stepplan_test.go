@@ -21,16 +21,16 @@ import (
 	"testing"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/checksums"
 )
 
 func TestComputeStepPlan(t *testing.T) {
 	tests := []struct {
-		name           string
-		current        string
-		target         string
-		allowDowngrade bool
-		want           []upgradev1alpha1.UpgradeStep
-		wantErr        bool
+		name    string
+		current string
+		target  string
+		want    []upgradev1alpha1.UpgradeStep
+		wantErr bool
 	}{
 		{
 			name:    "already at target",
@@ -55,29 +55,28 @@ func TestComputeStepPlan(t *testing.T) {
 			},
 		},
 		{
+			// 1.28 has no pinned release, so its waypoint falls back to
+			// .0; 1.29 does, so its waypoint is the newest pinned patch.
 			name:    "multi-minor hop decomposes into single-minor steps",
 			current: "v1.27.4",
 			target:  "v1.30.2",
 			want: []upgradev1alpha1.UpgradeStep{
 				{FromVersion: "v1.27.4", ToVersion: "v1.28.0"},
-				{FromVersion: "v1.28.0", ToVersion: "v1.29.0"},
-				{FromVersion: "v1.29.0", ToVersion: "v1.30.2"},
+				{FromVersion: "v1.28.0", ToVersion: "v1.29.15"},
+				{FromVersion: "v1.29.15", ToVersion: "v1.30.2"},
 			},
 		},
 		{
-			name:    "downgrade rejected by default",
+			name:    "minor downgrade rejected",
 			current: "v1.30.0",
 			target:  "v1.29.0",
 			wantErr: true,
 		},
 		{
-			name:           "downgrade allowed when explicitly enabled",
-			current:        "v1.30.0",
-			target:         "v1.29.0",
-			allowDowngrade: true,
-			want: []upgradev1alpha1.UpgradeStep{
-				{FromVersion: "v1.30.0", ToVersion: "v1.29.0"},
-			},
+			name:    "patch downgrade rejected",
+			current: "v1.30.4",
+			target:  "v1.30.2",
+			wantErr: true,
 		},
 		{
 			name:    "major version change rejected",
@@ -89,7 +88,7 @@ func TestComputeStepPlan(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ComputeStepPlan(tt.current, tt.target, tt.allowDowngrade)
+			got, err := ComputeStepPlan(tt.current, tt.target)
 			if tt.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil (steps=%+v)", got)
@@ -106,8 +105,7 @@ func TestComputeStepPlan(t *testing.T) {
 	}
 }
 
-// TestNextGroupTarget covers the bug found via real-cluster testing: a
-// hop's ToVersion is computed from the apiserver's version, which is not
+// TestNextGroupTarget: a hop's ToVersion is computed from the apiserver's version, which is not
 // necessarily a specific group's own actual current version (e.g. a group
 // that started behind the rest of the cluster, or is resuming a
 // partially-completed upgrade). NextGroupTarget must never hand back a
@@ -132,7 +130,7 @@ func TestNextGroupTarget(t *testing.T) {
 			// A group that already finished an earlier hop (or the whole
 			// upgrade) on a prior pass can be strictly ahead of this
 			// hop's target - returning hopTarget here would tell it to
-			// downgrade, which is the real bug this covers.
+			// downgrade.
 			groupCurrent: "v1.30.0",
 			hopTarget:    "v1.29.15",
 			want:         "v1.30.0",
@@ -147,7 +145,7 @@ func TestNextGroupTarget(t *testing.T) {
 			name:         "group two minors behind: clamped to its own next minor, not hop target",
 			groupCurrent: "v1.28.15",
 			hopTarget:    "v1.30.14",
-			want:         "v1.29.0",
+			want:         "v1.29.15", // newest pinned 1.29 patch
 		},
 		{
 			name:         "group three minors behind: still only one minor at a time",
@@ -185,5 +183,46 @@ func TestNextGroupTarget(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestWaypoint: intermediate hops land on the newest pinned patch of their
+// minor, and on .0 only when nothing of that minor is pinned.
+func TestWaypoint(t *testing.T) {
+	if got := waypoint(1, 31); got != "v1.31.14" {
+		t.Errorf("waypoint(1.31) = %s, want the newest pinned 1.31 patch v1.31.14", got)
+	}
+	if got := waypoint(1, 28); got != "v1.28.0" {
+		t.Errorf("waypoint(1.28) = %s, want v1.28.0 (nothing pinned)", got)
+	}
+}
+
+// TestComputeStepPlan_PinnedWaypointsAreUpgradable: every waypoint the plan
+// picks must itself be a pinned version, or the kubeadm adapter would
+// refuse that hop.
+func TestComputeStepPlan_PinnedWaypointsAreUpgradable(t *testing.T) {
+	steps, err := ComputeStepPlan("v1.30.14", "v1.32.13")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 2 || steps[0].ToVersion != "v1.31.14" || steps[1].FromVersion != "v1.31.14" {
+		t.Fatalf("got %+v, want v1.30.14 -> v1.31.14 -> v1.32.13", steps)
+	}
+	for _, s := range steps {
+		if _, err := checksums.LookupKube(s.ToVersion, "amd64"); err != nil {
+			t.Errorf("hop to %s is not pinned: %v", s.ToVersion, err)
+		}
+	}
+}
+
+// TestComputeStepPlan_RejectsImplausibleHopCount: a target more than
+// MaxMinorHops minors ahead fails the plan instead of scheduling that many
+// full upgrades.
+func TestComputeStepPlan_RejectsImplausibleHopCount(t *testing.T) {
+	if _, err := ComputeStepPlan("v1.30.14", "v1.35.0"); err != nil {
+		t.Fatalf("5 hops should be allowed: %v", err)
+	}
+	if _, err := ComputeStepPlan("v1.30.14", "v1.36.0"); err == nil {
+		t.Fatal("6 hops should be rejected")
 	}
 }

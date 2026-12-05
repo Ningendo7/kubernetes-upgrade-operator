@@ -2,14 +2,28 @@
 set -eu
 
 : "${TARGET_VERSION:?TARGET_VERSION must be set}"
-: "${UPGRADE_MODE:?UPGRADE_MODE must be set(apply or node)}"
+: "${UPGRADE_MODE:?UPGRADE_MODE must be set (apply, node or none)}"
+# UPGRADE_MODE picks the kubeadm step: "apply" (the first control-plane
+# node of a hop), "node" (every other node) or "none" (skip kubeadm).
+# UPGRADE_KUBELET=false stops after the kubeadm step. A control-plane node
+# runs twice per hop, first kubeadm only and later the kubelet only, so
+# that no kubelet is upgraded while any API server is still older.
+UPGRADE_KUBELET="${UPGRADE_KUBELET:-true}"
 
 case "${UPGRADE_MODE}" in
-         apply|node) ;;
-         *) echo "UPGRADE_MODE must be 'apply' or 'node', got ${UPGRADE_MODE}" >&2; exit 1 ;;
+         apply|node|none) ;;
+         *) echo "UPGRADE_MODE must be 'apply', 'node' or 'none', got ${UPGRADE_MODE}" >&2; exit 1 ;;
 esac
+case "${UPGRADE_KUBELET}" in
+         true|false) ;;
+         *) echo "UPGRADE_KUBELET must be 'true' or 'false', got ${UPGRADE_KUBELET}" >&2; exit 1 ;;
+esac
+if [ "${UPGRADE_MODE}" = "none" ] && [ "${UPGRADE_KUBELET}" = "false" ]; then
+  echo "UPGRADE_MODE=none with UPGRADE_KUBELET=false leaves nothing to do" >&2
+  exit 1
+fi
 
-export TARGET_VERSION UPGRADE_MODE
+export TARGET_VERSION UPGRADE_MODE UPGRADE_KUBELET
 # The manager passes pinned SHA-256 values for the artifacts fetched below
 # (see pkg/checksums). Empty means "not pinned" - only allowed when
 # ALLOW_UNPINNED_CHECKSUMS=true, in which case we fall back to a checksum
@@ -22,7 +36,10 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Everything from here on runs against the HOST's own namespaces - its own
 # filesystem, network, and binaries (curl, apt-get/dnf, kubeadm, systemctl),
 # not this container's. That's deliberate: it's the closest equivalent to
-# an admin SSH'd into the machine running these commands by hand.
+# an admin SSH'd into the machine running these commands by hand. The body
+# is single-quoted so the host's shell expands it, from the variables
+# exported above.
+# shellcheck disable=SC2016
 exec nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/sh -c '
 set -eu
 
@@ -34,55 +51,65 @@ esac
 
 BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
 
-echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
-curl -fsSL -o /tmp/kubeadm.new "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
-
-EXPECTED_KUBEADM_SHA="${KUBEADM_SHA256}"
-if [ -z "${EXPECTED_KUBEADM_SHA}" ]; then
-  if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
-    echo "no pinned checksum for kubeadm ${TARGET_VERSION}; refusing an unverifiable fetch" >&2
-    exit 1
-  fi
-  echo "WARNING: kubeadm ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
-  EXPECTED_KUBEADM_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
-fi
-echo "${EXPECTED_KUBEADM_SHA}  /tmp/kubeadm.new" | sha256sum -c -
-install -m 0755 /tmp/kubeadm.new /usr/bin/kubeadm
-rm -f /tmp/kubeadm.new
-
+# This script must be safe to run more than once on the same host. Its last
+# step restarts kubelet, and a restarted kubelet can re-run this
+# still-attached container even under restartPolicy: Never; the Job
+# backoffLimit can re-run it too. So every step below either skips work
+# that is already done or is itself idempotent - above all, a re-run must
+# not restart kubelet again, or the two can keep re-triggering each other.
 KUBE_VERSION="${TARGET_VERSION#v}"
 
-# kubeadm upgrade apply/node must run BEFORE the kubelet package is
-# touched: it expects the currently-running kubelet during its own
-# health checks and manifest updates. Upgrading kubelet first risks it
-# picking up control-plane manifests kubeadm has not finished writing yet.
-if [ "${UPGRADE_MODE}" = "apply" ]; then
-  # kubeadm upgrade apply also prepulls the new control-plane component
-  # images by connecting to the CRI socket directly, which needs
-  # DAC_OVERRIDE-ish access to /var/run/containerd/containerd.sock that
-  # this capability-limited root does not have. Skipping that check is
-  # safe: the images still get pulled normally, by the fully-privileged
-  # kubelet, when it actually creates the new static pods below. Newer
-  # kubeadm versions also construct a CRI *runtime* service client
-  # (not just the image client) as part of this same prepull step,
-  # which fails the same way and is not individually named, so this
-  # ignores every preflight check rather than guessing at one - the
-  # cluster-health and version-skew checks that already ran above are
-  # the load-bearing safety checks, not this optional prepull step.
-  kubeadm upgrade apply "${TARGET_VERSION}" -y --ignore-preflight-errors=all
-else
-  kubeadm upgrade node
+if [ "${UPGRADE_MODE}" != "none" ]; then
+  if [ -n "${KUBEADM_SHA256}" ] && echo "${KUBEADM_SHA256}  /usr/bin/kubeadm" | sha256sum -c - >/dev/null 2>&1; then
+    echo "kubeadm ${TARGET_VERSION} already installed (matches pinned checksum); skipping fetch"
+  else
+    echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
+    curl -fsSL -o /tmp/kubeadm.new "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
+
+    EXPECTED_KUBEADM_SHA="${KUBEADM_SHA256}"
+    if [ -z "${EXPECTED_KUBEADM_SHA}" ]; then
+      if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
+        echo "no pinned checksum for kubeadm ${TARGET_VERSION}; refusing an unverifiable fetch" >&2
+        exit 1
+      fi
+      echo "WARNING: kubeadm ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
+      EXPECTED_KUBEADM_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
+    fi
+    echo "${EXPECTED_KUBEADM_SHA}  /tmp/kubeadm.new" | sha256sum -c -
+    install -m 0755 /tmp/kubeadm.new /usr/bin/kubeadm
+    rm -f /tmp/kubeadm.new
+  fi
+
+  # kubeadm upgrade apply/node must run BEFORE the kubelet package is
+  # touched: it expects the currently-running kubelet during its own
+  # health checks and manifest updates. Upgrading kubelet first risks it
+  # picking up control-plane manifests kubeadm has not finished writing yet.
+  if [ "${UPGRADE_MODE}" = "apply" ]; then
+    # Preflight errors are not ignored: the operator ran these same checks
+    # on every node before starting (see preflight.sh), so one failing now
+    # means the node changed since, and kubeadm should stop.
+    kubeadm upgrade apply "${TARGET_VERSION}" -y
+  else
+    kubeadm upgrade node
+  fi
 fi
 
-if command -v dpkg >/dev/null 2>&1; then
-  # Ubuntu/Debian systems ship /var/lib/apt/lists/partial owned by the
-  # unprivileged _apt user - a capability-limited root (this process)
-  # cannot chmod or unlink files it does not own there, no matter how
-  # apt-get sandboxing is configured, so apt-get itself cannot run here
-  # at all. Fetching the exact .deb directly and installing it with
-  # dpkg avoids apt-get list management entirely - it only touches the
-  # dpkg database, which is root owned. Same checksum-verified direct
-  # fetch pattern as the kubeadm binary above.
+if [ "${UPGRADE_KUBELET}" != "true" ]; then
+  echo "kubeadm step for ${TARGET_VERSION} complete; kubelet left for its own stage"
+  exit 0
+fi
+
+CURRENT_KUBELET="$(kubelet --version 2>/dev/null | awk "{print \$2}" || true)"
+if [ "${CURRENT_KUBELET#v}" = "${KUBE_VERSION}" ]; then
+  echo "kubelet ${TARGET_VERSION} already installed; skipping package install"
+elif command -v dpkg >/dev/null 2>&1; then
+  # apt-get is not used: it drops privileges to the _apt user to fetch
+  # package lists, then needs to chmod and unlink the files it owns in
+  # /var/lib/apt/lists/partial, which needs CAP_FOWNER, a capability this
+  # process deliberately does not have. Fetching the exact .deb directly
+  # and installing it with dpkg touches only the root-owned dpkg database,
+  # and keeps the same checksum-verified direct fetch as the kubeadm
+  # binary above.
   MINOR_CHANNEL="$(printf "%s" "${KUBE_VERSION}" | cut -d. -f1,2)"
   DEB_BASE_URL="${KUBE_DEB_REPO_BASE_URL:-https://pkgs.k8s.io/core:/stable:/v${MINOR_CHANNEL}/deb}"
   PKG_INDEX="$(curl -fsSL "${DEB_BASE_URL}/Packages")"
@@ -186,8 +213,22 @@ else
   exit 1
 fi
 
+# Restart kubelet only if the running process predates the installed
+# binary. Uses the inode change time (%Z), not the modification time:
+# dpkg stamps installed files with the build time recorded in the .deb, so
+# mtime would always look older than the running process.
 systemctl daemon-reload
-systemctl restart kubelet
+KUBELET_PID="$(systemctl show -p MainPID --value kubelet 2>/dev/null || echo 0)"
+KUBELET_BIN_CHANGED="$(stat -c %Z "$(command -v kubelet)")"
+KUBELET_STARTED=0
+if [ "${KUBELET_PID:-0}" -gt 0 ]; then
+  KUBELET_STARTED=$(( $(date +%s) - $(ps -o etimes= -p "${KUBELET_PID}" | tr -d " ") ))
+fi
+if [ "${KUBELET_STARTED}" -gt "${KUBELET_BIN_CHANGED}" ]; then
+  echo "kubelet is already running the installed binary; not restarting it"
+else
+  systemctl restart kubelet
+fi
 
 INSTALLED="$(kubelet --version | awk "{print \$2}")"
 if [ "${INSTALLED#v}" != "${KUBE_VERSION}" ]; then

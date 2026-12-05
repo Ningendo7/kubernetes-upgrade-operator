@@ -24,11 +24,18 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -61,22 +68,18 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			nodes := []*corev1.Node{
 				{
 					// Empty providerID + control-plane label -> Kubeadm, ControlPlane.
-					ObjectMeta: metav1.ObjectMeta{
-						Name:   "discovery-cp-1",
-						Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
-					},
+					Name:   "discovery-cp-1",
+					Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
 				},
 				{
 					// Empty providerID, no labels -> Kubeadm, Worker, group "workers".
-					ObjectMeta: metav1.ObjectMeta{Name: "discovery-worker-1"},
+					Name: "discovery-worker-1",
 				},
 				{
 					// AWS providerID + EKS nodegroup label -> AWSEKSManagedNodeGroup, group "ng-1".
-					ObjectMeta: metav1.ObjectMeta{
-						Name:   "discovery-eks-1",
-						Labels: map[string]string{upgrade.EKSNodeGroupLabel: "ng-1"},
-					},
-					Spec: corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-0123456789abcdef0"},
+					Name:   "discovery-eks-1",
+					Labels: map[string]string{upgrade.EKSNodeGroupLabel: "ng-1"},
+					Spec:   corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-0123456789abcdef0"},
 				},
 			}
 
@@ -92,8 +95,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "discovery-test", Namespace: namespace},
-				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
+				Name: "discovery-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
@@ -162,12 +165,10 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			targetVersion := fmt.Sprintf("v%d.%d.0", major, minor+2) // 2 hops
 
 			cpNode := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   "cycle-cp-1",
-					Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
-				},
+				Name:   "cycle-cp-1",
+				Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
 			}
-			workerNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cycle-worker-1"}}
+			workerNode := &corev1.Node{Name: "cycle-worker-1"}
 			testNodes := []*corev1.Node{cpNode, workerNode}
 
 			for _, n := range testNodes {
@@ -185,8 +186,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "full-cycle-test", Namespace: namespace},
-				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
+				Name: "full-cycle-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
@@ -233,7 +234,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		})
 	})
 
-	Context("When one group starts multiple minors behind another (found via real-cluster testing)", func() {
+	Context("When one group starts multiple minors behind another", func() {
 		const namespace = "default"
 
 		ctx := context.Background()
@@ -258,12 +259,10 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			targetVersion := fmt.Sprintf("v%d.%d.0", major, minor+1) // one hop from the apiserver's own version
 
 			cpNode := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   "skew-cp-1",
-					Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
-				},
+				Name:   "skew-cp-1",
+				Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
 			}
-			laggingWorker := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "skew-worker-1"}}
+			laggingWorker := &corev1.Node{Name: "skew-worker-1"}
 			testNodes := []*corev1.Node{cpNode, laggingWorker}
 
 			statuses := map[string]string{
@@ -285,8 +284,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "skew-test", Namespace: namespace},
-				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
+				Name: "skew-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
@@ -347,7 +346,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		})
 	})
 
-	Context("When the target equals the apiservers own version but a group is behind it (found via real-cluster testing)", func() {
+	Context("When the target equals the apiservers own version but a group is behind it", func() {
 		const namespace = "default"
 
 		ctx := context.Background()
@@ -375,7 +374,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 
 			targetVersion := serverVersion.GitVersion // deliberately NOT ahead of the apiserver
 
-			laggingWorker := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "already-at-target-worker-1"}}
+			laggingWorker := &corev1.Node{Name: "already-at-target-worker-1"}
 			Expect(k8sClient.Create(ctx, laggingWorker)).To(Succeed())
 			laggingWorker.Status = corev1.NodeStatus{
 				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
@@ -387,8 +386,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "already-at-target-test", Namespace: namespace},
-				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
+				Name: "already-at-target-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
@@ -426,21 +425,18 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		})
 	})
 
-	Context("When one group is already at the final target while another needs multiple hops (found via real-cluster testing)", func() {
+	Context("When one group is already at the final target while another needs multiple hops", func() {
 		const namespace = "default"
 
 		ctx := context.Background()
 
 		It("never asks the already-finished group to regress to an earlier hop", func() {
-			// The real bug this covers: NextGroupTarget's original clamp
-			// only handled a group being BEHIND a hop's target - a group
-			// already strictly AHEAD of it (like a control-plane group
-			// that finished a previous run entirely) got handed the hop's
-			// target directly, which is a downgrade instruction. On a
-			// real 3-control-plane cluster this made an already-upgraded
-			// control plane get re-pointed at an EARLIER intermediate
-			// version while a lagging worker group climbed through its
-			// own waypoints.
+			// A group already strictly AHEAD of a hop's target (like a
+			// control-plane group that finished a previous run entirely)
+			// must keep its version. Handing it the hop's target would be
+			// a downgrade instruction, re-pointing an upgraded control
+			// plane at an earlier intermediate version while a lagging
+			// worker group climbs through its own waypoints.
 			discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
 			Expect(err).NotTo(HaveOccurred())
 			serverVersion, err := discoveryClient.ServerVersion()
@@ -454,12 +450,10 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			targetVersion := fmt.Sprintf("v%d.%d.0", major, minor+1) // one hop above the apiserver
 
 			cpNode := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:   "finished-cp-1",
-					Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
-				},
+				Name:   "finished-cp-1",
+				Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
 			}
-			laggingWorker := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "climbing-worker-1"}}
+			laggingWorker := &corev1.Node{Name: "climbing-worker-1"}
 			testNodes := []*corev1.Node{cpNode, laggingWorker}
 
 			statuses := map[string]string{
@@ -481,8 +475,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "no-regression-test", Namespace: namespace},
-				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
+				Name: "no-regression-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
@@ -531,6 +525,116 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		})
 	})
 
+	Context("When the requested target cannot or must not be reached", func() {
+		const namespace = "default"
+
+		ctx := context.Background()
+
+		serverMinor := func() (uint64, uint64, string) {
+			discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
+			Expect(err).NotTo(HaveOccurred())
+			serverVersion, err := discoveryClient.ServerVersion()
+			Expect(err).NotTo(HaveOccurred())
+			v, err := k8sutil.ParseVersion(serverVersion.GitVersion)
+			Expect(err).NotTo(HaveOccurred())
+			return v.Major(), v.Minor(), serverVersion.GitVersion
+		}
+
+		createNodeAtServerVersion := func(name string) {
+			_, _, version := serverMinor()
+			node := &corev1.Node{Name: name}
+			Expect(k8sClient.Create(ctx, node)).To(Succeed())
+			node.Status = corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: version},
+			}
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, node)).To(Succeed())
+			})
+		}
+
+		expectFailedWith := func(name, target, wantMessage string, safety *upgradev1alpha1.SafetyPolicy) {
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: name, Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: target, Safety: safety},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+			})
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhaseFailed))
+				g.Expect(got.Status.Message).To(ContainSubstring(wantMessage))
+				g.Expect(got.Status.DiscoveredGroups).To(BeEmpty(), "nothing may be planned for an unreachable target")
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			var children upgradev1alpha1.NodeGroupUpgradeList
+			Expect(k8sClient.List(ctx, &children, client.InNamespace(namespace),
+				client.MatchingLabels{parentLabelKey: ku.Name})).To(Succeed())
+			Expect(children.Items).To(BeEmpty())
+		}
+
+		It("fails a downgrade before touching any node", func() {
+			createNodeAtServerVersion("downgrade-node")
+			major, minor, _ := serverMinor()
+			expectFailedWith("downgrade-test", fmt.Sprintf("v%d.%d.0", major, minor-1),
+				"downgrades are not supported", nil)
+		})
+
+		// Accepting one would drain every node, change none, and report the
+		// upgrade complete, since groups are never moved to an older version.
+		It("fails a downgrade even with safety.allowDowngrade set", func() {
+			createNodeAtServerVersion("allowed-downgrade-node")
+			major, minor, _ := serverMinor()
+			expectFailedWith("allowed-downgrade-test", fmt.Sprintf("v%d.%d.0", major, minor-1),
+				"downgrades are not supported", &upgradev1alpha1.SafetyPolicy{AllowDowngrade: true})
+		})
+
+		It("fails a target implausibly many minor versions ahead", func() {
+			createNodeAtServerVersion("far-ahead-node")
+			major, minor, _ := serverMinor()
+			expectFailedWith("far-ahead-test", fmt.Sprintf("v%d.%d.0", major, minor+6), "minor versions ahead", nil)
+		})
+
+		It("rejects changing targetVersion after creation", func() {
+			major, minor, _ := serverMinor()
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "immutable-target-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: fmt.Sprintf("v%d.%d.0", major, minor+1),
+					Paused:        true,
+				},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+			})
+
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				got.Spec.TargetVersion = fmt.Sprintf("v%d.%d.0", major, minor+2)
+				err := k8sClient.Update(ctx, &got)
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(err.Error()).To(ContainSubstring("targetVersion is immutable"))
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			// Other fields stay editable, e.g. pausing or resuming.
+			Eventually(func() error {
+				var got upgradev1alpha1.KubernetesUpgrade
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+					return err
+				}
+				got.Spec.Paused = false
+				got.Spec.TargetVersion = ku.Spec.TargetVersion
+				return k8sClient.Update(ctx, &got)
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+		})
+	})
+
 	Context("When a Generic-provider group requests strategy=Replace", func() {
 		const namespace = "default"
 
@@ -552,8 +656,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 
 		createGenericNode := func(name string) {
 			node := &corev1.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: name},
-				Spec:       corev1.NodeSpec{ProviderID: "unknown-cloud://" + name},
+				Name: name,
+				Spec: corev1.NodeSpec{ProviderID: "unknown-cloud://" + name},
 			}
 			Expect(k8sClient.Create(ctx, node)).To(Succeed())
 			node.Status = corev1.NodeStatus{
@@ -591,7 +695,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			createGenericNode("generic-unack-1")
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "generic-unack-test", Namespace: namespace},
+				Name: "generic-unack-test", Namespace: namespace,
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: computeTargetVersion(),
 					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
@@ -622,7 +726,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			createGenericNode("generic-ack-1")
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				ObjectMeta: metav1.ObjectMeta{Name: "generic-ack-test", Namespace: namespace},
+				Name: "generic-ack-test", Namespace: namespace,
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: computeTargetVersion(),
 					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
@@ -656,3 +760,70 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 })
 
 func strategyPtr(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupStrategy { return &s }
+
+var _ = Describe("Write conflicts", func() {
+	ctx := context.Background()
+
+	// conflictingStatusClient fails every status write with a conflict,
+	// as when the cache has not caught up with the previous pass's write.
+	conflictingStatusClient := func(objs ...client.Object) client.Client {
+		scheme := runtime.NewScheme()
+		Expect(upgradev1alpha1.AddToScheme(scheme)).To(Succeed())
+		Expect(coordinationv1.AddToScheme(scheme)).To(Succeed())
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+			WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(_ context.Context, _ client.Client, _ string, obj client.Object,
+					_ ...client.SubResourceUpdateOption) error {
+					return apierrors.NewConflict(schema.GroupResource{Group: "upgrade.k8s-upgrade-operator",
+						Resource: "kubernetesupgrades"}, obj.GetName(), fmt.Errorf("the object has been modified"))
+				},
+			}).Build()
+	}
+
+	It("requeues quietly instead of reporting an error", func() {
+		ku := &upgradev1alpha1.KubernetesUpgrade{
+			Name: "conflicted", Namespace: "default",
+			Finalizers: []string{kubernetesUpgradeFinalizer},
+			Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+		}
+		r := &KubernetesUpgradeReconciler{Client: conflictingStatusClient(ku), OperatorNamespace: "operator-ns"}
+
+		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ku)})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(conflictRequeueDelay))
+	})
+
+	It("passes every other result and error through unchanged", func() {
+		boom := fmt.Errorf("wrapped: %w", apierrors.NewInternalError(fmt.Errorf("boom")))
+		result, err := requeueOnConflict(ctx, ctrl.Result{RequeueAfter: time.Minute}, boom)
+		Expect(err).To(MatchError(boom))
+		Expect(result.RequeueAfter).To(Equal(time.Minute))
+
+		result, err = requeueOnConflict(ctx, ctrl.Result{RequeueAfter: time.Minute}, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(result.RequeueAfter).To(Equal(time.Minute))
+	})
+
+	It("recognises a conflict wrapped by the code that hit it", func() {
+		conflict := apierrors.NewConflict(schema.GroupResource{Resource: "leases"}, "x", fmt.Errorf("modified"))
+		_, err := requeueOnConflict(ctx, ctrl.Result{}, fmt.Errorf("acquiring upgrade lease: %w", conflict))
+		Expect(err).NotTo(HaveOccurred())
+	})
+
+	It("skips a status write that changes nothing, and reports only writes that were stored", func() {
+		ku := &upgradev1alpha1.KubernetesUpgrade{Name: "idle", Namespace: "default"}
+		passCtx := withPassStatus(ctx, *ku.Status.DeepCopy())
+		stored := 0
+		onStored := func(upgradev1alpha1.KubernetesUpgradeStatus) { stored++ }
+
+		c := conflictingStatusClient(ku)
+		Expect(writeStatus(passCtx, c, ku, &ku.Status, onStored)).To(Succeed(),
+			"an unchanged status must not be written, so it cannot conflict")
+
+		ku.Status.Message = "changed"
+		Expect(apierrors.IsConflict(writeStatus(passCtx, c, ku, &ku.Status, onStored))).To(BeTrue(),
+			"a changed status must be written")
+		Expect(stored).To(BeZero(), "a write that conflicted stored nothing to report")
+	})
+})

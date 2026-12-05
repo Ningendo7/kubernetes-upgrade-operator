@@ -21,7 +21,6 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -32,8 +31,16 @@ func TestIsNodeReady(t *testing.T) {
 		conditions []corev1.NodeCondition
 		want       bool
 	}{
-		{name: "ready true", conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}, want: true},
-		{name: "ready false", conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}, want: false},
+		{
+			name:       "ready true",
+			conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			want:       true,
+		},
+		{
+			name:       "ready false",
+			conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+			want:       false,
+		},
 		{name: "no ready condition", conditions: nil, want: false},
 	}
 	for _, tt := range tests {
@@ -67,7 +74,7 @@ func TestGetNode(t *testing.T) {
 	}
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1"}}).
+		WithObjects(&corev1.Node{Name: "node-1"}).
 		Build()
 
 	node, err := GetNode(context.Background(), c, "node-1")

@@ -18,10 +18,13 @@ package kubeadm
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -45,17 +48,18 @@ func TestBuildEtcdctlHealthCheckJob_HardenedAndNarrower(t *testing.T) {
 	if sc == nil {
 		t.Fatalf("expected a SecurityContext")
 	}
-	// SYS_CHROOT is required too, confirmed empirically against a real
-	// cluster: nsenter --mount fails to reassociate the mount namespace
-	// without it, even with SYS_ADMIN present. Only the namespace set is
+	// SYS_CHROOT is required too: nsenter --mount fails to reassociate
+	// the mount namespace without it, even with SYS_ADMIN present. Only the namespace set is
 	// narrower than the upgrade job (mount/net/pid, no uts/ipc), not
 	// the capability set.
-	if !containsCapability(sc.Capabilities.Add, "SYS_ADMIN") || !containsCapability(sc.Capabilities.Add, "SYS_CHROOT") || !containsCapability(sc.Capabilities.Add, "SYS_PTRACE") {
+	if !containsCapability(sc.Capabilities.Add, "SYS_ADMIN") ||
+		!containsCapability(sc.Capabilities.Add, "SYS_CHROOT") ||
+		!containsCapability(sc.Capabilities.Add, "SYS_PTRACE") {
 		t.Errorf("expected SYS_ADMIN, SYS_CHROOT, and SYS_PTRACE, got %+v", sc.Capabilities.Add)
 	}
 
 	const wantAppArmorAnnotation = "container.apparmor.security.beta.kubernetes.io/etcdctl-check"
-	if got := job.Spec.Template.ObjectMeta.Annotations[wantAppArmorAnnotation]; got != "unconfined" {
+	if got := job.Spec.Template.Annotations[wantAppArmorAnnotation]; got != "unconfined" {
 		t.Errorf("expected pod template annotation %q to be unconfined, got %q", wantAppArmorAnnotation, got)
 	}
 
@@ -126,14 +130,16 @@ func TestCheckEtcdQuorumViaEtcdctl_MajorityArithmetic(t *testing.T) {
 			}
 
 			c := newAdapterTestClient()
-			var nodes []corev1.Node
+			nodes := make([]corev1.Node, 0, len(objs))
 			for _, o := range objs {
-				nodes = append(nodes, corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: o.name}})
+				nodes = append(nodes, corev1.Node{Name: o.name})
 				job := &batchv1.Job{
-					ObjectMeta: metav1.ObjectMeta{Name: etcdctlCheckJobName(o.name), Namespace: ExecutorNamespace},
+					Name: etcdctlCheckJobName(o.name), Namespace: ExecutorNamespace,
 				}
 				if o.complete {
-					job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+					job.Status.Conditions = []batchv1.JobCondition{
+						{Type: batchv1.JobComplete, Status: corev1.ConditionTrue},
+					}
 				} else {
 					job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
 				}
@@ -164,4 +170,117 @@ type objectWithJobState struct {
 func nodeName(i int) string {
 	names := []string{"cp-1", "cp-2", "cp-3"}
 	return names[i]
+}
+
+func markJob(t *testing.T, c client.Client, node string, condType batchv1.JobConditionType, at time.Time) {
+	t.Helper()
+	var job batchv1.Job
+	key := client.ObjectKey{Namespace: ExecutorNamespace, Name: etcdctlCheckJobName(node)}
+	if err := c.Get(context.Background(), key, &job); err != nil {
+		t.Fatalf("getting job for %s: %v", node, err)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{
+		{Type: condType, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(at)},
+	}
+	if err := c.Status().Update(context.Background(), &job); err != nil {
+		t.Fatalf("updating job for %s: %v", node, err)
+	}
+}
+
+func jobExists(t *testing.T, c client.Client, node string) bool {
+	t.Helper()
+	var job batchv1.Job
+	err := c.Get(
+		context.Background(),
+		client.ObjectKey{Namespace: ExecutorNamespace, Name: etcdctlCheckJobName(node)},
+		&job,
+	)
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges: nodes'
+// checks finish at different times. A result seen while another node is
+// still running must be kept, not deleted and rerun, or the check can
+// chase its own tail forever and block the upgrade.
+func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
+	ctx := context.Background()
+	c := newAdapterTestClient()
+	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
+
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil || done {
+		t.Fatalf("pass 1: done=%v err=%v, want jobs created and not done", done, err)
+	}
+
+	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
+	markJob(t, c, "cp-3", batchv1.JobComplete, time.Now())
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil || done {
+		t.Fatalf("pass 2: done=%v err=%v, want not done while cp-2 runs", done, err)
+	}
+	for _, n := range []string{"cp-1", "cp-3"} {
+		if !jobExists(t, c, n) {
+			t.Fatalf("pass 2 deleted the finished check on %s while cp-2 was still running", n)
+		}
+	}
+
+	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24")
+	if err != nil || !done || !status.Healthy || status.HealthyMembers != 3 {
+		t.Fatalf("pass 3: done=%v status=%+v err=%v, want a healthy 3/3 verdict", done, status, err)
+	}
+	for _, n := range nodes {
+		if jobExists(t, c, n.Name) {
+			t.Errorf("job for %s not cleared after the verdict; the next check would reuse it", n.Name)
+		}
+	}
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun: a finished Job left
+// over from an abandoned check must not count toward a new verdict.
+func TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun(t *testing.T) {
+	ctx := context.Background()
+	c := newAdapterTestClient()
+	nodes := []corev1.Node{testNode("cp-1")}
+
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil {
+		t.Fatal(err)
+	}
+	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now().Add(-time.Hour))
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil || done {
+		t.Fatalf("done=%v err=%v, want the stale result discarded", done, err)
+	}
+	if jobExists(t, c, "cp-1") {
+		t.Error("expected the stale job to be deleted so a fresh one runs")
+	}
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_NamesHealthyMembers: the verdict says which
+// members are healthy, so Precheck can refuse a batch that would take a
+// healthy member down while another is already unhealthy.
+func TestCheckEtcdQuorumViaEtcdctl_NamesHealthyMembers(t *testing.T) {
+	ctx := context.Background()
+	c := newAdapterTestClient()
+	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
+
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil {
+		t.Fatal(err)
+	}
+	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
+	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
+	markJob(t, c, "cp-3", batchv1.JobFailed, time.Now())
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24")
+	if err != nil || !done {
+		t.Fatalf("done=%v err=%v, want a verdict", done, err)
+	}
+	if !status.Healthy || fmt.Sprint(status.HealthyNodes) != "[cp-1 cp-2]" {
+		t.Fatalf("status = %+v, want healthy with HealthyNodes [cp-1 cp-2]", status)
+	}
+	if ok, _ := status.ToleratesLosing([]string{"cp-1"}); ok {
+		t.Error("upgrading cp-1 while cp-3 is down must be refused")
+	}
+	if ok, reason := status.ToleratesLosing([]string{"cp-3"}); !ok {
+		t.Errorf("upgrading the unhealthy cp-3 should be allowed: %s", reason)
+	}
 }

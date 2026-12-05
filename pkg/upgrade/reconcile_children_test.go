@@ -18,7 +18,7 @@ package upgrade
 
 import (
 	"reflect"
-	"sort"
+	"slices"
 	"testing"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -39,8 +39,11 @@ func TestResolveStrategy(t *testing.T) {
 			want:  upgradev1alpha1.StrategyInPlace,
 		},
 		{
-			name:     "control-plane ignores an override attempting Replace",
-			group:    DiscoveredGroup{Role: upgradev1alpha1.RoleControlPlane, Provider: upgradev1alpha1.ProviderKubeadm},
+			name: "control-plane ignores an override attempting Replace",
+			group: DiscoveredGroup{
+				Role:     upgradev1alpha1.RoleControlPlane,
+				Provider: upgradev1alpha1.ProviderKubeadm,
+			},
 			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyReplace)},
 			want:     upgradev1alpha1.StrategyInPlace,
 		},
@@ -56,13 +59,19 @@ func TestResolveStrategy(t *testing.T) {
 			want:     upgradev1alpha1.StrategyReplace,
 		},
 		{
-			name:  "EKS managed node group defaults to Replace",
-			group: DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup},
-			want:  upgradev1alpha1.StrategyReplace,
+			name: "EKS managed node group defaults to Replace",
+			group: DiscoveredGroup{
+				Role:     upgradev1alpha1.RoleWorker,
+				Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+			},
+			want: upgradev1alpha1.StrategyReplace,
 		},
 		{
-			name:     "EKS managed node group rejects an InPlace override",
-			group:    DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup},
+			name: "EKS managed node group rejects an InPlace override",
+			group: DiscoveredGroup{
+				Role:     upgradev1alpha1.RoleWorker,
+				Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+			},
 			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyInPlace)},
 			want:     upgradev1alpha1.StrategyReplace,
 		},
@@ -72,13 +81,19 @@ func TestResolveStrategy(t *testing.T) {
 			want:  upgradev1alpha1.StrategyReplace,
 		},
 		{
-			name:  "self-managed ASG defaults to Replace but allows InPlace override",
-			group: DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderAWSAutoScalingGroup},
-			want:  upgradev1alpha1.StrategyReplace,
+			name: "self-managed ASG defaults to Replace but allows InPlace override",
+			group: DiscoveredGroup{
+				Role:     upgradev1alpha1.RoleWorker,
+				Provider: upgradev1alpha1.ProviderAWSAutoScalingGroup,
+			},
+			want: upgradev1alpha1.StrategyReplace,
 		},
 		{
-			name:     "self-managed ASG override to InPlace is honored",
-			group:    DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderAWSAutoScalingGroup},
+			name: "self-managed ASG override to InPlace is honored",
+			group: DiscoveredGroup{
+				Role:     upgradev1alpha1.RoleWorker,
+				Provider: upgradev1alpha1.ProviderAWSAutoScalingGroup,
+			},
 			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyInPlace)},
 			want:     upgradev1alpha1.StrategyInPlace,
 		},
@@ -129,7 +144,7 @@ func TestPruneCandidates(t *testing.T) {
 	}
 
 	got := PruneCandidates(desired, existing)
-	sort.Strings(got)
+	slices.Sort(got)
 	want := []string{"vanished-complete", "vanished-never-started"}
 
 	if !reflect.DeepEqual(got, want) {

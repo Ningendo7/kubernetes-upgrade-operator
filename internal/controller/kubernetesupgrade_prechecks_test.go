@@ -18,14 +18,22 @@ package controller
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
 func newLeaseTestReconciler(objs ...client.Object) *KubernetesUpgradeReconciler {
@@ -101,7 +109,7 @@ func TestAcquireLease_StaleLeaseIsReclaimed(t *testing.T) {
 	staleTime := metav1.NewMicroTime(time.Now().Add(-2 * leaseDuration))
 	holder := "ns/upgrade-a"
 	existing := &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Name: upgradeLeaseName, Namespace: "operator-ns"},
+		Name: upgradeLeaseName, Namespace: "operator-ns",
 		Spec: coordinationv1.LeaseSpec{
 			HolderIdentity: &holder,
 			RenewTime:      &staleTime,
@@ -139,5 +147,235 @@ func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 	key := client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}
 	if err := r.Get(ctx, key, &deleted); err == nil {
 		t.Errorf("expected lease to be deleted after the actual owner released it")
+	}
+}
+
+// preflightingAdapter is a fakeAdapter whose preflight answers are set by
+// the test, recording which groups it was asked about.
+type preflightingAdapter struct {
+	fakeAdapter
+	done    bool
+	failure string
+	asked   []provider.UpgradeContext
+}
+
+func (p *preflightingAdapter) Preflight(_ context.Context, uc provider.UpgradeContext) (bool, string, error) {
+	p.asked = append(p.asked, uc)
+	return p.done, p.failure, nil
+}
+
+// newPreflightTestReconciler returns a reconciler for a KubernetesUpgrade
+// in Prechecks with a control-plane and a worker group, each with a Ready
+// node one minor behind the target, and adapter answering preflight for
+// both groups.
+func newPreflightTestReconciler(t *testing.T, adapter *preflightingAdapter) (*KubernetesUpgradeReconciler, *upgradev1alpha1.KubernetesUpgrade) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = upgradev1alpha1.AddToScheme(scheme)
+
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "up", Namespace: "default",
+		Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+		Status: upgradev1alpha1.KubernetesUpgradeStatus{
+			Phase: upgradev1alpha1.PhasePrechecks,
+			DiscoveredGroups: []upgradev1alpha1.DiscoveredGroupStatus{
+				{Name: "control-plane", Provider: upgradev1alpha1.ProviderKubeadm, Role: upgradev1alpha1.RoleControlPlane,
+					Strategy: upgradev1alpha1.StrategyInPlace, ChildRefName: "up-control-plane"},
+				{Name: "workers", Provider: upgradev1alpha1.ProviderKubeadm, Role: upgradev1alpha1.RoleWorker,
+					Strategy: upgradev1alpha1.StrategyInPlace, ChildRefName: "up-workers"},
+			},
+		},
+	}
+	child := func(name, nodeName string) *upgradev1alpha1.NodeGroupUpgrade {
+		return &upgradev1alpha1.NodeGroupUpgrade{
+			Name: name, Namespace: "default",
+			Spec: upgradev1alpha1.NodeGroupUpgradeSpec{TargetVersion: "v1.31.14", Hold: true, Nodes: []string{nodeName}},
+		}
+	}
+	node := func(name string) *corev1.Node {
+		return &corev1.Node{
+			Name: name,
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: "v1.30.14"},
+			},
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(ku, child("up-control-plane", "cp-1"), child("up-workers", "w-1"), node("cp-1"), node("w-1")).
+		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
+		Build()
+	adapter.providerType = upgradev1alpha1.ProviderKubeadm
+	adapters := provider.NewRegistry()
+	adapters.Register(adapter)
+	return &KubernetesUpgradeReconciler{Client: c, Adapters: adapters}, ku
+}
+
+func reconcilePrechecksOnce(t *testing.T, r *KubernetesUpgradeReconciler) *upgradev1alpha1.KubernetesUpgrade {
+	t.Helper()
+	var ku upgradev1alpha1.KubernetesUpgrade
+	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up"}, &ku); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.reconcilePrechecks(context.Background(), &ku); err != nil {
+		t.Fatalf("reconcilePrechecks: %v", err)
+	}
+	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up"}, &ku); err != nil {
+		t.Fatal(err)
+	}
+	return &ku
+}
+
+// TestPrechecks_WaitsForEveryGroupsPreflight: no group is released while
+// any group's preflight is still running.
+func TestPrechecks_WaitsForEveryGroupsPreflight(t *testing.T) {
+	adapter := &preflightingAdapter{}
+	r, _ := newPreflightTestReconciler(t, adapter)
+
+	ku := reconcilePrechecksOnce(t, r)
+	cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType)
+	if cond == nil || cond.Status != metav1.ConditionUnknown {
+		t.Fatalf("expected the first pass to mark preflight as running, got %+v", cond)
+	}
+
+	ku = reconcilePrechecksOnce(t, r)
+	if ku.Status.Phase != upgradev1alpha1.PhasePrechecks {
+		t.Fatalf("expected to stay in Prechecks while preflight runs, got %s", ku.Status.Phase)
+	}
+	if len(adapter.asked) != 2 {
+		t.Fatalf("expected both groups asked, got %d calls", len(adapter.asked))
+	}
+	for _, uc := range adapter.asked {
+		if uc.Group == nil || uc.TargetVersion != "v1.31.14" || uc.Group.Spec.TargetVersion != uc.TargetVersion {
+			t.Errorf("expected the child group and its target, got group %v target %q", uc.Group, uc.TargetVersion)
+		}
+	}
+
+	adapter.done = true
+	ku = reconcilePrechecksOnce(t, r)
+	if ku.Status.Phase != upgradev1alpha1.PhaseControlPlaneUpgrade {
+		t.Errorf("expected ControlPlaneUpgrade once every group passed, got %s", ku.Status.Phase)
+	}
+	if cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType); cond == nil ||
+		cond.Status != metav1.ConditionTrue {
+		t.Errorf("expected the Preflight condition True, got %+v", cond)
+	}
+}
+
+// TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode: the upgrade
+// fails with the adapter's reason and its children stay held.
+func TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode(t *testing.T) {
+	adapter := &preflightingAdapter{done: true, failure: "node cp-2: [ERROR SystemVerification]: permission denied"}
+	r, _ := newPreflightTestReconciler(t, adapter)
+
+	reconcilePrechecksOnce(t, r)
+	ku := reconcilePrechecksOnce(t, r)
+	if ku.Status.Phase != upgradev1alpha1.PhaseFailed {
+		t.Fatalf("expected Failed, got %s", ku.Status.Phase)
+	}
+	if !strings.Contains(ku.Status.Message, `group "control-plane"`) || !strings.Contains(ku.Status.Message, "cp-2") {
+		t.Errorf("message %q does not name the group and the node", ku.Status.Message)
+	}
+	if cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType); cond == nil ||
+		cond.Status != metav1.ConditionFalse {
+		t.Errorf("expected the Preflight condition False, got %+v", cond)
+	}
+	var child upgradev1alpha1.NodeGroupUpgrade
+	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up-control-plane"}, &child); err != nil {
+		t.Fatal(err)
+	}
+	if !child.Spec.Hold {
+		t.Errorf("expected the control-plane group to stay held")
+	}
+}
+
+func TestPrechecks_PreflightTimesOut(t *testing.T) {
+	adapter := &preflightingAdapter{}
+	r, ku := newPreflightTestReconciler(t, adapter)
+	ku.Status.Conditions = []metav1.Condition{{
+		Type: preflightConditionType, Status: metav1.ConditionUnknown, Reason: "Running",
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-preflightTimeout - time.Minute)),
+	}}
+	if err := r.Status().Update(context.Background(), ku); err != nil {
+		t.Fatal(err)
+	}
+
+	ku = reconcilePrechecksOnce(t, r)
+	if ku.Status.Phase != upgradev1alpha1.PhaseFailed || !strings.Contains(ku.Status.Message, "did not finish") {
+		t.Errorf("expected Failed for a preflight that never finished, got %s: %q", ku.Status.Phase, ku.Status.Message)
+	}
+}
+
+// setKubeletVersion moves node name to version in the test client.
+func setKubeletVersion(t *testing.T, c client.Client, name, version string) {
+	t.Helper()
+	var node corev1.Node
+	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, &node); err != nil {
+		t.Fatal(err)
+	}
+	node.Status.NodeInfo.KubeletVersion = version
+	if err := c.Status().Update(context.Background(), &node); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPrechecks_SkipsGroupsWithNothingToUpgrade: a group whose nodes are
+// all at its target is not preflighted, and a pass that checked no node at
+// all says so rather than claiming every node passed.
+func TestPrechecks_SkipsGroupsWithNothingToUpgrade(t *testing.T) {
+	adapter := &preflightingAdapter{done: true}
+	r, _ := newPreflightTestReconciler(t, adapter)
+	setKubeletVersion(t, r.Client, "cp-1", "v1.31.14")
+
+	reconcilePrechecksOnce(t, r)
+	ku := reconcilePrechecksOnce(t, r)
+	if len(adapter.asked) != 1 || adapter.asked[0].Group.Name != "up-workers" {
+		t.Fatalf("expected only the worker group preflighted, got %d calls", len(adapter.asked))
+	}
+	if cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType); cond == nil || cond.Reason != "Passed" {
+		t.Errorf("expected Passed while one group was checked, got %+v", cond)
+	}
+
+	adapter.asked = nil
+	setKubeletVersion(t, r.Client, "w-1", "v1.31.14")
+	ku.Status.Phase = upgradev1alpha1.PhasePrechecks
+	ku.Status.Conditions = nil
+	if err := r.Status().Update(context.Background(), ku); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePrechecksOnce(t, r)
+	ku = reconcilePrechecksOnce(t, r)
+	if len(adapter.asked) != 0 {
+		t.Errorf("expected no group preflighted, got %d calls", len(adapter.asked))
+	}
+	cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "NothingToCheck" {
+		t.Errorf("expected True with reason NothingToCheck, got %+v", cond)
+	}
+}
+
+// TestPrechecks_RecordsPreflightAndPhaseEvents: passing preflight and
+// moving on each leave an event, recorded once, through the same pass
+// tracking Reconcile sets up.
+func TestPrechecks_RecordsPreflightAndPhaseEvents(t *testing.T) {
+	r, ku := newPreflightTestReconciler(t, &preflightingAdapter{done: true})
+	recorder := events.NewFakeRecorder(10)
+	r.Recorder = recorder
+	ctx := withPassStatus(context.Background(), *ku.Status.DeepCopy())
+
+	for range 3 {
+		if _, err := r.reconcilePrechecks(ctx, ku); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := drainEvents(recorder)
+	want := []string{
+		"Normal PreflightPassed Every node passed its preflight checks, for v1.31.14",
+		"Normal ControlPlaneUpgrade Upgrading the control plane to v1.31.14",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("events =\n  %q\nwant\n  %q", got, want)
 	}
 }

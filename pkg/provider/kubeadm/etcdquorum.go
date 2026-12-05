@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -47,29 +48,27 @@ func etcdctlCheckJobName(nodeName string) string {
 // access at all, only the hosts etcd client certs and network, but
 // nsenter --mount itself needs SYS_CHROOT in addition to SYS_ADMIN - its
 // mount-namespace reassociation invokes a chroot-adjacent syscall to keep
-// the calling processs working directory sane, confirmed empirically
-// (dropping it produces "reassociate to namespace ns/mnt failed:
-// Operation not permitted" even with SYS_ADMIN present) - so this only
+// the calling process's working directory sane (without it nsenter fails
+// with "reassociate to namespace ns/mnt failed: Operation not permitted",
+// even with SYS_ADMIN present) - so this only
 // narrows the namespace set (mount/net/pid, no uts/ipc), not capabilities.
 func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batchv1.Job {
 	backoffLimit := int32(1)
-	// Deliberately shorter than the upgrade job's TTL: this check runs
-	// repeatedly (created fresh, deleted, and recreated on every retry
-	// while unhealthy) rather than once per node per hop, so a stale
-	// completed/failed Job should not linger anywhere near as long.
-	ttl := int32(30)
+	// CheckEtcdQuorumViaEtcdctl deletes these itself once every node's
+	// result is in. The TTL only cleans up after an abandoned check, and
+	// must be longer than etcdctlResultMaxAge: a finished Job removed by
+	// its TTL while another node's is still running is a lost result.
+	ttl := int32(300)
 	activeDeadline := int64(60)
 	allowPrivilegeEscalation := false
 	readOnlyRootFS := true
 	automountToken := false
 
 	return &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      etcdctlCheckJobName(nodeName),
-			Namespace: ExecutorNamespace,
-			Labels: map[string]string{
-				nodeNameLabel: nodeName,
-			},
+		Name:      etcdctlCheckJobName(nodeName),
+		Namespace: ExecutorNamespace,
+		Labels: map[string]string{
+			nodeNameLabel: nodeName,
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
@@ -115,7 +114,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 									Value: etcdctlSHA,
 								},
 								{
-									Name:  "ALLOW_UNPINNED_CHECKSUMS",
+									Name:  allowUnpinnedEnv,
 									Value: boolEnv(AllowUnpinnedChecksums),
 								},
 							},
@@ -157,15 +156,29 @@ func pinnedEtcdctlSHA(etcdVersion string, node corev1.Node) (string, error) {
 // arithmetic exactly. Each nodes check runs as its own short-lived Job;
 // done is false while any of them is still pending or running, in which
 // case the caller should retry later rather than treat this as a result.
-func CheckEtcdQuorumViaEtcdctl(ctx context.Context, c client.Client, cpNodes []corev1.Node, etcdVersion string) (done bool, status k8sutil.EtcdQuorumStatus, err error) {
+func CheckEtcdQuorumViaEtcdctl(
+	ctx context.Context,
+	c client.Client,
+	cpNodes []corev1.Node,
+	etcdVersion string,
+) (done bool, status k8sutil.EtcdQuorumStatus, err error) {
 	if len(cpNodes) == 0 {
 		return true, k8sutil.EtcdQuorumStatus{Healthy: true, Reason: "no control-plane nodes to check"}, nil
 	}
 
-	healthy := 0
-	pending := 0
+	// Every node's result must be in before any Job is deleted. Deleting a
+	// finished Job as soon as it is seen, while another node's is still
+	// running, discards that result: the next pass recreates it and the
+	// straggler finishes alone, so once the nodes drift out of phase they
+	// never all finish in the same pass and the check never completes.
 	total := len(cpNodes)
-
+	now := time.Now()
+	pending := 0
+	type result struct {
+		node string
+		job  batchv1.Job
+	}
+	var finished []result
 	for _, node := range cpNodes {
 		var job batchv1.Job
 		key := client.ObjectKey{Namespace: ExecutorNamespace, Name: etcdctlCheckJobName(node.Name)}
@@ -178,43 +191,84 @@ func CheckEtcdQuorumViaEtcdctl(ctx context.Context, c client.Client, cpNodes []c
 			}
 			newJob := buildEtcdctlHealthCheckJob(node.Name, etcdVersion, etcdctlSHA)
 			if createErr := c.Create(ctx, newJob); createErr != nil && !apierrors.IsAlreadyExists(createErr) {
-				return false, k8sutil.EtcdQuorumStatus{}, fmt.Errorf("creating etcdctl health check job for node %q: %w", node.Name, createErr)
+				return false, k8sutil.EtcdQuorumStatus{}, fmt.Errorf(
+					"creating etcdctl health check job for node %q: %w",
+					node.Name,
+					createErr,
+				)
 			}
 			pending++
 			continue
 		case getErr != nil:
-			return false, k8sutil.EtcdQuorumStatus{}, fmt.Errorf("getting etcdctl health check job for node %q: %w", node.Name, getErr)
+			return false, k8sutil.EtcdQuorumStatus{}, fmt.Errorf(
+				"getting etcdctl health check job for node %q: %w",
+				node.Name,
+				getErr,
+			)
 		}
 
-		// Each Job's terminal state is observed exactly once here - the
-		// Delete right after means the next pass sees NotFound and starts
-		// a fresh one - so incrementing the counter here does not double
-		// count the way polling an undeleted Job would.
-		switch jobConditionState(&job) {
-		case jobComplete:
-			healthy++
-			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "succeeded").Inc()
-			_ = c.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground))
-		case jobFailed:
-			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "failed").Inc()
-			_ = c.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground))
-		default:
+		if jobConditionState(&job) == jobRunning {
 			pending++
+			continue
 		}
+		// A result left over from an earlier, abandoned check says
+		// nothing about etcd now; run that node again.
+		if finishedBefore(&job, now.Add(-etcdctlResultMaxAge)) {
+			_ = c.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground))
+			pending++
+			continue
+		}
+		finished = append(finished, result{node: node.Name, job: job})
 	}
 
 	if pending > 0 {
 		return false, k8sutil.EtcdQuorumStatus{}, nil
 	}
 
-	quorum := total/2 + 1
-	result := k8sutil.EtcdQuorumStatus{TotalMembers: total, HealthyMembers: healthy}
-	if healthy >= quorum {
-		result.Healthy = true
-		return true, result, nil
+	// Verdict reached: record each result once and clear the Jobs so the
+	// next check starts from fresh ones.
+	var healthyNodes []string
+	for i := range finished {
+		if jobConditionState(&finished[i].job) == jobComplete {
+			healthyNodes = append(healthyNodes, finished[i].node)
+			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "succeeded").Inc()
+		} else {
+			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "failed").Inc()
+		}
+		_ = c.Delete(ctx, &finished[i].job, client.PropagationPolicy(metav1.DeletePropagationBackground))
 	}
-	result.Reason = fmt.Sprintf("only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d", healthy, total, quorum)
-	return true, result, nil
+
+	healthy := len(healthyNodes)
+	quorum := total/2 + 1
+	status = k8sutil.EtcdQuorumStatus{TotalMembers: total, HealthyMembers: healthy, HealthyNodes: healthyNodes}
+	if healthy >= quorum {
+		status.Healthy = true
+		return true, status, nil
+	}
+	status.Reason = fmt.Sprintf(
+		"only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d",
+		healthy,
+		total,
+		quorum,
+	)
+	return true, status, nil
+}
+
+// etcdctlResultMaxAge bounds how old a finished check may be and still
+// count. Comfortably longer than one Job can run (activeDeadlineSeconds
+// 60 plus scheduling), so the nodes of one check always fit inside it.
+const etcdctlResultMaxAge = 3 * time.Minute
+
+// finishedBefore reports whether job reached its terminal condition before
+// cutoff. A condition without a timestamp counts as recent.
+func finishedBefore(job *batchv1.Job, cutoff time.Time) bool {
+	for _, cond := range job.Status.Conditions {
+		if cond.Status != corev1.ConditionTrue || (cond.Type != batchv1.JobComplete && cond.Type != batchv1.JobFailed) {
+			continue
+		}
+		return !cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.Time.Before(cutoff)
+	}
+	return false
 }
 
 type jobState int
@@ -235,6 +289,9 @@ func jobConditionState(job *batchv1.Job) jobState {
 			return jobComplete
 		case batchv1.JobFailed:
 			return jobFailed
+		default:
+			// Suspended, FailureTarget and SuccessCriteriaMet come before the
+			// terminal Complete or Failed condition; keep waiting for it.
 		}
 	}
 	return jobRunning

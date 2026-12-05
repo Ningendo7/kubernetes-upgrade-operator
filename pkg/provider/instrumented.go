@@ -34,8 +34,8 @@ const (
 )
 
 // instrumentedAdapter wraps an Adapter and records kuo_adapter_operation_*
-// metrics around its four operation methods (Precheck, BeginBatch,
-// PollBatch, Verify). Type and SupportsStrategy are pure lookups and pass
+// metrics around its operation methods (Precheck, BeginBatch, PollBatch,
+// Verify, and Preflight when the adapter has it). Type and SupportsStrategy are pure lookups and pass
 // straight through. Every Adapter goes through here automatically - see
 // Registry.Register - so a new provider is instrumented the moment it
 // registers, with no per-adapter code.
@@ -58,6 +58,29 @@ func (i *instrumentedAdapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrate
 	return i.inner.SupportsStrategy(s)
 }
 
+// StagesControlPlane passes the optional StagedControlPlane capability
+// through, since the wrapper would otherwise hide it from a type assertion.
+func (i *instrumentedAdapter) StagesControlPlane() bool { return StagesControlPlane(i.inner) }
+
+// Abandon passes the optional Abandoner capability through, for the same
+// reason.
+func (i *instrumentedAdapter) Abandon(ctx context.Context, uc UpgradeContext) error {
+	return Abandon(ctx, i.inner, uc)
+}
+
+// Preflight passes the optional Preflighter capability through and
+// records it like the other operations. A failed preflight is a valid
+// answer, not an error, so it counts as not_ready.
+func (i *instrumentedAdapter) Preflight(ctx context.Context, uc UpgradeContext) (bool, string, error) {
+	if _, ok := i.inner.(Preflighter); !ok {
+		return true, "", nil
+	}
+	start := time.Now()
+	done, failure, err := Preflight(ctx, i.inner, uc)
+	i.record("Preflight", classifyReady(done && failure == "", err), start)
+	return done, failure, err
+}
+
 func (i *instrumentedAdapter) record(operation, outcome string, start time.Time) {
 	obs.AdapterOperationDuration.WithLabelValues(i.provider, operation).Observe(time.Since(start).Seconds())
 	obs.AdapterOperationTotal.WithLabelValues(i.provider, operation, outcome).Inc()
@@ -77,7 +100,11 @@ func (i *instrumentedAdapter) BeginBatch(ctx context.Context, uc UpgradeContext,
 	return err
 }
 
-func (i *instrumentedAdapter) PollBatch(ctx context.Context, uc UpgradeContext, batch []corev1.Node) ([]NodeResult, error) {
+func (i *instrumentedAdapter) PollBatch(
+	ctx context.Context,
+	uc UpgradeContext,
+	batch []corev1.Node,
+) ([]NodeResult, error) {
 	start := time.Now()
 	results, err := i.inner.PollBatch(ctx, uc, batch)
 	i.record("PollBatch", classifyErr(err), start)

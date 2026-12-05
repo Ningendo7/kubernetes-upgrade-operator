@@ -49,7 +49,11 @@ func (a *Adapter) BeginBatch(_ context.Context, _ provider.UpgradeContext, _ []c
 	return provider.ErrNotImplemented
 }
 
-func (a *Adapter) PollBatch(_ context.Context, _ provider.UpgradeContext, _ []corev1.Node) ([]provider.NodeResult, error) {
+func (a *Adapter) PollBatch(
+	_ context.Context,
+	_ provider.UpgradeContext,
+	_ []corev1.Node,
+) ([]provider.NodeResult, error) {
 	return nil, provider.ErrNotImplemented
 }
 

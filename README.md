@@ -48,20 +48,23 @@ make run                  # run the manager against your current kubeconfig
 This project is under active development. Current progress:
 
 - [x] `KubernetesUpgrade` and `NodeGroupUpgrade` API types
-- [x] `pkg/k8sutil` — cordon/uncordon, PDB-aware drain (explicit per-pod state), node readiness/version checks, control-plane health (Node-Ready proxy + real per-node etcd `/healthz` check + a real `etcdctl` quorum check via a dedicated privileged Job, validated against a real 3-node control-plane cluster)
+- [x] `pkg/k8sutil` — cordon/uncordon, PDB-aware drain (explicit per-pod state), node readiness/version checks, control-plane health (Node-Ready proxy + real per-node etcd `/healthz` check + a real `etcdctl` quorum check via a dedicated privileged Job)
 - [x] `pkg/upgrade` — node discovery/classification (fail-closed on ambiguity), multi-minor step-plan computation, batching, strategy resolution
 - [x] `pkg/provider` — adapter interface and registry
 - [x] `pkg/provider/kubeadm` and `pkg/provider/generic` real implementations
 - [x] `pkg/provider/{awseks,awsasg,linodelke}` stub implementations
 - [x] `KubernetesUpgrade` and `NodeGroupUpgrade` controllers (full state machines, wired into `cmd/main.go`)
-- [x] Validating webhook (no-downgrade, hop-count sanity ceiling)
-- [x] envtest integration coverage for both controllers and the webhook, including a full multi-hop upgrade cycle
+- [x] Target validation without an admission webhook: `targetVersion` format and immutability are enforced by the CRD schema (CEL), and unreachable targets (any downgrade, or more than 5 minor versions ahead) fail the upgrade before any node is touched, so no cert-manager or webhook availability is needed
+- [x] Preflight before any node is touched: on kubeadm, the target `kubeadm`'s own preflight checks run as a dry run on every node below the target, and a node that would refuse the upgrade fails it with the node and kubeadm's reason while every node is still at the old version (see [docs/architecture.md](docs/architecture.md))
+- [x] Events for every stored status transition on both resources, so a clean upgrade is traceable with `kubectl events`, not only a failed one
+- [x] Nodes already at a group's target are never cordoned or drained
+- [x] envtest integration coverage for both controllers, including a full multi-hop upgrade cycle
 - [x] Kubeadm executor image source (`images/kubeadm-executor/`) — hardened per [SECURITY.md](SECURITY.md)
-- [ ] A pinned, version-checksummed table for the kubeadm binary fetch (currently trusts the checksum served alongside the binary itself — see [SECURITY.md](SECURITY.md))
+- [x] A pinned, version-checksummed table for the kubeadm, kubelet and etcdctl fetches (`pkg/checksums`, see [SECURITY.md](SECURITY.md))
 - [x] The executor image built and published (`docker.io/ningendo7/k8s-upgrade-operator-executor`) — currently a mutable `:test` tag, not yet pinned by digest (see below)
 - [ ] `ExecutorImage`/the manager image pinned to a digest rather than a mutable tag (currently `:test`, acceptable for the active testing phase this project is still in, not for a real deployment)
-- [x] End-to-end testing against a real multi-control-plane kubeadm cluster on Linode VMs (InPlace worker upgrades, control-plane upgrades with real etcd quorum via both the apiserver-proxy and real-`etcdctl` checks, multi-minor-hop upgrades, patch-only upgrades) — see [docs/architecture.md](docs/architecture.md) for bugs this surfaced and fixed
-- [ ] `spec.safety.allowDowngrade` does not correctly handle a fleet where node groups sit at mixed versions: the per-group step logic (`upgrade.NextGroupTarget`) never moves a group backward, which closes a real regression risk during upgrades but also makes an authorized downgrade a silent no-op for any group already at or below the requested version. Safe (nothing moves the wrong direction), not yet correct. Narrow, opt-in-only edge case, not exercised by any test.
+- [x] End-to-end testing against real multi-control-plane kubeadm clusters (InPlace worker upgrades, control-plane upgrades with real etcd quorum via both the apiserver-proxy and real-`etcdctl` checks, multi-minor-hop upgrades, patch-only upgrades, and failure injection: etcd member loss, operator crashes, node reboots and permanent node loss mid-upgrade; preflight refusals and unpinned targets stopped before any node changed; two upgrades at once, with the active one deleted mid-preflight)
+- [ ] Downgrades: groups are only ever moved to a newer version (`upgrade.NextGroupTarget`), so a `targetVersion` below the cluster's version is refused at discovery and `spec.safety.allowDowngrade` has no effect.
 - [ ] A node that joins a group mid-upgrade (while its `NodeGroupUpgrade` is already past `Pending`) is not picked up until the *next* `KubernetesUpgrade` starts fresh — `NodeProgress` is only (re)seeded from `spec.Nodes` in `reconcilePending`. Not dangerous (the node is simply deferred a cycle, never mishandled), but not immediate either.
 - [ ] Observability: custom Prometheus metrics beyond controller-runtime's generic reconcile metrics; Grafana dashboard
-- [ ] `make lint` clean run (deferred to CI — see `.github/workflows/lint.yml`)
+- [x] `make lint` runs clean (also enforced in CI — see `.github/workflows/lint.yml`)

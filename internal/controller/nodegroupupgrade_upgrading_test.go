@@ -20,19 +20,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
-func newUpgradingTestReconciler(t *testing.T, ng *upgradev1alpha1.NodeGroupUpgrade, recorder record.EventRecorder) *NodeGroupUpgradeReconciler {
+func newUpgradingTestReconciler(t *testing.T, ng *upgradev1alpha1.NodeGroupUpgrade, recorder events.EventRecorder) *NodeGroupUpgradeReconciler {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
@@ -48,10 +56,10 @@ func newUpgradingTestReconciler(t *testing.T, ng *upgradev1alpha1.NodeGroupUpgra
 
 func TestHandleAdapterError_NotImplemented_PausesAndEmitsEvent(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ng-1", Namespace: "default"},
-		Spec:       upgradev1alpha1.NodeGroupUpgradeSpec{Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup},
+		Name: "ng-1", Namespace: "default",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup},
 	}
-	recorder := record.NewFakeRecorder(10)
+	recorder := events.NewFakeRecorder(10)
 	r := newUpgradingTestReconciler(t, ng, recorder)
 
 	// Wrapped, not the bare sentinel - confirms errors.Is() sees through
@@ -77,7 +85,7 @@ func TestHandleAdapterError_NotImplemented_PausesAndEmitsEvent(t *testing.T) {
 
 func TestHandleAdapterError_NotImplemented_NilRecorderDoesNotPanic(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ng-1", Namespace: "default"},
+		Name: "ng-1", Namespace: "default",
 	}
 	r := newUpgradingTestReconciler(t, ng, nil)
 
@@ -91,7 +99,7 @@ func TestHandleAdapterError_NotImplemented_NilRecorderDoesNotPanic(t *testing.T)
 
 func TestHandleAdapterError_GenericError_Fails(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ng-1", Namespace: "default"},
+		Name: "ng-1", Namespace: "default",
 	}
 	r := newUpgradingTestReconciler(t, ng, nil)
 
@@ -139,9 +147,9 @@ func (f *recordingAdapter) Verify(context.Context, provider.UpgradeContext) (boo
 	return true, "", nil
 }
 
-// TestReconcileUpgrading_SkipsNodeAlreadyAtOrPastTarget covers a real bug
-// found via real-cluster testing: NodeGroupUpgrade.Spec.TargetVersion is
-// one value applied to every member node, but a group's target is
+// TestReconcileUpgrading_SkipsNodeAlreadyAtOrPastTarget:
+// NodeGroupUpgrade.Spec.TargetVersion is one value applied to every member
+// node, but a group's target is
 // computed from its OLDEST member (see upgrade.GroupCurrentVersion) - so
 // a different, already-ahead node in the same group would otherwise get
 // dispatched a Job trying to install an OLDER version over a newer one.
@@ -149,17 +157,17 @@ func TestReconcileUpgrading_SkipsNodeAlreadyAtOrPastTarget(t *testing.T) {
 	const providerType = upgradev1alpha1.ProviderKubeadm
 
 	alreadyDone := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "already-done"},
-		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.31.9"}},
+		Name:   "already-done",
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.31.9"}},
 	}
 	needsUpgrade := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: "needs-upgrade"},
-		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.30.14"}},
+		Name:   "needs-upgrade",
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.30.14"}},
 	}
 
 	started := metav1.Now()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		ObjectMeta: metav1.ObjectMeta{Name: "ng-1", Namespace: "default"},
+		Name: "ng-1", Namespace: "default",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			Provider:      providerType,
 			TargetVersion: "v1.31.9",
@@ -203,5 +211,486 @@ func TestReconcileUpgrading_SkipsNodeAlreadyAtOrPastTarget(t *testing.T) {
 	idx := findNodeProgress(ng.Status.NodeProgress, alreadyDone.Name)
 	if idx == -1 || ng.Status.NodeProgress[idx].Phase != "Upgraded" {
 		t.Errorf("expected %q to be marked Upgraded without a Job, got %+v", alreadyDone.Name, ng.Status.NodeProgress)
+	}
+}
+
+// unhealthyPrecheckAdapter is a recordingAdapter whose Precheck always
+// reports the given result and counts how often it was called.
+type unhealthyPrecheckAdapter struct {
+	recordingAdapter
+	ready         bool
+	err           error
+	precheckCalls int
+}
+
+func (f *unhealthyPrecheckAdapter) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
+	f.precheckCalls++
+	return f.ready, "control plane unhealthy", f.err
+}
+
+func newAdapterTestReconciler(t *testing.T, adapter provider.Adapter, objs ...client.Object) *NodeGroupUpgradeReconciler {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&upgradev1alpha1.NodeGroupUpgrade{}).
+		WithObjects(objs...).
+		Build()
+	registry := provider.NewRegistry()
+	registry.Register(adapter)
+	return &NodeGroupUpgradeReconciler{Client: c, Adapters: registry}
+}
+
+// TestReconcileUpgrading_DispatchedBatchIgnoresPrecheck: Precheck gates
+// starting a batch only. A control-plane upgrade restarts etcd and the API
+// server, so Precheck legitimately reports unhealthy (or errors) while a
+// batch is running. Consulting it then would block polling, launch extra
+// etcdctl Jobs onto the node being upgraded, and could fail the group while
+// its upgrade is still running on the host.
+func TestReconcileUpgrading_DispatchedBatchIgnoresPrecheck(t *testing.T) {
+	const providerType = upgradev1alpha1.ProviderKubeadm
+	node := &corev1.Node{
+		Name:   "cp1",
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.30.14"}},
+	}
+	started := metav1.Now()
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "ng-1", Namespace: "default",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: providerType, TargetVersion: "v1.31.14"},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase:        upgradev1alpha1.NGUpgrading,
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: node.Name, Phase: "Upgrading", StartedAt: &started}},
+		},
+	}
+	adapter := &unhealthyPrecheckAdapter{
+		providerType: providerType,
+		err:          errors.New("etcd healthz: connection refused"),
+	}
+	r := newAdapterTestReconciler(t, adapter, ng, node)
+
+	if _, err := r.reconcileUpgrading(context.Background(), ng); err != nil {
+		t.Fatalf("reconcileUpgrading: %v", err)
+	}
+	if adapter.precheckCalls != 0 {
+		t.Errorf("expected Precheck not to run for an already-dispatched batch, got %d calls", adapter.precheckCalls)
+	}
+	if len(adapter.beginBatchCalled) != 0 {
+		t.Errorf("expected no BeginBatch for an already-dispatched batch, got %v", adapter.beginBatchCalled)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGVerifying {
+		t.Errorf("expected the finished batch to move to Verifying, got %q (%s)", ng.Status.Phase, ng.Status.Message)
+	}
+}
+
+// TestReconcileUpgrading_PrecheckGatesNewBatch makes sure moving Precheck did
+// not remove the gate itself: an unhealthy Precheck still blocks dispatch.
+func TestReconcileUpgrading_PrecheckGatesNewBatch(t *testing.T) {
+	const providerType = upgradev1alpha1.ProviderKubeadm
+	node := &corev1.Node{
+		Name:   "cp1",
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.30.14"}},
+	}
+	started := metav1.Now()
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "ng-1", Namespace: "default",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: providerType, TargetVersion: "v1.31.14"},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase:        upgradev1alpha1.NGUpgrading,
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: node.Name, Phase: "Pending", StartedAt: &started}},
+		},
+	}
+	adapter := &unhealthyPrecheckAdapter{providerType: providerType}
+	r := newAdapterTestReconciler(t, adapter, ng, node)
+
+	res, err := r.reconcileUpgrading(context.Background(), ng)
+	if err != nil {
+		t.Fatalf("reconcileUpgrading: %v", err)
+	}
+	if adapter.precheckCalls != 1 {
+		t.Errorf("expected Precheck to gate the new batch once, got %d calls", adapter.precheckCalls)
+	}
+	if len(adapter.beginBatchCalled) != 0 {
+		t.Errorf("expected no BeginBatch while Precheck is unhealthy, got %v", adapter.beginBatchCalled)
+	}
+	if res.RequeueAfter == 0 {
+		t.Errorf("expected a requeue while waiting for Precheck")
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGUpgrading {
+		t.Errorf("expected phase to stay Upgrading, got %q", ng.Status.Phase)
+	}
+}
+
+func newTimeoutTestReconciler(t *testing.T, adapter provider.Adapter, objs ...client.Object) *NodeGroupUpgradeReconciler {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{upgradev1alpha1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&upgradev1alpha1.NodeGroupUpgrade{}).
+		WithIndex(&corev1.Pod{}, k8sutil.NodeNameIndexField, k8sutil.PodNodeName).
+		WithObjects(objs...).
+		Build()
+	registry := provider.NewRegistry()
+	registry.Register(adapter)
+	return &NodeGroupUpgradeReconciler{Client: c, Adapters: registry}
+}
+
+func verifyingGroup(node string) *upgradev1alpha1.NodeGroupUpgrade {
+	started := metav1.Now()
+	return &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "workers", Namespace: "default",
+		Finalizers: []string{nodeGroupUpgradeFinalizer},
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+			TargetVersion: "v1.31.0",
+			Role:          upgradev1alpha1.RoleWorker,
+			Provider:      upgradev1alpha1.ProviderKubeadm,
+			Nodes:         []string{node},
+		},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase:        upgradev1alpha1.NGVerifying,
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: node, Phase: "Upgraded", StartedAt: &started}},
+		},
+	}
+}
+
+func stuckDaemonSetPod(node string) (*corev1.Pod, *appsv1.DaemonSet) {
+	pod := &corev1.Pod{
+		Name: "kube-proxy-x", Namespace: "kube-system",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "kube-proxy", UID: "ds"}},
+		Spec:            corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodPending,
+			Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+			ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}}}},
+		},
+	}
+	ds := &appsv1.DaemonSet{
+		Name: "kube-proxy", Namespace: "kube-system",
+		Status: appsv1.DaemonSetStatus{NumberReady: 2},
+	}
+	return pod, ds
+}
+
+// TestVerifying_SystemPodsGateAndTimeOut: a node can come back Ready at the
+// target version while its DaemonSet pods cannot start. Verification must
+// wait on them, and give up with the reason once nodeReadyTimeoutSeconds
+// runs out instead of waiting forever or moving on to the next node.
+func TestVerifying_SystemPodsGateAndTimeOut(t *testing.T) {
+	ctx := context.Background()
+	ng := verifyingGroup("w1")
+	pod, ds := stuckDaemonSetPod("w1")
+	r := newTimeoutTestReconciler(t, &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm},
+		ng, readyNode("w1", "v1.31.0"), pod, ds)
+
+	res, err := r.reconcileVerifying(ctx, ng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGVerifying || res.RequeueAfter == 0 {
+		t.Fatalf("expected to keep waiting in Verifying, got phase %q result %+v", ng.Status.Phase, res)
+	}
+	if ng.Status.WaitingSince == nil {
+		t.Fatal("expected the wait clock to start")
+	}
+	if ng.Status.NodeProgress[0].CompletedAt != nil {
+		t.Fatal("node marked complete while its system pods were stuck")
+	}
+
+	past := metav1.NewTime(time.Now().Add(-defaultNodeReadyTimeout - time.Minute))
+	ng.Status.WaitingSince = &past
+	if _, err := r.reconcileVerifying(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGFailed {
+		t.Fatalf("expected Failed after the timeout, got %q", ng.Status.Phase)
+	}
+	if !strings.Contains(ng.Status.Message, "CreateContainerConfigError") {
+		t.Errorf("failure message should name the stuck pod's reason, got %q", ng.Status.Message)
+	}
+}
+
+func TestVerifying_HonoursConfiguredTimeout(t *testing.T) {
+	ctx := context.Background()
+	ng := verifyingGroup("w1")
+	limit := int32(30)
+	ng.Spec.NodeReadyTimeoutSeconds = &limit
+	pod, ds := stuckDaemonSetPod("w1")
+	r := newTimeoutTestReconciler(t, &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm},
+		ng, readyNode("w1", "v1.31.0"), pod, ds)
+
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	ng.Status.WaitingSince = &past
+	if _, err := r.reconcileVerifying(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGFailed {
+		t.Fatalf("expected a 30s limit to fail a 1m wait, got %q", ng.Status.Phase)
+	}
+}
+
+func TestVerifying_HealthyBatchCompletesAndClearsWait(t *testing.T) {
+	ctx := context.Background()
+	ng := verifyingGroup("w1")
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	ng.Status.WaitingSince = &past
+	r := newTimeoutTestReconciler(t, &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm},
+		ng, readyNode("w1", "v1.31.0"))
+
+	if _, err := r.reconcileVerifying(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.NodeProgress[0].CompletedAt == nil || ng.Status.Phase != upgradev1alpha1.NGDraining {
+		t.Fatalf("expected the node to complete, got phase %q progress %+v", ng.Status.Phase, ng.Status.NodeProgress)
+	}
+	if ng.Status.WaitingSince != nil {
+		t.Error("expected the wait clock to be cleared")
+	}
+}
+
+func pendingBatchGroup(node string) *upgradev1alpha1.NodeGroupUpgrade {
+	ng := verifyingGroup(node)
+	ng.Status.Phase = upgradev1alpha1.NGUpgrading
+	ng.Status.NodeProgress[0].Phase = "Drained"
+	return ng
+}
+
+// TestPrecheck_ErrorsAreRetriedThenTimeOut: a Precheck error (an API server
+// or etcd blip) must not fail the group on the spot, but a precheck that
+// never passes must not hold the upgrade forever either.
+func TestPrecheck_ErrorsAreRetriedThenTimeOut(t *testing.T) {
+	ctx := context.Background()
+	ng := pendingBatchGroup("w1")
+	adapter := &unhealthyPrecheckAdapter{
+		providerType: upgradev1alpha1.ProviderKubeadm,
+		err:          errors.New("etcd healthz: connection refused"),
+	}
+	r := newTimeoutTestReconciler(t, adapter, ng, readyNode("w1", "v1.30.14"))
+
+	if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGUpgrading || ng.Status.WaitingSince == nil {
+		t.Fatalf("expected to keep waiting with the clock started, got phase %q waitingSince %v", ng.Status.Phase, ng.Status.WaitingSince)
+	}
+	if len(adapter.beginBatchCalled) != 0 {
+		t.Fatal("batch started despite a failing precheck")
+	}
+
+	past := metav1.NewTime(time.Now().Add(-defaultControlPlaneHealthTimeout - time.Minute))
+	ng.Status.WaitingSince = &past
+	if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(ng.Status.Message, "connection refused") {
+		t.Fatalf("expected Failed naming the precheck error, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+}
+
+func TestPrecheck_PassingClearsWaitAndStartsBatch(t *testing.T) {
+	ctx := context.Background()
+	ng := pendingBatchGroup("w1")
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	ng.Status.WaitingSince = &past
+	adapter := &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm}
+	r := newTimeoutTestReconciler(t, adapter, ng, readyNode("w1", "v1.30.14"))
+
+	if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if len(adapter.beginBatchCalled) != 1 {
+		t.Fatalf("expected the batch to start, BeginBatch calls: %v", adapter.beginBatchCalled)
+	}
+	// Upgrading hands over to Verifying, which starts its own clock.
+	if ng.Status.Phase != upgradev1alpha1.NGVerifying || ng.Status.WaitingSince == nil || !ng.Status.WaitingSince.After(past.Time) {
+		t.Fatalf("expected Verifying with a fresh clock, got phase %q waitingSince %v", ng.Status.Phase, ng.Status.WaitingSince)
+	}
+}
+
+// TestPaused_StopsTheWaitClock: time spent paused must not count toward a
+// timeout, or unpausing after a long pause would fail the group at once.
+func TestPaused_StopsTheWaitClock(t *testing.T) {
+	ng := verifyingGroup("w1")
+	ng.Spec.Paused = true
+	past := metav1.NewTime(time.Now().Add(-time.Hour))
+	ng.Status.WaitingSince = &past
+	r := newTimeoutTestReconciler(t, &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm}, ng, readyNode("w1", "v1.31.0"))
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	var got upgradev1alpha1.NodeGroupUpgrade
+	if err := r.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.WaitingSince != nil {
+		t.Errorf("expected pausing to clear the wait clock, got %v", got.Status.WaitingSince)
+	}
+}
+
+func TestBuildDesiredChild_PassesTimeouts(t *testing.T) {
+	nodeReady, cpHealth := int32(120), int32(300)
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "u", Namespace: "default",
+		Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+			TargetVersion: "v1.31.0",
+			Defaults:      &upgradev1alpha1.UpgradeDefaults{NodeReadyTimeoutSeconds: &nodeReady},
+			Safety:        &upgradev1alpha1.SafetyPolicy{ControlPlaneHealthTimeoutSeconds: &cpHealth},
+		},
+	}
+	group := upgrade.DiscoveredGroup{Name: "control-plane", Role: upgradev1alpha1.RoleControlPlane, Provider: upgradev1alpha1.ProviderKubeadm, Nodes: []string{"cp1"}}
+	child := buildDesiredChild(ku, group, "v1.31.0", nil, ku.Spec.Defaults)
+	if child.Spec.NodeReadyTimeoutSeconds == nil || *child.Spec.NodeReadyTimeoutSeconds != nodeReady {
+		t.Errorf("nodeReadyTimeoutSeconds = %v, want %d", child.Spec.NodeReadyTimeoutSeconds, nodeReady)
+	}
+	if child.Spec.ControlPlaneHealthTimeoutSeconds == nil || *child.Spec.ControlPlaneHealthTimeoutSeconds != cpHealth {
+		t.Errorf("controlPlaneHealthTimeoutSeconds = %v, want %d", child.Spec.ControlPlaneHealthTimeoutSeconds, cpHealth)
+	}
+}
+
+// inProgressAdapter reports every node as still upgrading, as the kubeadm
+// adapter does for a Job whose pod sits on a node that went down.
+type inProgressAdapter struct{ recordingAdapter }
+
+func (f *inProgressAdapter) PollBatch(_ context.Context, _ provider.UpgradeContext, batch []corev1.Node) ([]provider.NodeResult, error) {
+	results := make([]provider.NodeResult, 0, len(batch))
+	for _, n := range batch {
+		results = append(results, provider.NodeResult{NodeName: n.Name, Phase: provider.NodePhaseInProgress})
+	}
+	return results, nil
+}
+
+// TestUpgrading_NodeDownMidUpgradeTimesOut: a node that dies while its
+// upgrade runs must fail the group once it has been NotReady longer than
+// nodeReadyTimeoutSeconds, not leave it waiting on a Job nothing can
+// finish. A node that comes back in time clears the clock.
+func TestUpgrading_NodeDownMidUpgradeTimesOut(t *testing.T) {
+	ctx := context.Background()
+	ng := pendingBatchGroup("w2")
+	ng.Spec.Strategy = upgradev1alpha1.StrategyInPlace
+	ng.Status.NodeProgress[0].Phase = "Upgrading"
+	node := readyNode("w2", "v1.30.14")
+	node.Status.Conditions[0].Status = corev1.ConditionFalse
+	r := newTimeoutTestReconciler(t, &inProgressAdapter{recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm}}, ng, node)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	get := func() *upgradev1alpha1.NodeGroupUpgrade {
+		var got upgradev1alpha1.NodeGroupUpgrade
+		if err := r.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		return &got
+	}
+
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	got := get()
+	if got.Status.Phase != upgradev1alpha1.NGUpgrading || got.Status.WaitingSince == nil {
+		t.Fatalf("first NotReady poll: phase %q waitingSince %v, want Upgrading with the clock started", got.Status.Phase, got.Status.WaitingSince)
+	}
+
+	// The node comes back: the clock stops.
+	node.Status.Conditions[0].Status = corev1.ConditionTrue
+	if err := r.Status().Update(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got = get(); got.Status.WaitingSince != nil {
+		t.Fatalf("node Ready again but wait clock still set: %v", got.Status.WaitingSince)
+	}
+
+	// It goes down again and stays down past the limit.
+	node.Status.Conditions[0].Status = corev1.ConditionFalse
+	if err := r.Status().Update(ctx, node); err != nil {
+		t.Fatal(err)
+	}
+	past := metav1.NewTime(time.Now().Add(-11 * time.Minute))
+	got.Status.WaitingSince = &past
+	if err := r.Status().Update(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	got = get()
+	if got.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(got.Status.Message, "stayed NotReady") {
+		t.Fatalf("phase %q message %q, want Failed naming the NotReady node", got.Status.Phase, got.Status.Message)
+	}
+}
+
+// drainEvents returns every event the fake recorder has buffered.
+func drainEvents(recorder *events.FakeRecorder) []string {
+	var got []string
+	for {
+		select {
+		case e := <-recorder.Events:
+			got = append(got, e)
+		default:
+			return got
+		}
+	}
+}
+
+// TestUpdateStatus_RecordsEachStoredTransitionOnce: a clean pass leaves a
+// trail of node and group events, each transition once, and a write that
+// stores nothing new records nothing.
+func TestUpdateStatus_RecordsEachStoredTransitionOnce(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = upgradev1alpha1.AddToScheme(scheme)
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "workers", Namespace: "default",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{TargetVersion: "v1.31.14", Nodes: []string{"w1", "w2"}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ng).
+		WithStatusSubresource(&upgradev1alpha1.NodeGroupUpgrade{}).Build()
+	recorder := events.NewFakeRecorder(20)
+	r := &NodeGroupUpgradeReconciler{Client: c, Recorder: recorder}
+	ctx := withPassStatus(context.Background(), *ng.Status.DeepCopy())
+
+	ng.Status.Phase = upgradev1alpha1.NGDraining
+	ng.Status.NodeProgress = []upgradev1alpha1.NodeProgress{
+		{Name: "w1", Phase: progressDraining, ToVersion: "v1.31.14"},
+		{Name: "w2", Phase: progressQueued, ToVersion: "v1.31.14"},
+	}
+	if err := r.updateStatus(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.updateStatus(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	ng.Status.NodeProgress[0].Phase = progressUpgraded
+	if err := r.updateStatus(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	ng.Status.Phase = upgradev1alpha1.NGFailed
+	ng.Status.Message = "node w2 failed"
+	ng.Status.NodeProgress[1].Phase = progressFailed
+	ng.Status.NodeProgress[1].Error = "kubeadm refused"
+	if err := r.updateStatus(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+
+	got := drainEvents(recorder)
+	want := []string{
+		"Normal UpgradeStarted Upgrading 2 nodes to v1.31.14",
+		"Normal NodeDraining Draining node w1",
+		"Normal NodeUpgraded Upgraded node w1 to v1.31.14",
+		"Warning NodeFailed Node w2 failed: kubeadm refused",
+		"Warning UpgradeFailed node w2 failed",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("events =\n  %q\nwant\n  %q", got, want)
 	}
 }
