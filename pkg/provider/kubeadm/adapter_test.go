@@ -215,7 +215,6 @@ func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 		{Name: "done-node"},
 		{Name: "failed-node"},
 		{Name: "running-node"},
-		{Name: "missing-node"},
 	}
 
 	results, err := a.PollBatch(context.Background(), uc, batch)
@@ -227,12 +226,88 @@ func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 		"done-node":    provider.NodePhaseUpgraded,
 		"failed-node":  provider.NodePhaseFailed,
 		"running-node": provider.NodePhaseInProgress,
-		"missing-node": provider.NodePhaseFailed,
 	}
 	for _, r := range results {
 		if r.Phase != want[r.NodeName] {
 			t.Errorf("node %q: got phase %v, want %v", r.NodeName, r.Phase, want[r.NodeName])
 		}
+	}
+}
+
+// missingJobGroup is a worker group whose node w-1 started upgrading
+// startedAgo ago.
+func missingJobGroup(startedAgo time.Duration) *upgradev1alpha1.NodeGroupUpgrade {
+	started := metav1.NewTime(time.Now().Add(-startedAgo))
+	return &upgradev1alpha1.NodeGroupUpgrade{
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: "w-1", StartedAt: &started}},
+		},
+	}
+}
+
+// TestAdapter_PollBatch_RecreatesMissingJob: a Job deleted mid-upgrade is
+// created again, and the node stays in progress instead of failing.
+func TestAdapter_PollBatch_RecreatesMissingJob(t *testing.T) {
+	c := newAdapterTestClient()
+	a := &Adapter{}
+	uc := provider.UpgradeContext{Client: c, Group: missingJobGroup(time.Minute), TargetVersion: "v1.31.14"}
+
+	results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
+	if err != nil {
+		t.Fatalf("PollBatch: %v", err)
+	}
+	if len(results) != 1 || results[0].Phase != provider.NodePhaseInProgress {
+		t.Fatalf("results = %+v, want w-1 in progress", results)
+	}
+	if mode := jobUpgradeMode(t, c, "w-1", "v1.31.14"); mode != "node" {
+		t.Errorf("recreated job UPGRADE_MODE = %q, want node", mode)
+	}
+}
+
+// TestAdapter_PollBatch_MissingJobWaitsForItsPods: while a pod of the
+// deleted Job still runs, no new Job is created, so two upgrades never run
+// on the host at once.
+func TestAdapter_PollBatch_MissingJobWaitsForItsPods(t *testing.T) {
+	name := jobNameFor("w-1", "v1.31.14", "")
+	pod := &corev1.Pod{
+		Name: name + "-abcde", Namespace: ExecutorNamespace,
+		Labels: map[string]string{batchv1.JobNameLabel: name},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	c := newAdapterTestClient(pod)
+	a := &Adapter{}
+	uc := provider.UpgradeContext{Client: c, Group: missingJobGroup(time.Minute), TargetVersion: "v1.31.14"}
+
+	results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
+	if err != nil {
+		t.Fatalf("PollBatch: %v", err)
+	}
+	if len(results) != 1 || results[0].Phase != provider.NodePhaseInProgress {
+		t.Fatalf("results = %+v, want w-1 in progress", results)
+	}
+	var job batchv1.Job
+	err = c.Get(context.Background(), client.ObjectKey{Namespace: ExecutorNamespace, Name: name}, &job)
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("job created while the old pod still runs (get err = %v)", err)
+	}
+}
+
+// TestAdapter_PollBatch_MissingJobFailsAfterWindow: a node whose Job is
+// still missing long after its upgrade started fails rather than looping.
+func TestAdapter_PollBatch_MissingJobFailsAfterWindow(t *testing.T) {
+	c := newAdapterTestClient()
+	a := &Adapter{}
+	uc := provider.UpgradeContext{
+		Client: c, Group: missingJobGroup(missingJobWindow + time.Minute), TargetVersion: "v1.31.14",
+	}
+
+	results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
+	if err != nil {
+		t.Fatalf("PollBatch: %v", err)
+	}
+	if len(results) != 1 || results[0].Phase != provider.NodePhaseFailed || results[0].Error == nil {
+		t.Fatalf("results = %+v, want w-1 failed with an error", results)
 	}
 }
 
@@ -433,6 +508,27 @@ func TestStrandedByNodeRestart(t *testing.T) {
 			p.DeletionTimestamp = &ts
 		}, false},
 		{"pod never started", func(p *corev1.Pod, _ *corev1.Node) { p.Status.StartTime = nil }, false},
+		{"reboot so quick the node stayed Ready: container lost", func(p *corev1.Pod, n *corev1.Node) {
+			n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Hour))
+			p.Status.Phase = corev1.PodRunning
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "ContainerStatusUnknown",
+				Message: "The container could not be located when the pod was terminated",
+			}}
+		}, true},
+		{"container lost but the pod already failed", func(p *corev1.Pod, _ *corev1.Node) {
+			p.Status.Phase = corev1.PodFailed
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 137, Reason: "ContainerStatusUnknown",
+			}}
+		}, false},
+		{"container exited normally", func(p *corev1.Pod, n *corev1.Node) {
+			n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Hour))
+			p.Status.Phase = corev1.PodRunning
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 0, Reason: "Completed",
+			}}
+		}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -856,5 +952,46 @@ func TestAdapter_Preflight_RefusesUnpinnedTarget(t *testing.T) {
 	}
 	if _, ok := getPreflightJob(t, c, "w-1", "v1.99.0"); ok {
 		t.Errorf("expected no job for a target whose kubeadm cannot be verified")
+	}
+}
+
+// TestImagePullFailure: an executor pod that has not been able to pull its
+// image for longer than imagePullGrace fails its node with the kubelet's
+// reason; a shorter failure is left for the kubelet to retry.
+func TestImagePullFailure(t *testing.T) {
+	now := time.Now()
+	pod := func(started time.Duration, reason string) corev1.Pod {
+		start := metav1.NewTime(now.Add(-started))
+		return corev1.Pod{Status: corev1.PodStatus{
+			StartTime: &start,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Image: "kuo.local/executor:missing",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason: reason, Message: "pull access denied",
+				}},
+			}},
+		}}
+	}
+	cases := []struct {
+		name string
+		pod  corev1.Pod
+		want bool
+	}{
+		{"backing off for 6m", pod(6*time.Minute, "ImagePullBackOff"), true},
+		{"failed pull for 6m", pod(6*time.Minute, "ErrImagePull"), true},
+		{"backing off for 1m", pod(time.Minute, "ImagePullBackOff"), false},
+		{"still creating after 6m", pod(6*time.Minute, "ContainerCreating"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := imagePullFailure([]corev1.Pod{tc.pod}, now)
+			if (got != "") != tc.want {
+				t.Errorf("imagePullFailure = %q, want failure %v", got, tc.want)
+			}
+			if tc.want && (!strings.Contains(got, "kuo.local/executor:missing") ||
+				!strings.Contains(got, "pull access denied")) {
+				t.Errorf("imagePullFailure = %q, want the image and the kubelet's message", got)
+			}
+		})
 	}
 }

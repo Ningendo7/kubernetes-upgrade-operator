@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -279,6 +280,16 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 		obs.UpgradeLeaseAcquiredTimestampSeconds.SetToCurrentTime()
 	}
 	return true, nil
+}
+
+// leaseHolder names the upgrade holding the mutual-exclusion lease, or ""
+// when that cannot be read; it only feeds a status message.
+func (r *KubernetesUpgradeReconciler) leaseHolder(ctx context.Context) string {
+	var lease coordinationv1.Lease
+	if err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease); err != nil {
+		return ""
+	}
+	return ptr.Deref(lease.Spec.HolderIdentity, "")
 }
 
 // releaseLease is called when a KubernetesUpgrade reaches a terminal

@@ -19,13 +19,17 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -342,6 +346,66 @@ func TestStagedControlPlane_AllComponentsBeforeAnyKubelet(t *testing.T) {
 	}
 }
 
+// TestStagedControlPlane_NodeJoiningDuringKubeletStage: a control-plane node
+// that joins once the components stage is over gets its components
+// upgraded before any further kubelet, as its old API server is now one the
+// others' kubelets can reach. Nodes that already ran a stage do not run it
+// again, and the one whose kubelet is done is not drained a second time.
+func TestStagedControlPlane_NodeJoiningDuringKubeletStage(t *testing.T) {
+	ctx := context.Background()
+	adapter := &stagedSimAdapter{target: "v1.31.0", staged: true, components: map[string]bool{}}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleControlPlane,
+		readyNode("cp1", "v1.30.14"), readyNode("cp2", "v1.30.14"))
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	for i := 0; ; i++ {
+		if i == 100 {
+			t.Fatalf("cp1 never finished its kubelet stage; events %v", adapter.events)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+		if ng.Status.Stage == upgradev1alpha1.StageKubelet && ng.Status.NodeProgress[0].CompletedAt != nil {
+			break
+		}
+	}
+
+	if err := r.Create(ctx, readyNode("cp3", "v1.30.14")); err != nil {
+		t.Fatal(err)
+	}
+	ng.Spec.Nodes = append(ng.Spec.Nodes, "cp3")
+	if err := r.Update(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	ng = reconcileUntilDone(t, r, ng)
+
+	if ng.Status.Phase != upgradev1alpha1.NGComplete {
+		t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	for _, v := range adapter.violations {
+		t.Error(v)
+	}
+	want := []string{
+		"ControlPlaneComponents:cp1", "ControlPlaneComponents:cp2", "Kubelet:cp1",
+		"ControlPlaneComponents:cp3", "Kubelet:cp2", "Kubelet:cp3",
+	}
+	if fmt.Sprint(adapter.events) != fmt.Sprint(want) {
+		t.Errorf("BeginBatch order = %v, want %v", adapter.events, want)
+	}
+	for _, name := range ng.Spec.Nodes {
+		node, err := k8sutil.GetNode(ctx, r.Client, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Spec.Unschedulable || node.Status.NodeInfo.KubeletVersion != "v1.31.0" {
+			t.Errorf("%s: unschedulable=%v kubelet=%s, want schedulable at v1.31.0",
+				name, node.Spec.Unschedulable, node.Status.NodeInfo.KubeletVersion)
+		}
+	}
+}
+
 // TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass: only
 // control-plane groups of a staging adapter take two passes.
 func TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass(t *testing.T) {
@@ -511,5 +575,158 @@ func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
 	other, _ := k8sutil.GetNode(ctx, r.Client, "other-group")
 	if other.Annotations[k8sutil.CordonedByAnnotation] != "default/workers" {
 		t.Errorf("another group's cordon annotation was touched: %v", other.Annotations)
+	}
+}
+
+// TestDrainStuck_ReportedWithThePodAndClearedOnceThrough: a drain blocked
+// past its timeout says which pod blocks it, in a condition, the group's
+// message and a Warning event; once evictions go through, the group
+// finishes and the marker is gone instead of claiming a drain still stuck.
+func TestDrainStuck_ReportedWithThePodAndClearedOnceThrough(t *testing.T) {
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, readyNode("n1", "v1.30.14"))
+	ctx := context.Background()
+	pod := &corev1.Pod{
+		Name: "web-1", Namespace: "demo",
+		Spec:   corev1.PodSpec{NodeName: "n1"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	if err := r.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(ng), ng); err != nil {
+		t.Fatal(err)
+	}
+	immediately := int32(0)
+	ng.Spec.Drain.TimeoutSeconds = &immediately
+	if err := r.Update(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+
+	blocking := true
+	inner, ok := r.Client.(client.WithWatch)
+	if !ok {
+		t.Fatalf("harness client %T does not support watches", r.Client)
+	}
+	r.Client = interceptor.NewClient(inner, interceptor.Funcs{
+		SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj, subObj client.Object,
+			opts ...client.SubResourceCreateOption) error {
+			if sub == "eviction" && blocking {
+				return apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+			}
+			if sub == "eviction" {
+				return c.Delete(ctx, obj)
+			}
+			return c.SubResource(sub).Create(ctx, obj, subObj, opts...)
+		},
+	})
+	recorder := events.NewFakeRecorder(50)
+	r.Recorder = recorder
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	for i := 0; i < 20 && !meta.IsStatusConditionTrue(ng.Status.Conditions, drainStuckConditionType); i++ {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cond := meta.FindStatusCondition(ng.Status.Conditions, drainStuckConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("conditions = %+v, want DrainStuck=True", ng.Status.Conditions)
+	}
+	if !strings.Contains(cond.Message, "pod demo/web-1") || !strings.Contains(cond.Message, "disruption budget") ||
+		ng.Status.Message != cond.Message {
+		t.Errorf("DrainStuck message = %q, group message = %q; want both to name demo/web-1 and the budget",
+			cond.Message, ng.Status.Message)
+	}
+	if got := drainEvents(recorder); !slices.ContainsFunc(got, func(e string) bool {
+		return strings.HasPrefix(e, "Warning DrainBlocked") && strings.Contains(e, "demo/web-1")
+	}) {
+		t.Errorf("events = %q, want a Warning DrainBlocked naming demo/web-1", got)
+	}
+
+	blocking = false
+	ng = reconcileUntilDone(t, r, ng)
+	if ng.Status.Phase != upgradev1alpha1.NGComplete {
+		t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	if meta.FindStatusCondition(ng.Status.Conditions, drainStuckConditionType) != nil || strings.Contains(ng.Status.Message, "blocked") {
+		t.Errorf("after the drain went through: conditions = %+v, message = %q; want no DrainStuck",
+			ng.Status.Conditions, ng.Status.Message)
+	}
+}
+
+// TestDrainStuck_ShownOnTheUpgrade: a worker group's blocked drain shows on
+// its KubernetesUpgrade too (condition, message and a Warning event), and
+// goes away there once the group gets through.
+func TestDrainStuck_ShownOnTheUpgrade(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = upgradev1alpha1.AddToScheme(scheme)
+	_ = corev1.AddToScheme(scheme)
+	stuck := "Draining node \"w1\" has been blocked for over 2m0s by pod demo/web-1 (budget)"
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "up", Namespace: "default",
+		Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.0"},
+		Status: upgradev1alpha1.KubernetesUpgradeStatus{
+			Phase:    upgradev1alpha1.PhaseWorkersUpgrade,
+			StepPlan: []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.30.0", ToVersion: "v1.31.0"}},
+		},
+	}
+	child := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "up-workers", Namespace: "default",
+		Labels: map[string]string{parentLabelKey: "up"},
+		Spec:   upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase: upgradev1alpha1.NGDraining,
+			Conditions: []metav1.Condition{{
+				Type: drainStuckConditionType, Status: metav1.ConditionTrue, Reason: "TimeoutExceeded",
+				Message: stuck, LastTransitionTime: metav1.Now(),
+			}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku, child).
+		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}, &upgradev1alpha1.NodeGroupUpgrade{}).Build()
+	recorder := events.NewFakeRecorder(10)
+	r := &KubernetesUpgradeReconciler{Client: c, Recorder: recorder}
+	ctx := context.Background()
+	reconcileOnce := func() *upgradev1alpha1.KubernetesUpgrade {
+		t.Helper()
+		var got upgradev1alpha1.KubernetesUpgrade
+		if err := c.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.reconcileWorkersUpgrade(withPassStatus(ctx, *got.Status.DeepCopy()), &got); err != nil {
+			t.Fatalf("reconcileWorkersUpgrade: %v", err)
+		}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+			t.Fatal(err)
+		}
+		return &got
+	}
+
+	got := reconcileOnce()
+	if !meta.IsStatusConditionTrue(got.Status.Conditions, drainStuckConditionType) || !strings.Contains(got.Status.Message, stuck) {
+		t.Fatalf("upgrade conditions = %+v, message = %q; want DrainStuck carrying the group's message",
+			got.Status.Conditions, got.Status.Message)
+	}
+	if ev := drainEvents(recorder); len(ev) != 1 || !strings.HasPrefix(ev[0], "Warning DrainBlocked") {
+		t.Errorf("events = %q, want one Warning DrainBlocked", ev)
+	}
+
+	if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
+		t.Fatal(err)
+	}
+	child.Status.Conditions = nil
+	child.Status.Phase = upgradev1alpha1.NGComplete
+	child.Status.ObservedGeneration = child.Generation
+	if err := c.Status().Update(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	got = reconcileOnce()
+	if meta.FindStatusCondition(got.Status.Conditions, drainStuckConditionType) != nil || got.Status.Message != "" {
+		t.Errorf("after the group finished: conditions = %+v, message = %q; want no DrainStuck",
+			got.Status.Conditions, got.Status.Message)
 	}
 }

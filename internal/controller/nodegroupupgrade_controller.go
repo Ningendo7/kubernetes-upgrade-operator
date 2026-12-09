@@ -167,6 +167,13 @@ func (r *NodeGroupUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, r.updateStatus(ctx, &ng)
 	}
 
+	if changed, err := r.observeSpec(ctx, &ng); err != nil || changed {
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.updateStatus(ctx, &ng)
+	}
+
 	switch ng.Status.Phase {
 	case "", upgradev1alpha1.NGPending:
 		return r.reconcilePending(ctx, &ng)
@@ -270,6 +277,10 @@ func (r *NodeGroupUpgradeReconciler) recordTransitions(
 	if starting && current.Phase == upgradev1alpha1.NGDraining {
 		r.event(ng, corev1.EventTypeNormal, "UpgradeStarted", "Upgrade",
 			"Upgrading %d nodes to %s", len(ng.Spec.Nodes), ng.Spec.TargetVersion)
+	}
+	if becameTrue(current.Conditions, previous.Conditions, drainStuckConditionType) {
+		cond := meta.FindStatusCondition(current.Conditions, drainStuckConditionType)
+		r.event(ng, corev1.EventTypeWarning, "DrainBlocked", "Drain", "%s", cond.Message)
 	}
 	if current.Stage != previous.Stage && current.Stage != "" {
 		r.event(ng, corev1.EventTypeNormal, "StageStarted", "Upgrade", "Started stage %s", current.Stage)

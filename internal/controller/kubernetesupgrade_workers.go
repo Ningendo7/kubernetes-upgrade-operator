@@ -34,6 +34,11 @@ import (
 func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	membershipChanged, err := r.refreshMembership(ctx, ku)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
 	var children upgradev1alpha1.NodeGroupUpgradeList
 	if err := r.List(
 		ctx,
@@ -44,23 +49,36 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 		return ctrl.Result{}, fmt.Errorf("listing NodeGroupUpgrade children: %w", err)
 	}
 
+	var workers []*upgradev1alpha1.NodeGroupUpgrade
+	for i := range children.Items {
+		if children.Items[i].Spec.Role == upgradev1alpha1.RoleWorker {
+			workers = append(workers, &children.Items[i])
+		}
+	}
+	stuckChanged := mirrorDrainStuck(ku, workers...)
+
+	// The control-plane group is watched too: a control-plane node that
+	// joins now reopens it, and the upgrade is not done until it is
+	// Complete again.
 	allComplete := true
 	for i := range children.Items {
 		child := &children.Items[i]
-		if child.Spec.Role != upgradev1alpha1.RoleWorker {
-			continue
+		if child.Spec.Role == upgradev1alpha1.RoleWorker {
+			if err := clearHold(ctx, r.Client, child); err != nil {
+				return ctrl.Result{}, fmt.Errorf("clearing hold on worker group: %w", err)
+			}
 		}
 
-		if err := clearHold(ctx, r.Client, child); err != nil {
-			return ctrl.Result{}, fmt.Errorf("clearing hold on worker group: %w", err)
-		}
-
-		switch child.Status.Phase {
-		case upgradev1alpha1.NGComplete:
+		switch {
+		case childComplete(child):
 			continue
-		case upgradev1alpha1.NGFailed:
+		case child.Status.Phase == upgradev1alpha1.NGFailed && child.Spec.Role == upgradev1alpha1.RoleWorker:
 			setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 			ku.Status.Message = fmt.Sprintf("Worker group %q failed: %s", child.Name, child.Status.Message)
+			return ctrl.Result{}, r.updateStatus(ctx, ku)
+		case child.Status.Phase == upgradev1alpha1.NGFailed:
+			setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+			ku.Status.Message = fmt.Sprintf("control-plane upgrade failed: %s", child.Status.Message)
 			return ctrl.Result{}, r.updateStatus(ctx, ku)
 		default:
 			allComplete = false
@@ -68,6 +86,11 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 	}
 
 	if !allComplete {
+		if stuckChanged || membershipChanged {
+			if err := r.updateStatus(ctx, ku); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		log.V(1).Info("waiting for worker groups to complete")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}

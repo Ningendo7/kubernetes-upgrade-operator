@@ -90,9 +90,10 @@ type UpgradeDefaults struct {
 	// what happens next.
 	// +optional
 	DrainTimeoutSeconds *int32 `json:"drainTimeoutSeconds,omitempty"`
-	// forceDrainAfterTimeout force-evicts the pods still blocking
-	// a drain once drainTimeoutSeconds passes. When false, the group pauses
-	// for a human instead.
+	// forceDrainAfterTimeout deletes the pods still blocking a drain once
+	// drainTimeoutSeconds passes. When false, the drain keeps retrying and
+	// the upgrade reports it with a DrainStuck condition naming the
+	// blocking pods, until whatever blocks them is relaxed.
 	// +optional
 	ForceDrainAfterTimeout *bool `json:"forceDrainAfterTimeout,omitempty"`
 	// nodeReadyTimeoutSeconds bounds how long each upgraded batch may take

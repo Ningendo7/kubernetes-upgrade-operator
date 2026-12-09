@@ -83,6 +83,15 @@ var _ = Describe("Manager", Ordered, func() {
 		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
 		_, _ = utils.Run(cmd)
 
+		// Upgrades and their node groups carry finalizers only the running
+		// operator removes. Deleting the CRDs waits for every object of
+		// their kind to go, so with the operator already gone it would
+		// wait forever.
+		By("deleting every upgrade while the operator can still finalize it")
+		cmd = exec.Command("kubectl", "delete", "kubernetesupgrades,nodegroupupgrades",
+			"--all", "--all-namespaces", "--timeout=2m")
+		_, _ = utils.Run(cmd)
+
 		By("undeploying the controller-manager")
 		cmd = exec.Command("make", "undeploy")
 		_, _ = utils.Run(cmd)
@@ -327,6 +336,17 @@ metadata:
 			for _, manifest := range []string{eksNodeManifest, kubeadmNodeManifest} {
 				cmd := exec.Command("kubectl", "apply", "-f", "-")
 				cmd.Stdin = strings.NewReader(manifest)
+				_, err := utils.Run(cmd)
+				Expect(err).NotTo(HaveOccurred())
+			}
+			// Discovery plans each group from its members' kubelet versions,
+			// which a real kubelet reports in status. Report the cluster's
+			// version, but no Ready condition, so the gate described above
+			// still holds.
+			kubeletStatus := fmt.Sprintf(`{"status":{"nodeInfo":{"kubeletVersion":%q}}}`, versionInfo.GitVersion)
+			for _, name := range []string{"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker"} {
+				cmd := exec.Command("kubectl", "patch", "node", name, "--subresource=status",
+					"--type=merge", "-p", kubeletStatus)
 				_, err := utils.Run(cmd)
 				Expect(err).NotTo(HaveOccurred())
 			}

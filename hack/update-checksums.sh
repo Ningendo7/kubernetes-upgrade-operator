@@ -25,6 +25,8 @@ KUBE_VERSIONS=(
   v1.32.13
   v1.33.13
   v1.34.13
+  v1.35.11
+  v1.36.7
 )
 # Every etcd version that a pinned Kubernetes version installs must be
 # listed too, or the control-plane etcd health check fails closed on the
@@ -36,6 +38,8 @@ ETCD_VERSIONS=(
   v3.5.16
   v3.5.24
   v3.6.5
+  v3.6.6
+  v3.6.8
 )
 ARCHES=(amd64 arm64)
 

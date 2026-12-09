@@ -19,11 +19,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -39,9 +39,27 @@ import (
 func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (ctrl.Result, error) {
 	active := activeBatch(ng.Status.NodeProgress)
 	if len(active) == 0 {
-		next, err := nextBatchFor(ng)
+		if reopenForComponents(ng) {
+			logf.FromContext(ctx).Info("Control-plane node joined during the kubelet stage, upgrading its components first")
+			return ctrl.Result{}, r.updateStatus(ctx, ng)
+		}
+		next, err := r.pickNextBatch(ctx, ng)
 		if err != nil {
 			return ctrl.Result{}, err
+		}
+		if len(next) > 0 {
+			wait, changed, err := r.waitForControlPlane(ctx, ng)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if wait {
+				if changed {
+					if err := r.updateStatus(ctx, ng); err != nil {
+						return ctrl.Result{}, err
+					}
+				}
+				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+			}
 		}
 		if len(next) == 0 {
 			if ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents {
@@ -129,8 +147,27 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 
+	clearStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType)
 	ng.Status.Phase = upgradev1alpha1.NGUpgrading
 	return ctrl.Result{}, r.updateStatus(ctx, ng)
+}
+
+// describeBlocked names the pods holding up a drain and why, up to a few,
+// so the status says what to fix.
+func describeBlocked(blocked []k8sutil.PodStatus) string {
+	const shown = 3
+	parts := make([]string, 0, shown+1)
+	for i, b := range blocked {
+		if i == shown {
+			parts = append(parts, fmt.Sprintf("%d more", len(blocked)-shown))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("pod %s/%s (%s)", b.Namespace, b.Name, b.Reason))
+	}
+	if len(parts) == 0 {
+		return "pods that are still terminating"
+	}
+	return strings.Join(parts, ", ")
 }
 
 // handleStuckDrain reports (via a condition) or, if the caller has opted
@@ -154,12 +191,11 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 	}
 
 	if !ng.Spec.Drain.Force {
-		meta.SetStatusCondition(&ng.Status.Conditions, metav1.Condition{
-			Type:    "DrainStuck",
-			Status:  metav1.ConditionTrue,
-			Reason:  "TimeoutExceeded",
-			Message: fmt.Sprintf("node %q still has pods blocking eviction after %s; set drain.force to override", nodeName, timeout),
-		})
+		setStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType, "TimeoutExceeded",
+			fmt.Sprintf("Draining node %q has been blocked for over %s by %s. It is retried every 15s; "+
+				"to let it through, relax what blocks it (usually a PodDisruptionBudget), or set "+
+				"spec.defaults.forceDrainAfterTimeout on the KubernetesUpgrade to delete the blocking pods",
+				nodeName, timeout, describeBlocked(result.Blocked())))
 		return nil
 	}
 
@@ -214,18 +250,64 @@ func findNodeProgress(progress []upgradev1alpha1.NodeProgress, name string) int 
 	return -1
 }
 
+// nextBatchFor picks the next nodes to start from status.nodeProgress,
+// which syncMembership keeps to the group's existing members, in spec
+// order. spec.nodes can still name a node that has since been deleted.
+// A node awaiting its components stage is never started in the kubelet
+// stage; reopenForComponents takes it first.
 func nextBatchFor(ng *upgradev1alpha1.NodeGroupUpgrade) ([]string, error) {
+	names := make([]string, 0, len(ng.Status.NodeProgress))
 	done := map[string]bool{}
 	inProgress := map[string]bool{}
 	for _, np := range ng.Status.NodeProgress {
+		names = append(names, np.Name)
 		switch {
 		case np.CompletedAt != nil:
 			done[np.Name] = true
 		case np.StartedAt != nil:
 			inProgress[np.Name] = true
+		case np.Phase == progressAwaitingComponents:
+			done[np.Name] = true
 		}
 	}
-	return upgrade.NextBatch(ng.Spec.Nodes, done, inProgress, ng.Spec.BatchSize, ng.Spec.MaxUnavailable)
+	return upgrade.NextBatch(names, done, inProgress, ng.Spec.BatchSize, ng.Spec.MaxUnavailable)
+}
+
+// pickNextBatch returns the next batch, first marking any picked node
+// that already runs the target as AlreadyAtTarget so it is never cordoned
+// or drained. Such a node is one that joined at the target, or a
+// control-plane node coming round again in a kubelet stage that followed
+// a components stage for a node that joined late (see
+// reopenForComponents). The components stage is left alone: there a
+// node's kubelet says nothing about its static pods, which Verify checks.
+func (r *NodeGroupUpgradeReconciler) pickNextBatch(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) ([]string, error) {
+	for {
+		next, err := nextBatchFor(ng)
+		if err != nil || len(next) == 0 || ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents {
+			return next, err
+		}
+		remaining := make([]string, 0, len(next))
+		now := metav1.Now()
+		for _, name := range next {
+			node, err := k8sutil.GetNode(ctx, r.Client, name)
+			if err != nil {
+				return nil, err
+			}
+			cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, ng.Spec.TargetVersion)
+			if err != nil || cmp < 0 {
+				remaining = append(remaining, name)
+				continue
+			}
+			idx := findNodeProgress(ng.Status.NodeProgress, name)
+			ng.Status.NodeProgress[idx].Phase = progressAlreadyAtTarget
+			ng.Status.NodeProgress[idx].StartedAt, ng.Status.NodeProgress[idx].CompletedAt = &now, &now
+			logf.FromContext(ctx).Info("Skipped Node already at or past the target version",
+				"node", name, "current", node.Status.NodeInfo.KubeletVersion, "target", ng.Spec.TargetVersion)
+		}
+		if len(remaining) > 0 {
+			return remaining, nil
+		}
+	}
 }
 
 func toInt64Ptr(v *int32) *int64 {

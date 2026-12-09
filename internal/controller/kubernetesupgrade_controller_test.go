@@ -19,6 +19,9 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -332,10 +335,14 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			// The core assertion: the lagging worker group must have been
 			// driven through its OWN intermediate waypoint(s), never
 			// handed the final target directly from two minors behind.
-			intermediateTarget := fmt.Sprintf("v%d.%d.0", major, minor-1)
-			Expect(seenWorkerTargets).To(HaveKey(intermediateTarget),
-				"expected the lagging worker group to pass through its own one-minor waypoint %q, saw targets %v",
-				intermediateTarget, seenWorkerTargets)
+			// The waypoint's patch is the newest pinned one for that minor,
+			// so only the minor is asserted.
+			intermediateMinor := fmt.Sprintf("v%d.%d.", major, minor-1)
+			Expect(slices.ContainsFunc(slices.Collect(maps.Keys(seenWorkerTargets)), func(v string) bool {
+				return strings.HasPrefix(v, intermediateMinor)
+			})).To(BeTrue(),
+				"expected the lagging worker group to pass through its own one-minor waypoint %sx, saw targets %v",
+				intermediateMinor, seenWorkerTargets)
 			Expect(seenWorkerTargets).To(HaveKey(targetVersion),
 				"expected the lagging worker group to eventually reach the real target %q, saw targets %v",
 				targetVersion, seenWorkerTargets)
@@ -825,5 +832,416 @@ var _ = Describe("Write conflicts", func() {
 		Expect(apierrors.IsConflict(writeStatus(passCtx, c, ku, &ku.Status, onStored))).To(BeTrue(),
 			"a changed status must be written")
 		Expect(stored).To(BeZero(), "a write that conflicted stored nothing to report")
+	})
+})
+
+// upgradeSim stands in for real hosts. A node's reported kubelet version
+// changes only once the operator has actually dispatched that node
+// (NodeProgress phase Upgrading or Upgraded), so a node the operator never
+// picks up stays at its old version and the test fails instead of passing
+// by accident. It also records what each scenario asserts on afterwards.
+type upgradeSim struct {
+	parent string
+
+	// frozenUntil pauses all simulated upgrades, standing in for a real
+	// node upgrade taking minutes rather than milliseconds.
+	frozenUntil time.Time
+
+	versions     map[string][]string // node -> every version it reported, in order
+	everCordoned map[string]bool
+	started      map[string]bool
+	// dispatched maps each node dispatched at the last observe to the
+	// target it was dispatched for.
+	dispatched map[string]string
+	// skewViolations lists worker nodes that started while some
+	// control-plane node was still behind that worker's target.
+	skewViolations []string
+}
+
+func newUpgradeSim(parent string) *upgradeSim {
+	return &upgradeSim{
+		parent:       parent,
+		versions:     map[string][]string{},
+		everCordoned: map[string]bool{},
+		started:      map[string]bool{},
+	}
+}
+
+// step performs the simulated upgrades of the nodes that were dispatched at
+// the last observe. A node dispatched since then waits for the next poll, so
+// a scenario's trigger always gets to see it dispatched but not yet
+// upgraded.
+func (s *upgradeSim) step(g Gomega) {
+	if time.Now().Before(s.frozenUntil) {
+		return
+	}
+	for name, target := range s.dispatched {
+		var node corev1.Node
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name}, &node); err != nil {
+			continue // removed by the scenario
+		}
+		if cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, target); err == nil && cmp < 0 {
+			node.Status.NodeInfo.KubeletVersion = target
+			g.Expect(k8sClient.Status().Update(ctx, &node)).To(Succeed())
+		}
+	}
+}
+
+// observe records node versions, cordons, newly started nodes and the
+// nodes dispatched for upgrade, checking each worker start against the
+// control plane as it is at that moment. It runs before a scenario's
+// trigger each poll, so a start that happened before a join is not judged
+// against the joined node.
+func (s *upgradeSim) observe(g Gomega) {
+	var nodes corev1.NodeList
+	g.Expect(k8sClient.List(ctx, &nodes)).To(Succeed())
+	byName := map[string]*corev1.Node{}
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		byName[n.Name] = n
+		if n.Spec.Unschedulable {
+			s.everCordoned[n.Name] = true
+		}
+		if v := s.versions[n.Name]; len(v) == 0 || v[len(v)-1] != n.Status.NodeInfo.KubeletVersion {
+			s.versions[n.Name] = append(v, n.Status.NodeInfo.KubeletVersion)
+		}
+	}
+
+	var children upgradev1alpha1.NodeGroupUpgradeList
+	g.Expect(k8sClient.List(ctx, &children, client.InNamespace("default"),
+		client.MatchingLabels{parentLabelKey: s.parent})).To(Succeed())
+
+	s.dispatched = map[string]string{}
+	for _, child := range children.Items {
+		for _, np := range child.Status.NodeProgress {
+			if _, ok := byName[np.Name]; !ok {
+				continue
+			}
+			if np.Phase == "Upgrading" || np.Phase == "Upgraded" {
+				s.dispatched[np.Name] = child.Spec.TargetVersion
+			}
+			if np.StartedAt != nil && np.CompletedAt == nil && !s.started[np.Name] {
+				s.started[np.Name] = true
+				if child.Spec.Role == upgradev1alpha1.RoleWorker {
+					for _, cp := range nodes.Items {
+						if _, isCP := cp.Labels[k8sutil.ControlPlaneLabelKey]; !isCP {
+							continue
+						}
+						if cmp, err := k8sutil.CompareVersions(cp.Status.NodeInfo.KubeletVersion, child.Spec.TargetVersion); err == nil && cmp < 0 {
+							s.skewViolations = append(s.skewViolations,
+								fmt.Sprintf("worker %s started for %s while control-plane %s was at %s",
+									np.Name, child.Spec.TargetVersion, cp.Name, cp.Status.NodeInfo.KubeletVersion))
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// progressOf returns the NodeProgress entry for node in any child of the
+// sim's parent, if one exists.
+func (s *upgradeSim) progressOf(g Gomega, node string) (upgradev1alpha1.NodeProgress, upgradev1alpha1.NodeGroupUpgrade, bool) {
+	var children upgradev1alpha1.NodeGroupUpgradeList
+	g.Expect(k8sClient.List(ctx, &children, client.InNamespace("default"),
+		client.MatchingLabels{parentLabelKey: s.parent})).To(Succeed())
+	for _, child := range children.Items {
+		for _, np := range child.Status.NodeProgress {
+			if np.Name == node {
+				return np, child, true
+			}
+		}
+	}
+	return upgradev1alpha1.NodeProgress{}, upgradev1alpha1.NodeGroupUpgrade{}, false
+}
+
+// awaitingUpgrade reports whether node has been dispatched but its
+// simulated upgrade has not happened yet - the moment a scenario injects
+// its join or removal, so it lands mid-batch deterministically.
+func (s *upgradeSim) awaitingUpgrade(g Gomega, node string) bool {
+	np, child, ok := s.progressOf(g, node)
+	if !ok || (np.Phase != "Upgrading" && np.Phase != "Upgraded") {
+		return false
+	}
+	var live corev1.Node
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: node}, &live); err != nil {
+		return false
+	}
+	cmp, err := k8sutil.CompareVersions(live.Status.NodeInfo.KubeletVersion, child.Spec.TargetVersion)
+	return err == nil && cmp < 0
+}
+
+type membershipScenario struct {
+	name string
+	cps  []string
+	ws   []string
+	// trigger runs every poll until it returns true; it performs the
+	// scenario's join or removal at the right moment.
+	trigger func(g Gomega, sim *upgradeSim, v versions) bool
+	// verify runs after the upgrade reaches Complete.
+	verify func(sim *upgradeSim, v versions)
+}
+
+// versions holds the minor versions a scenario works with, derived from
+// the envtest API server's own version so the tests never go stale.
+type versions struct {
+	old, target, twoBehind string
+}
+
+func clusterVersions() versions {
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	sv, err := dc.ServerVersion()
+	Expect(err).NotTo(HaveOccurred())
+	cur, err := k8sutil.ParseVersion(sv.GitVersion)
+	Expect(err).NotTo(HaveOccurred())
+	mk := func(minor int64) string { return fmt.Sprintf("v%d.%d.0", cur.Major(), minor) }
+	minor := int64(cur.Minor())
+	return versions{old: mk(minor), target: mk(minor + 1), twoBehind: mk(minor - 1)}
+}
+
+func createTestNode(name string, controlPlane bool, version, providerID string) {
+	n := &corev1.Node{Name: name, Spec: corev1.NodeSpec{ProviderID: providerID}}
+	if controlPlane {
+		n.Labels = map[string]string{k8sutil.ControlPlaneLabelKey: ""}
+	}
+	Expect(k8sClient.Create(ctx, n)).To(Succeed())
+	n.Status = corev1.NodeStatus{
+		Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: version},
+	}
+	Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
+	DeferCleanup(func() {
+		err := k8sClient.Delete(context.Background(), &corev1.Node{Name: name})
+		if err != nil && !apierrors.IsNotFound(err) {
+			Expect(err).NotTo(HaveOccurred())
+		}
+	})
+}
+
+func deleteTestNode(g Gomega, name string) {
+	err := k8sClient.Delete(ctx, &corev1.Node{Name: name})
+	if err != nil && !apierrors.IsNotFound(err) {
+		g.Expect(err).NotTo(HaveOccurred())
+	}
+}
+
+func kubeletVersion(name string) string {
+	var n corev1.Node
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, &n)).To(Succeed())
+	return n.Status.NodeInfo.KubeletVersion
+}
+
+func expectNoMinorSkipped(sim *upgradeSim, node string) {
+	history := sim.versions[node]
+	for i := 1; i < len(history); i++ {
+		prev, err := k8sutil.ParseVersion(history[i-1])
+		Expect(err).NotTo(HaveOccurred())
+		next, err := k8sutil.ParseVersion(history[i])
+		Expect(err).NotTo(HaveOccurred())
+		Expect(next.Minor()-prev.Minor()).To(BeNumerically("<=", 1),
+			"node %s skipped a minor version: %v", node, history)
+	}
+}
+
+func runMembershipScenario(sc membershipScenario) {
+	v := clusterVersions()
+	for _, n := range sc.cps {
+		createTestNode(n, true, v.old, "")
+	}
+	for _, n := range sc.ws {
+		createTestNode(n, false, v.old, "")
+	}
+
+	batchSize := int32(1)
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: sc.name, Namespace: "default",
+		Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+			TargetVersion: v.target,
+			Defaults:      &upgradev1alpha1.UpgradeDefaults{BatchSize: &batchSize},
+		},
+	}
+	Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+	DeferCleanup(func() {
+		Expect(client.IgnoreNotFound(k8sClient.Delete(context.Background(), ku))).To(Succeed())
+	})
+
+	sim := newUpgradeSim(sc.name)
+	triggered := false
+	key := types.NamespacedName{Name: ku.Name, Namespace: "default"}
+	Eventually(func(g Gomega) upgradev1alpha1.KubernetesUpgradePhase {
+		sim.observe(g)
+		if !triggered {
+			triggered = sc.trigger(g, sim, v)
+		}
+		sim.step(g)
+		var got upgradev1alpha1.KubernetesUpgrade
+		g.Expect(k8sClient.Get(ctx, key, &got)).To(Succeed())
+		g.Expect(got.Status.Phase).NotTo(Equal(upgradev1alpha1.PhaseFailed), "upgrade failed: %s", got.Status.Message)
+		return got.Status.Phase
+	}, 90*time.Second, 250*time.Millisecond).Should(Equal(upgradev1alpha1.PhaseComplete))
+
+	Expect(triggered).To(BeTrue(), "the scenario's join/removal never happened")
+	Expect(sim.skewViolations).To(BeEmpty(), "a worker started ahead of the control plane")
+
+	var nodes corev1.NodeList
+	Expect(k8sClient.List(ctx, &nodes)).To(Succeed())
+	for _, n := range nodes.Items {
+		if !sim.started[n.Name] && len(sim.versions[n.Name]) == 0 {
+			continue // not part of this scenario
+		}
+		Expect(n.Spec.Unschedulable).To(BeFalse(), "node %s was left cordoned", n.Name)
+		Expect(n.Status.NodeInfo.KubeletVersion).To(Equal(v.target), "node %s did not reach the target", n.Name)
+		expectNoMinorSkipped(sim, n.Name)
+	}
+	if sc.verify != nil {
+		sc.verify(sim, v)
+	}
+}
+
+// joinWhen returns a trigger that creates node `name` at `version` once
+// `waitFor` has been dispatched but not yet upgraded.
+func joinWhen(waitFor, name string, controlPlane bool, version func(versions) string) func(Gomega, *upgradeSim, versions) bool {
+	return func(g Gomega, sim *upgradeSim, v versions) bool {
+		if !sim.awaitingUpgrade(g, waitFor) {
+			return false
+		}
+		createTestNode(name, controlPlane, version(v), "")
+		// A real node upgrade takes minutes; give the operator the
+		// seconds it needs to notice the join before the batch moves on.
+		sim.frozenUntil = time.Now().Add(3 * time.Second)
+		return true
+	}
+}
+
+func oldVersion(v versions) string       { return v.old }
+func targetVersion(v versions) string    { return v.target }
+func twoBehindVersion(v versions) string { return v.twoBehind }
+
+var _ = Describe("Node membership changes during an upgrade", func() {
+	Context("a worker joins", func() {
+		It("at the old version while its group is mid-batch, and is upgraded", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-w-midbatch", cps: []string{"jwm-cp1"}, ws: []string{"jwm-w1", "jwm-w2"},
+				trigger: joinWhen("jwm-w1", "jwm-w3", false, oldVersion),
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.started["jwm-w3"]).To(BeTrue(), "joined worker was never upgraded")
+				},
+			})
+		})
+
+		It("at the old version while workers are held for the control plane, and is upgraded", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-w-cpphase", cps: []string{"jwc-cp1"}, ws: []string{"jwc-w1"},
+				trigger: joinWhen("jwc-cp1", "jwc-w2", false, oldVersion),
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.started["jwc-w2"]).To(BeTrue(), "joined worker was never upgraded")
+				},
+			})
+		})
+
+		It("already at the target version, and is never cordoned or drained", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-w-attarget", cps: []string{"jwt-cp1"}, ws: []string{"jwt-w1", "jwt-w2"},
+				trigger: joinWhen("jwt-w1", "jwt-w3", false, targetVersion),
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.everCordoned["jwt-w3"]).To(BeFalse(), "an already-upgraded node was cordoned")
+				},
+			})
+		})
+
+		It("two minors behind the target, and is upgraded one minor at a time", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-w-twobehind", cps: []string{"jw2-cp1"}, ws: []string{"jw2-w1", "jw2-w2"},
+				trigger: joinWhen("jw2-w1", "jw2-w3", false, twoBehindVersion),
+				verify: func(sim *upgradeSim, v versions) {
+					Expect(sim.versions["jw2-w3"]).To(Equal([]string{v.twoBehind, v.old, v.target}))
+				},
+			})
+		})
+
+		It("in a new node group, which is discovered and upgraded", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-w-newgroup", cps: []string{"jwg-cp1"}, ws: []string{"jwg-w1", "jwg-w2"},
+				trigger: func(g Gomega, sim *upgradeSim, v versions) bool {
+					if !sim.awaitingUpgrade(g, "jwg-w1") {
+						return false
+					}
+					// An unrecognized providerID classifies as Generic,
+					// a different group from the existing kubeadm workers.
+					createTestNode("jwg-g1", false, v.old, "custom://jwg-g1")
+					sim.frozenUntil = time.Now().Add(3 * time.Second)
+					return true
+				},
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.started["jwg-g1"]).To(BeTrue(), "node in the new group was never upgraded")
+				},
+			})
+		})
+	})
+
+	Context("a worker is removed", func() {
+		It("while it is being upgraded, and the rest of the group still finishes", func() {
+			runMembershipScenario(membershipScenario{
+				name: "remove-w-midbatch", cps: []string{"rwm-cp1"}, ws: []string{"rwm-w1", "rwm-w2"},
+				trigger: func(g Gomega, sim *upgradeSim, _ versions) bool {
+					if !sim.awaitingUpgrade(g, "rwm-w1") {
+						return false
+					}
+					deleteTestNode(g, "rwm-w1")
+					return true
+				},
+				verify: func(sim *upgradeSim, v versions) {
+					Expect(kubeletVersion("rwm-w2")).To(Equal(v.target))
+				},
+			})
+		})
+	})
+
+	Context("a control-plane node joins", func() {
+		It("at the old version while the control plane is mid-upgrade, and is upgraded before any worker", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-cp-cpphase", cps: []string{"jcc-cp1", "jcc-cp2"}, ws: []string{"jcc-w1"},
+				trigger: joinWhen("jcc-cp1", "jcc-cp3", true, oldVersion),
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.started["jcc-cp3"]).To(BeTrue(), "joined control-plane node was never upgraded")
+				},
+			})
+		})
+
+		It("at the old version while workers are upgrading, and no further worker starts until it catches up", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-cp-wphase", cps: []string{"jcw-cp1"}, ws: []string{"jcw-w1", "jcw-w2", "jcw-w3"},
+				trigger: joinWhen("jcw-w1", "jcw-cp2", true, oldVersion),
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.started["jcw-cp2"]).To(BeTrue(), "joined control-plane node was never upgraded")
+				},
+			})
+		})
+
+		It("already at the target version while workers are upgrading, and is never cordoned", func() {
+			runMembershipScenario(membershipScenario{
+				name: "join-cp-attarget", cps: []string{"jct-cp1"}, ws: []string{"jct-w1", "jct-w2"},
+				trigger: joinWhen("jct-w1", "jct-cp2", true, targetVersion),
+				verify: func(sim *upgradeSim, _ versions) {
+					Expect(sim.everCordoned["jct-cp2"]).To(BeFalse(), "an already-upgraded control-plane node was cordoned")
+				},
+			})
+		})
+	})
+
+	Context("a control-plane node is removed", func() {
+		It("while it is being upgraded, and the remaining control plane and workers still finish", func() {
+			runMembershipScenario(membershipScenario{
+				name: "remove-cp-midbatch", cps: []string{"rcm-cp1", "rcm-cp2", "rcm-cp3"}, ws: []string{"rcm-w1"},
+				trigger: func(g Gomega, sim *upgradeSim, _ versions) bool {
+					if !sim.awaitingUpgrade(g, "rcm-cp1") {
+						return false
+					}
+					deleteTestNode(g, "rcm-cp1")
+					return true
+				},
+			})
+		})
 	})
 })

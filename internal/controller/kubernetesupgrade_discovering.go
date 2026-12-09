@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -107,19 +108,9 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 			continue
 		}
 
-		// hopTarget assumes every group started from the same version the
-		// apiserver reported - not true for a group that started behind
-		// the rest of the cluster, or is resuming a partially-completed
-		// upgrade. Clamp per-group so nobody ever gets asked to skip a
-		// minor version, even if that means this group needs extra passes
-		// to catch all the way up to hopTarget.
-		groupCurrent, err := upgrade.GroupCurrentVersion(nodes.Items, group)
+		targetVersion, err := groupTarget(nodes.Items, group, hopTarget)
 		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("determining current version for group %q: %w", group.Name, err)
-		}
-		targetVersion, err := upgrade.NextGroupTarget(groupCurrent, hopTarget)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("computing next target for group %q: %w", group.Name, err)
+			return ctrl.Result{}, err
 		}
 
 		child := buildDesiredChild(ku, group, targetVersion, override, ku.Spec.Defaults)
@@ -142,16 +133,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 			return ctrl.Result{}, fmt.Errorf("applying NodeGroupUpgrade for group %q: %w", group.Name, err)
 		}
 
-		discovered = append(discovered, upgradev1alpha1.DiscoveredGroupStatus{
-			Name:         group.Name,
-			Provider:     group.Provider,
-			Strategy:     child.Spec.Strategy,
-			Role:         group.Role,
-			Phase:        string(child.Status.Phase),
-			NodeCount:    int32(len(group.Nodes)),
-			ChildRefName: child.Name,
-			Heuristic:    group.Heuristic,
-		})
+		discovered = append(discovered, discoveredStatus(group, child))
 	}
 
 	switch {
@@ -188,6 +170,122 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 
 	log.Info("discovery complete", "groups", len(discovered))
 	return ctrl.Result{}, nil
+}
+
+// groupTarget is the version a group is taken to this pass. hopTarget
+// assumes every group started from the same version the apiserver
+// reported - not true for a group that started behind the rest of the
+// cluster, or is resuming a partially-completed upgrade. Clamp per-group
+// so nobody ever gets asked to skip a minor version, even if that means
+// this group needs extra passes to catch all the way up to hopTarget.
+func groupTarget(nodes []corev1.Node, group upgrade.DiscoveredGroup, hopTarget string) (string, error) {
+	groupCurrent, err := upgrade.GroupCurrentVersion(nodes, group)
+	if err != nil {
+		return "", fmt.Errorf("determining current version for group %q: %w", group.Name, err)
+	}
+	target, err := upgrade.NextGroupTarget(groupCurrent, hopTarget)
+	if err != nil {
+		return "", fmt.Errorf("computing next target for group %q: %w", group.Name, err)
+	}
+	return target, nil
+}
+
+func discoveredStatus(group upgrade.DiscoveredGroup, child *upgradev1alpha1.NodeGroupUpgrade) upgradev1alpha1.DiscoveredGroupStatus {
+	return upgradev1alpha1.DiscoveredGroupStatus{
+		Name:         group.Name,
+		Provider:     group.Provider,
+		Strategy:     child.Spec.Strategy,
+		Role:         group.Role,
+		Phase:        string(child.Status.Phase),
+		NodeCount:    int32(len(group.Nodes)),
+		ChildRefName: child.Name,
+		Heuristic:    group.Heuristic,
+	}
+}
+
+// refreshMembership keeps every group's spec.nodes in step with the
+// cluster while nodes are being upgraded, not only at discovery, so a node
+// that joins or leaves later is picked up or dropped by its group (see the
+// NodeGroupUpgrade's syncMembership). Only spec.nodes is patched: applying
+// the whole desired child would put back the hold this phase cleared. A
+// node that forms a group of its own gets a new child, held like every
+// child until the phase for its role releases it. It reports whether
+// status.discoveredGroups changed.
+func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (bool, error) {
+	log := logf.FromContext(ctx)
+
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes); err != nil {
+		return false, fmt.Errorf("listing nodes: %w", err)
+	}
+	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
+	if err != nil {
+		return false, fmt.Errorf("discovering node groups: %w", err)
+	}
+	var children upgradev1alpha1.NodeGroupUpgradeList
+	if err := r.List(ctx, &children, client.InNamespace(ku.Namespace),
+		client.MatchingLabels{parentLabelKey: ku.Name}); err != nil {
+		return false, fmt.Errorf("listing NodeGroupUpgrade children: %w", err)
+	}
+	byGroup := make(map[string]*upgradev1alpha1.NodeGroupUpgrade, len(children.Items))
+	for i := range children.Items {
+		byGroup[children.Items[i].Labels[groupLabelKey]] = &children.Items[i]
+	}
+
+	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
+	changed := false
+	for _, group := range groups {
+		override := findOverride(ku.Spec.GroupOverrides, group.Name)
+		if override != nil && override.Skip != nil && *override.Skip {
+			continue
+		}
+
+		if child, ok := byGroup[truncateLabelValue(group.Name)]; ok {
+			if slices.Equal(child.Spec.Nodes, group.Nodes) {
+				continue
+			}
+			patch := client.MergeFrom(child.DeepCopy())
+			child.Spec.Nodes = group.Nodes
+			if err := r.Patch(ctx, child, patch); err != nil {
+				return false, fmt.Errorf("updating nodes of NodeGroupUpgrade %q: %w", child.Name, err)
+			}
+			log.Info("Updated NodeGroupUpgrade members", "name", child.Name, "nodes", group.Nodes)
+			for i := range ku.Status.DiscoveredGroups {
+				if ku.Status.DiscoveredGroups[i].Name == group.Name {
+					ku.Status.DiscoveredGroups[i].NodeCount = int32(len(group.Nodes))
+					changed = true
+				}
+			}
+			continue
+		}
+
+		targetVersion, err := groupTarget(nodes.Items, group, hopTarget)
+		if err != nil {
+			return false, err
+		}
+		child := buildDesiredChild(ku, group, targetVersion, override, ku.Spec.Defaults)
+		if err := controllerutil.SetControllerReference(ku, child, r.Scheme); err != nil {
+			return false, fmt.Errorf("setting controller reference for group %q: %w", group.Name, err)
+		}
+		if err := r.applyChild(ctx, child); err != nil {
+			return false, fmt.Errorf("applying NodeGroupUpgrade for group %q: %w", group.Name, err)
+		}
+		log.Info("Created NodeGroupUpgrade for a group that appeared during the upgrade",
+			"name", child.Name, "nodes", group.Nodes, "targetVersion", targetVersion)
+		r.event(ku, corev1.EventTypeNormal, "GroupDiscovered", "RefreshMembership",
+			"Node group %s (%d nodes) appeared during the upgrade and was added to it", group.Name, len(group.Nodes))
+		ku.Status.DiscoveredGroups = append(ku.Status.DiscoveredGroups, discoveredStatus(group, child))
+		changed = true
+	}
+	return changed, nil
+}
+
+// childComplete reports whether a child has finished what its current spec
+// asks for. The phase alone can be stale: right after refreshMembership
+// adds a node, the child still shows Complete until it has seen the change.
+func childComplete(child *upgradev1alpha1.NodeGroupUpgrade) bool {
+	return child.Status.Phase == upgradev1alpha1.NGComplete &&
+		child.Status.ObservedGeneration == child.Generation
 }
 
 func findOverride(overrides []upgradev1alpha1.NodeGroupOverride, groupName string) *upgradev1alpha1.NodeGroupOverride {

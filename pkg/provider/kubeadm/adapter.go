@@ -435,9 +435,8 @@ func isFirstControlPlaneUpgrade(group *upgradev1alpha1.NodeGroupUpgrade, targetV
 
 // PollBatch looks up each node's executor Job, read from the API server
 // rather than the cache so a Job BeginBatch just created or replaced is
-// seen as it is now, and maps its condition to a NodeResult. A missing Job is treated as a failure: BeginBatch should
-// always have created one, so its absence means something deleted it out
-// from under us.
+// seen as it is now, and maps its condition to a NodeResult. A Job that
+// has disappeared is created again (see replaceMissingJob).
 func (a *Adapter) PollBatch(
 	ctx context.Context,
 	uc provider.UpgradeContext,
@@ -452,11 +451,11 @@ func (a *Adapter) PollBatch(
 		}
 		if err := uc.Reader().Get(ctx, key, &job); err != nil {
 			if apierrors.IsNotFound(err) {
-				results = append(results, provider.NodeResult{
-					NodeName: node.Name,
-					Phase:    provider.NodePhaseFailed,
-					Error:    fmt.Errorf("upgrade job for node %q not found", node.Name),
-				})
+				result, err := a.replaceMissingJob(ctx, uc, batch, node, key.Name)
+				if err != nil {
+					return nil, err
+				}
+				results = append(results, result)
 				continue
 			}
 			return nil, fmt.Errorf("getting upgrade job for node %q: %w", node.Name, err)
@@ -479,7 +478,15 @@ func (a *Adapter) PollBatch(
 		}
 		result := jobResult(node.Name, &job)
 		if result.Phase == provider.NodePhaseInProgress {
-			releaseStrandedPods(ctx, uc, &job, &node, time.Now())
+			now := time.Now()
+			pods := releaseStrandedPods(ctx, uc, &job, &node, now)
+			if msg := imagePullFailure(pods, now); msg != "" {
+				result = provider.NodeResult{
+					NodeName: node.Name,
+					Phase:    provider.NodePhaseFailed,
+					Error:    fmt.Errorf("upgrade job for node %q cannot start: %s", node.Name, msg),
+				}
+			}
 		}
 		if result.Phase == provider.NodePhaseFailed {
 			if detail := jobFailureDetail(ctx, uc.Client, &job); detail != "" {
@@ -489,6 +496,70 @@ func (a *Adapter) PollBatch(
 		results = append(results, result)
 	}
 	return results, nil
+}
+
+// missingJobWindow bounds how long after a node's upgrade started its Job
+// is still created again when it disappears. Past it the node fails, so
+// something that keeps deleting the Job cannot keep the upgrade looping.
+const missingJobWindow = 30 * time.Minute
+
+// replaceMissingJob handles a node whose executor Job has disappeared
+// mid-upgrade: deleted by hand or by a cleanup tool, or removed by its TTL
+// after the operator missed its completion. Every step of the upgrade
+// script skips work already done, so running it again is safe, and the
+// Job is created again by repeating BeginBatch for the batch, which gives
+// it the same steps (including which node runs "kubeadm upgrade apply")
+// and leaves the batch's other Jobs alone. That waits until no pod of the
+// old Job is still running, since a Job deleted without its pods leaves
+// them running, and two kubeadm or dpkg runs on one host at once can break
+// it.
+func (a *Adapter) replaceMissingJob(
+	ctx context.Context,
+	uc provider.UpgradeContext,
+	batch []corev1.Node,
+	node corev1.Node,
+	jobName string,
+) (provider.NodeResult, error) {
+	inProgress := provider.NodeResult{NodeName: node.Name, Phase: provider.NodePhaseInProgress}
+	if started := nodeStartedAt(uc.Group, node.Name); started != nil && time.Since(started.Time) > missingJobWindow {
+		return provider.NodeResult{
+			NodeName: node.Name,
+			Phase:    provider.NodePhaseFailed,
+			Error: fmt.Errorf("upgrade job for node %q not found, and the node started upgrading over %s ago",
+				node.Name, missingJobWindow),
+		}, nil
+	}
+
+	var pods corev1.PodList
+	if err := uc.Reader().List(ctx, &pods, client.InNamespace(ExecutorNamespace),
+		client.MatchingLabels{batchv1.JobNameLabel: jobName}); err != nil {
+		return provider.NodeResult{}, fmt.Errorf("listing pods of missing upgrade job %s: %w", jobName, err)
+	}
+	for _, pod := range pods.Items {
+		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed && !containerLost(&pod) {
+			uc.Log.Info("Waiting for a pod of a deleted upgrade Job to stop before creating the Job again",
+				"job", jobName, "pod", pod.Name, "node", node.Name)
+			return inProgress, nil
+		}
+	}
+
+	uc.Log.Info("Creating missing upgrade Job again", "job", jobName, "node", node.Name)
+	if err := a.BeginBatch(ctx, uc, batch); err != nil {
+		return provider.NodeResult{}, fmt.Errorf("creating missing upgrade job %s again: %w", jobName, err)
+	}
+	return inProgress, nil
+}
+
+func nodeStartedAt(group *upgradev1alpha1.NodeGroupUpgrade, nodeName string) *metav1.Time {
+	if group == nil {
+		return nil
+	}
+	for _, np := range group.Status.NodeProgress {
+		if np.Name == nodeName {
+			return np.StartedAt
+		}
+	}
+	return nil
 }
 
 // strandedPodGrace is how long a Job pod may stay unstarted after its node
@@ -503,18 +574,19 @@ const strandedPodGrace = 2 * time.Minute
 // restartPolicy Never pod Pending indefinitely, never restarting or
 // failing it. The Job then stays active until activeDeadlineSeconds and
 // the node fails, although rerunning the idempotent upgrade would have
-// succeeded. Best-effort: errors leave the Job to its deadline.
+// succeeded. Best-effort: errors leave the Job to its deadline. Returns
+// the Job's pods as listed, for further checks.
 func releaseStrandedPods(
 	ctx context.Context,
 	uc provider.UpgradeContext,
 	job *batchv1.Job,
 	node *corev1.Node,
 	now time.Time,
-) {
+) []corev1.Pod {
 	var pods corev1.PodList
 	if err := uc.Client.List(ctx, &pods,
 		client.InNamespace(job.Namespace), client.MatchingLabels{"job-name": job.Name}); err != nil {
-		return
+		return nil
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -522,16 +594,57 @@ func releaseStrandedPods(
 			continue
 		}
 		uc.Log.Info("Deleting upgrade pod stranded by a node restart so the Job retries it",
-			"pod", pod.Name, "node", node.Name, "podStarted", pod.Status.StartTime.Time)
+			"pod", pod.Name, "node", node.Name, "containerLost", containerLost(pod))
 		_ = uc.Client.Delete(ctx, pod)
 	}
+	return pods.Items
 }
 
-// strandedByNodeRestart reports whether pod started before node last became
+// imagePullGrace is how long an executor pod may fail to pull its image
+// before its node fails. The kubelet keeps retrying a failed pull, so a
+// registry blip clears up within it; past it the image is most likely
+// missing, misnamed or unreachable, which would otherwise fail the node
+// only once every pod of the Job has run out its activeDeadlineSeconds,
+// up to 45 minutes later and without saying why.
+const imagePullGrace = 5 * time.Minute
+
+// imagePullFailure describes the first of pods that has been unable to
+// pull its image for longer than imagePullGrace, or returns "".
+func imagePullFailure(pods []corev1.Pod, now time.Time) string {
+	for _, pod := range pods {
+		if pod.DeletionTimestamp != nil || pod.Status.StartTime == nil ||
+			now.Sub(pod.Status.StartTime.Time) < imagePullGrace {
+			continue
+		}
+		for _, cs := range pod.Status.ContainerStatuses {
+			w := cs.State.Waiting
+			if w == nil {
+				continue
+			}
+			switch w.Reason {
+			case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
+				return fmt.Sprintf("executor image %s could not be pulled for over %s (%s: %s)",
+					cs.Image, imagePullGrace, w.Reason, w.Message)
+			}
+		}
+	}
+	return ""
+}
+
+// strandedByNodeRestart reports whether pod can no longer run because its
+// node restarted under it: either the kubelet has recorded its container as
+// lost (see containerLost), or the pod started before node last became
 // Ready, still has no running or finished container, and has stayed that
-// way for strandedPodGrace since the node came back.
+// way for strandedPodGrace since the node came back. A reboot quick enough
+// that the node never went NotReady leaves only the first sign.
 func strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now time.Time) bool {
-	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodPending || pod.Status.StartTime == nil {
+	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if containerLost(pod) {
+		return true
+	}
+	if pod.Status.Phase != corev1.PodPending || pod.Status.StartTime == nil {
 		return false
 	}
 	for _, cs := range pod.Status.ContainerStatuses {
@@ -549,6 +662,19 @@ func strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now time.Time) bo
 		return false
 	}
 	return now.Sub(readySince) > strandedPodGrace
+}
+
+// containerLost reports whether the kubelet has recorded pod's container as
+// lost, which it does when the container disappeared from under it, as
+// after a node reboot. A restartPolicy Never pod never runs that container
+// again, so the pod would otherwise sit until activeDeadlineSeconds.
+func containerLost(pod *corev1.Pod) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if t := cs.State.Terminated; t != nil && t.Reason == "ContainerStatusUnknown" {
+			return true
+		}
+	}
+	return false
 }
 
 // jobFailureDetail returns the line of a failed Job's output that best

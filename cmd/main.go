@@ -17,20 +17,27 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
+	"io"
+	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -84,6 +91,28 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics server")
+	// Upgrading a control-plane node restarts its local etcd, and that
+	// node's API server hangs requests until its etcd is back. The shared
+	// HTTP/2 connection stays on one API server, so when it lands on that
+	// node every lease renewal hangs, whatever the deadline, and the leader
+	// exits. Renewing over HTTP/1.1 with a short request timeout lets a
+	// retry reach another API server, which is what keeps the leader alive;
+	// longer timings alone only delay the exit.
+	var leaseDuration, renewDeadline, retryPeriod, leaderElectionRequestTimeout time.Duration
+	var leaderElectionHTTP1 bool
+	flag.DurationVar(&leaseDuration, "leader-elect-lease-duration", 15*time.Second,
+		"How long a standby waits after the leader's last renewal before taking over.")
+	flag.DurationVar(&renewDeadline, "leader-elect-renew-deadline", 10*time.Second,
+		"How long the leader keeps retrying a renewal before it gives up leadership and exits. "+
+			"Must be shorter than the lease duration.")
+	flag.DurationVar(&retryPeriod, "leader-elect-retry-period", 2*time.Second,
+		"How long to wait between attempts to acquire or renew the lease.")
+	flag.BoolVar(&leaderElectionHTTP1, "leader-elect-http1", true,
+		"Renew the lease over its own HTTP/1.1 connection with a short request timeout. A renewal that "+
+			"hangs on one API server then closes its connection, and the retry opens a new one that can "+
+			"reach another; over the shared HTTP/2 connection every retry returns to the same API server.")
+	flag.DurationVar(&leaderElectionRequestTimeout, "leader-elect-request-timeout", 3*time.Second,
+		"Timeout of each lease request when --leader-elect-http1 is set.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -142,12 +171,29 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restConfig := ctrl.GetConfigOrDie()
+	var leaderElectionConfig *rest.Config
+	if leaderElectionHTTP1 {
+		leaderElectionConfig = rest.CopyConfig(restConfig)
+		leaderElectionConfig.NextProtos = []string{"http/1.1"}
+		// controller-runtime overwrites Timeout with half the renew
+		// deadline, so a hung request would still use up half the window.
+		// The transport enforces the shorter limit instead.
+		leaderElectionConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+			return requestTimeout{next: rt, timeout: leaderElectionRequestTimeout, log: ctrl.Log.WithName("leader-election")}
+		})
+	}
+
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "e6f48364.k8s-upgrade-operator",
+		LeaderElectionConfig:   leaderElectionConfig,
+		LeaseDuration:          &leaseDuration,
+		RenewDeadline:          &renewDeadline,
+		RetryPeriod:            &retryPeriod,
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -169,6 +215,19 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "Failed to create discovery client")
 		os.Exit(1)
+	}
+
+	// Setting up the controllers needs API discovery, so a start while no
+	// API server answers fails at once and exits. That happens in a real
+	// outage: the leader exits when it cannot renew its lease, and its
+	// restarts then exit within a second, each doubling the kubelet's
+	// restart backoff up to 5 minutes, which delays the operator's return
+	// long after the API is back. Waiting here keeps those restarts few.
+	probeConfig := rest.CopyConfig(mgr.GetConfig())
+	probeConfig.Timeout = 5 * time.Second
+	if probe, err := discovery.NewDiscoveryClientForConfig(probeConfig); err == nil {
+		waitForAPIServer(func() error { _, err := probe.ServerVersion(); return err },
+			apiServerWait, 2*time.Second)
 	}
 
 	operatorNamespace := os.Getenv("POD_NAMESPACE")
@@ -237,4 +296,69 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// requestTimeout bounds each request sent through next. Over HTTP/1.1 a
+// request cut off mid-flight also closes its connection, so the next
+// attempt dials again instead of waiting on the same API server.
+// apiServerWait bounds the wait for an API server at startup. It stays
+// inside the liveness probe's budget (config/manager/manager.yaml: 15s
+// initial delay plus three failures 20s apart), since no probe is served
+// before the manager starts.
+const apiServerWait = 45 * time.Second
+
+// waitForAPIServer calls ping every interval until it succeeds or timeout
+// passes, logging once while it waits. Startup then goes ahead either way:
+// past the timeout it fails as before and the kubelet restarts it.
+func waitForAPIServer(ping func() error, timeout, interval time.Duration) {
+	deadline := time.Now().Add(timeout)
+	err := ping()
+	if err == nil {
+		return
+	}
+	setupLog.Info("Waiting for the API server before starting controllers", "error", err.Error(), "upTo", timeout)
+	for time.Now().Before(deadline) {
+		time.Sleep(interval)
+		if err = ping(); err == nil {
+			setupLog.Info("API server answered")
+			return
+		}
+	}
+	setupLog.Info("API server still not answering; starting anyway", "error", err.Error())
+}
+
+type requestTimeout struct {
+	next    http.RoundTripper
+	timeout time.Duration
+	log     logr.Logger
+}
+
+func (t requestTimeout) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithTimeout(req.Context(), t.timeout)
+	resp, err := t.next.RoundTrip(req.WithContext(ctx))
+	if err != nil {
+		// client-go logs a failed optimistic renewal only at verbosity 2
+		// and then recovers on its slow path, so without this line an API
+		// server that stopped answering leaves no trace in the logs.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && req.Context().Err() == nil {
+			t.log.Info("Leader election request timed out, retrying on a new connection",
+				"method", req.Method, "path", req.URL.Path, "timeout", t.timeout)
+		}
+		cancel()
+		return nil, err
+	}
+	// The body is still being read after RoundTrip returns, so the
+	// deadline is released only once it is closed.
+	resp.Body = cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
+}
+
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error {
+	defer c.cancel()
+	return c.ReadCloser.Close()
 }

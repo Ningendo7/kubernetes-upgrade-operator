@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -40,6 +42,9 @@ const (
 	// is left for a later pass, which gives its group a one-minor waypoint
 	// (see upgrade.NextGroupTarget).
 	progressDeferred = "Deferred"
+	// progressAwaitingComponents: a control-plane node that joined during
+	// the kubelet stage, waiting for a components stage of its own.
+	progressAwaitingComponents = "AwaitingComponents"
 )
 
 // newNodeProgress builds the progress entry for one node, deciding up front
@@ -121,8 +126,13 @@ func tracksMembership(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
 //     uncordoned (if it still exists) so it is not left unschedulable.
 //     Under Replace, deleting the node is how the upgrade happens, so an
 //     in-flight entry is kept for PollBatch to see the deletion.
-//   - An in-flight node that no longer exists is dropped too, even before
+//   - An unfinished node that no longer exists is dropped too, even before
 //     spec.nodes catches up, so its batch does not error on it forever.
+//   - A control-plane node that joins once the components stage is over
+//     would otherwise only get its kubelet upgraded, leaving its API
+//     server, controller-manager and scheduler behind. It is marked
+//     AwaitingComponents so the group runs a components stage for it (see
+//     reopenForComponents).
 func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (bool, error) {
 	log := logf.FromContext(ctx)
 	inSpec := make(map[string]bool, len(ng.Spec.Nodes))
@@ -141,7 +151,7 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 		}
 
 		exists := true
-		if inFlight || !inSpec[np.Name] {
+		if np.CompletedAt == nil || !inSpec[np.Name] {
 			var node corev1.Node
 			err := r.Get(ctx, client.ObjectKey{Name: np.Name}, &node)
 			switch {
@@ -163,8 +173,12 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 				return false, fmt.Errorf("uncordoning node %q that left the group: %w", np.Name, err)
 			}
 		}
+		how := "left the group"
+		if !exists {
+			how = "was deleted"
+		}
 		r.event(ng, corev1.EventTypeNormal, "NodeLeftGroup", "SyncMembership",
-			"Node %s left the group during the upgrade and was dropped from it", np.Name)
+			"Node %s %s during the upgrade and was dropped from it", np.Name, how)
 	}
 
 	tracked := make(map[string]bool, len(kept))
@@ -186,6 +200,9 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 		np, err := newNodeProgress(&node, ng.Spec.TargetVersion, now)
 		if err != nil {
 			return false, err
+		}
+		if np.CompletedAt == nil && ng.Status.Stage == upgradev1alpha1.StageKubelet {
+			np.Phase = progressAwaitingComponents
 		}
 		changed = true
 		log.Info("Node joined the group during the upgrade", "node", name,
@@ -222,6 +239,8 @@ func dispositionOf(np upgradev1alpha1.NodeProgress) string {
 		return "already at the target version, nothing to do"
 	case progressDeferred:
 		return "more than one minor behind the target, deferred to a waypoint pass"
+	case progressAwaitingComponents:
+		return "queued for upgrade, control-plane components first, then the kubelet"
 	default:
 		return "queued for upgrade"
 	}
@@ -237,6 +256,9 @@ func (r *NodeGroupUpgradeReconciler) controlPlaneBehind(ctx context.Context, tar
 	if err != nil {
 		return "", err
 	}
+	// A stable order keeps the reason, and so the status, from flapping
+	// between nodes when more than one is behind.
+	slices.SortFunc(cpNodes, func(a, b corev1.Node) int { return strings.Compare(a.Name, b.Name) })
 	for i := range cpNodes {
 		v := cpNodes[i].Status.NodeInfo.KubeletVersion
 		if v == "" {
@@ -252,4 +274,93 @@ func (r *NodeGroupUpgradeReconciler) controlPlaneBehind(ctx context.Context, tar
 		}
 	}
 	return "", nil
+}
+
+// observeSpec brings the progress list in line with the group's current
+// membership and records the spec generation it has now acted on. The
+// parent trusts a Complete phase only once that generation matches (see
+// childComplete): right after it adds a node to spec.nodes the phase is
+// still the old one. It reports whether status changed.
+func (r *NodeGroupUpgradeReconciler) observeSpec(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (bool, error) {
+	if !tracksMembership(ng) {
+		return false, nil
+	}
+	changed, err := r.syncMembership(ctx, ng)
+	if err != nil {
+		return false, err
+	}
+	if ng.Status.ObservedGeneration != ng.Generation {
+		ng.Status.ObservedGeneration = ng.Generation
+		changed = true
+	}
+	return changed, nil
+}
+
+// reopenForComponents goes back to a components stage, between batches,
+// for control-plane nodes that joined during the kubelet stage. A joined
+// node's old API server sits behind the load balancer with the others, so
+// every further kubelet upgraded before it catches up could reach an API
+// server older than itself; its components go first. Every other node has
+// already run the components stage, so it is marked done for this one and
+// only the joined nodes run it. The kubelet stage that follows covers
+// everyone again, passing over nodes already at the target without
+// draining them (see pickNextBatch). It reports whether it changed the
+// stage.
+func reopenForComponents(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
+	if ng.Status.Stage != upgradev1alpha1.StageKubelet ||
+		!slices.ContainsFunc(ng.Status.NodeProgress, func(np upgradev1alpha1.NodeProgress) bool {
+			return np.Phase == progressAwaitingComponents && np.StartedAt == nil
+		}) {
+		return false
+	}
+	now := metav1.Now()
+	for i := range ng.Status.NodeProgress {
+		np := &ng.Status.NodeProgress[i]
+		switch {
+		case np.Phase == progressAwaitingComponents:
+			np.Phase = ""
+		case np.CompletedAt == nil:
+			np.Phase = progressReady
+			np.StartedAt, np.CompletedAt = &now, &now
+		}
+	}
+	ng.Status.Stage = upgradev1alpha1.StageControlPlaneComponents
+	return true
+}
+
+// waitForControlPlane holds a worker group's next batch while a
+// control-plane node is behind the group's target, which happens when one
+// joins or is restored at an older version after its own group finished.
+// It applies only when this upgrade has a control-plane group of its own:
+// a control plane left out by scope or a skip override is not this
+// upgrade's to bring along, and holding workers for it would never end.
+// It reports whether the batch must wait, and whether status changed.
+func (r *NodeGroupUpgradeReconciler) waitForControlPlane(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (wait, changed bool, err error) {
+	if ng.Spec.Role != upgradev1alpha1.RoleWorker {
+		return false, false, nil
+	}
+	reason := ""
+	if parent := ng.Labels[parentLabelKey]; parent != "" {
+		var siblings upgradev1alpha1.NodeGroupUpgradeList
+		if err := r.List(ctx, &siblings, client.InNamespace(ng.Namespace),
+			client.MatchingLabels{parentLabelKey: parent}); err != nil {
+			return false, false, fmt.Errorf("listing sibling NodeGroupUpgrades: %w", err)
+		}
+		if slices.ContainsFunc(siblings.Items, func(s upgradev1alpha1.NodeGroupUpgrade) bool {
+			return s.Spec.Role == upgradev1alpha1.RoleControlPlane
+		}) {
+			if reason, err = r.controlPlaneBehind(ctx, ng.Spec.TargetVersion); err != nil {
+				return false, false, err
+			}
+		}
+	}
+	if reason == "" {
+		return false, clearStatusMarker(&ng.Status.Conditions, &ng.Status.Message, waitingForControlPlaneConditionType), nil
+	}
+	changed = setStatusMarker(&ng.Status.Conditions, &ng.Status.Message,
+		waitingForControlPlaneConditionType, "ControlPlaneBehind", reason)
+	if changed {
+		logf.FromContext(ctx).Info("Holding next worker batch for the control plane", "reason", reason)
+	}
+	return true, changed, nil
 }

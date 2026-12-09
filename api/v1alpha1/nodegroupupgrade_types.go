@@ -186,7 +186,9 @@ type DrainPolicy struct {
 	// PodDisruptionBudget, before force decides what happens next.
 	// +optional
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
-	// force force-evicts pods after timeoutSeconds instead of pausing.
+	// force deletes the pods still blocking a drain after timeoutSeconds.
+	// Without it the drain keeps retrying, reported by a DrainStuck
+	// condition.
 	// +optional
 	Force bool `json:"force,omitempty"`
 	// gracePeriodSeconds overrides each evicted pod's termination grace period.

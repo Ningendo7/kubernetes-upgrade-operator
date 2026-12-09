@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -377,5 +378,152 @@ func TestPrechecks_RecordsPreflightAndPhaseEvents(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("events =\n  %q\nwant\n  %q", got, want)
+	}
+}
+
+// TestReconcile_QueuedUpgradeShowsWhatItWaitsFor: an upgrade blocked by
+// another one holding the lease shows as Pending with a Waiting condition
+// and message naming the active upgrade, and records one event. Once the
+// lease is free the marker and its message go away.
+func TestReconcile_QueuedUpgradeShowsWhatItWaitsFor(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = coordinationv1.AddToScheme(scheme)
+	_ = upgradev1alpha1.AddToScheme(scheme)
+	holder := "default/active"
+	now := metav1.NowMicro()
+	lease := &coordinationv1.Lease{
+		Name: upgradeLeaseName, Namespace: "operator-ns",
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &now},
+	}
+	queued := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "queued", Namespace: "default",
+		Finalizers: []string{kubernetesUpgradeFinalizer},
+		Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(lease, queued).
+		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
+		Build()
+	recorder := events.NewFakeRecorder(10)
+	r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns", Recorder: recorder}
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(queued)}
+	get := func() upgradev1alpha1.KubernetesUpgrade {
+		t.Helper()
+		var ku upgradev1alpha1.KubernetesUpgrade
+		if err := c.Get(ctx, req.NamespacedName, &ku); err != nil {
+			t.Fatal(err)
+		}
+		return ku
+	}
+
+	for range 2 {
+		if _, err := r.reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+	ku := get()
+	cond := meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType)
+	if ku.Status.Phase != upgradev1alpha1.PhasePending || cond == nil || cond.Status != metav1.ConditionTrue ||
+		!strings.Contains(ku.Status.Message, holder) {
+		t.Fatalf("queued upgrade: phase=%q waiting=%+v message=%q; want Pending, Waiting=True and a message naming %s",
+			ku.Status.Phase, cond, ku.Status.Message, holder)
+	}
+	if got := drainEvents(recorder); len(got) != 1 || !strings.HasPrefix(got[0], "Normal Waiting Waiting for default/active") {
+		t.Errorf("events = %q, want one Waiting event naming the active upgrade", got)
+	}
+
+	if err := r.releaseLease(ctx, holder); err != nil {
+		t.Fatal(err)
+	}
+	// What the pass does after taking the lease is not under test here;
+	// the marker is cleared before it starts.
+	_, _ = r.reconcile(ctx, req)
+	ku = get()
+	if meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType) != nil || strings.Contains(ku.Status.Message, holder) {
+		t.Errorf("after the lease was freed: conditions=%+v message=%q; want the Waiting marker and its message gone",
+			ku.Status.Conditions, ku.Status.Message)
+	}
+}
+
+// TestReconcile_QueuedUpgradeWaitsForAStoppedOne: with the lease free, an
+// upgrade still does not start while another one has stopped partway
+// (failed, or paused by a user mid-upgrade), since whatever stopped that
+// one may stop this one too. Its status names the stopped upgrade and how
+// to proceed, and deleting the stopped upgrade lets it start.
+func TestReconcile_QueuedUpgradeWaitsForAStoppedOne(t *testing.T) {
+	cases := []struct {
+		name    string
+		stopped *upgradev1alpha1.KubernetesUpgrade
+		want    string
+	}{
+		{"failed", &upgradev1alpha1.KubernetesUpgrade{
+			Name: "earlier", Namespace: "default",
+			Spec:   upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+			Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseFailed},
+		}, "default/earlier failed"},
+		{"paused mid-upgrade", &upgradev1alpha1.KubernetesUpgrade{
+			Name: "earlier", Namespace: "default",
+			Spec:   upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14", Paused: true},
+			Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseWorkersUpgrade},
+		}, "default/earlier was paused mid-upgrade"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			_ = corev1.AddToScheme(scheme)
+			_ = coordinationv1.AddToScheme(scheme)
+			_ = upgradev1alpha1.AddToScheme(scheme)
+			queued := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "queued", Namespace: "default",
+				Finalizers: []string{kubernetesUpgradeFinalizer},
+				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tc.stopped, queued).
+				WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
+				Build()
+			recorder := events.NewFakeRecorder(10)
+			r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns", Recorder: recorder}
+			ctx := context.Background()
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(queued)}
+			get := func() upgradev1alpha1.KubernetesUpgrade {
+				t.Helper()
+				var ku upgradev1alpha1.KubernetesUpgrade
+				if err := c.Get(ctx, req.NamespacedName, &ku); err != nil {
+					t.Fatal(err)
+				}
+				return ku
+			}
+
+			for range 2 {
+				if _, err := r.reconcile(ctx, req); err != nil {
+					t.Fatalf("reconcile: %v", err)
+				}
+			}
+			ku := get()
+			if ku.Status.Phase != upgradev1alpha1.PhasePending ||
+				!meta.IsStatusConditionTrue(ku.Status.Conditions, waitingConditionType) ||
+				!strings.Contains(ku.Status.Message, tc.want) || !strings.Contains(ku.Status.Message, "delete it") {
+				t.Fatalf("queued upgrade: phase=%q conditions=%+v message=%q; want Pending and Waiting naming %q",
+					ku.Status.Phase, ku.Status.Conditions, ku.Status.Message, tc.want)
+			}
+			var lease coordinationv1.Lease
+			if err := c.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}, &lease); err == nil {
+				t.Errorf("queued upgrade took the lease (holder %v) while %s", lease.Spec.HolderIdentity, tc.want)
+			}
+			if got := drainEvents(recorder); len(got) != 1 || !strings.Contains(got[0], tc.want) {
+				t.Errorf("events = %q, want one Waiting event naming %q", got, tc.want)
+			}
+
+			if err := c.Delete(ctx, tc.stopped); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = r.reconcile(ctx, req)
+			if ku := get(); meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType) != nil {
+				t.Errorf("after the stopped upgrade was deleted: conditions=%+v; want the queued one started", ku.Status.Conditions)
+			}
+		})
 	}
 }

@@ -67,8 +67,10 @@ spec:
                       when false, such pods block the drain.
                     type: boolean
                   force:
-                    description: force force-evicts pods after timeoutSeconds instead
-                      of pausing.
+                    description: |-
+                      force deletes the pods still blocking a drain after timeoutSeconds.
+                      Without it the drain keeps retrying, reported by a DrainStuck
+                      condition.
                     type: boolean
                   gracePeriodSeconds:
                     description: gracePeriodSeconds overrides each evicted pod's termination

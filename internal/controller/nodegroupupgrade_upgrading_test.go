@@ -630,6 +630,60 @@ func TestUpgrading_NodeDownMidUpgradeTimesOut(t *testing.T) {
 	}
 }
 
+// TestUpgrading_NodeDeletedMidUpgradeIsDropped: a node deleted while its
+// upgrade runs is dropped from the batch, so the rest of the group finishes
+// instead of failing to read the node on every pass. A node that comes back
+// under the same name is taken up again.
+func TestUpgrading_NodeDeletedMidUpgradeIsDropped(t *testing.T) {
+	ctx := context.Background()
+	ng := pendingBatchGroup("w2")
+	ng.Spec.Strategy = upgradev1alpha1.StrategyInPlace
+	ng.Spec.Nodes = []string{"w1", "w2"}
+	ng.Status.NodeProgress[0].Phase = progressUpgrading
+	done := metav1.Now()
+	ng.Status.NodeProgress = append([]upgradev1alpha1.NodeProgress{{
+		Name: "w1", Phase: progressReady, ToVersion: "v1.31.0", StartedAt: &done, CompletedAt: &done,
+	}}, ng.Status.NodeProgress...)
+	recorder := events.NewFakeRecorder(20)
+	r := newTimeoutTestReconciler(t, &inProgressAdapter{recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm}},
+		ng, readyNode("w1", "v1.31.0"))
+	r.Recorder = recorder
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	reconcile := func(passes int) *upgradev1alpha1.NodeGroupUpgrade {
+		t.Helper()
+		for i := range passes {
+			if _, err := r.Reconcile(ctx, req); err != nil {
+				t.Fatalf("pass %d: %v", i, err)
+			}
+		}
+		var got upgradev1alpha1.NodeGroupUpgrade
+		if err := r.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		return &got
+	}
+
+	got := reconcile(5)
+	if got.Status.Phase != upgradev1alpha1.NGComplete || len(got.Status.NodeProgress) != 1 || got.Status.NodeProgress[0].Name != "w1" {
+		t.Fatalf("phase %q progress %+v, want Complete with only w1 left", got.Status.Phase, got.Status.NodeProgress)
+	}
+	if ev := drainEvents(recorder); !slices.ContainsFunc(ev, func(e string) bool {
+		return strings.Contains(e, "Node w2 was deleted during the upgrade")
+	}) {
+		t.Errorf("events = %q, want one saying w2 was deleted", ev)
+	}
+
+	if err := r.Create(ctx, readyNode("w2", "v1.30.14")); err != nil {
+		t.Fatal(err)
+	}
+	got = reconcile(1)
+	idx := findNodeProgress(got.Status.NodeProgress, "w2")
+	if got.Status.Phase != upgradev1alpha1.NGDraining || idx == -1 || got.Status.NodeProgress[idx].CompletedAt != nil {
+		t.Fatalf("after w2 came back: phase %q progress %+v, want the group reopened with w2 queued",
+			got.Status.Phase, got.Status.NodeProgress)
+	}
+}
+
 // drainEvents returns every event the fake recorder has buffered.
 func drainEvents(recorder *events.FakeRecorder) []string {
 	var got []string

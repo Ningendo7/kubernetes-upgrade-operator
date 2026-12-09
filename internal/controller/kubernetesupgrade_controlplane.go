@@ -33,6 +33,10 @@ import (
 func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	if _, err := r.refreshMembership(ctx, ku); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	var child upgradev1alpha1.NodeGroupUpgrade
 	key := client.ObjectKey{
 		Namespace: ku.Namespace,
@@ -60,11 +64,13 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 		Version:       ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion,
 	}
 
-	switch child.Status.Phase {
-	case upgradev1alpha1.NGComplete:
+	mirrorDrainStuck(ku, &child)
+
+	switch {
+	case childComplete(&child):
 		setKUPhase(ku, upgradev1alpha1.PhaseWorkersUpgrade)
 		return ctrl.Result{}, r.updateStatus(ctx, ku)
-	case upgradev1alpha1.NGFailed:
+	case child.Status.Phase == upgradev1alpha1.NGFailed:
 		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 		ku.Status.Message = fmt.Sprintf("control-plane upgrade failed: %s", child.Status.Message)
 		return ctrl.Result{}, r.updateStatus(ctx, ku)

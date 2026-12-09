@@ -23,6 +23,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -58,7 +59,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		APIReader:     r.APIReader,
 	}
 
-	batch, err := r.activeBatchNodes(ctx, active)
+	batch, err := r.activeBatchNodes(ctx, ng, active)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -292,11 +293,22 @@ func needsBegin(progress []upgradev1alpha1.NodeProgress, active []string) bool {
 	return false
 }
 
-func (r *NodeGroupUpgradeReconciler) activeBatchNodes(ctx context.Context, names []string) ([]corev1.Node, error) {
+// activeBatchNodes reads the batch's nodes. Under Replace, deleting the node
+// is the upgrade, so a node that is gone is passed on by name alone for
+// PollBatch to report as replaced; otherwise syncMembership drops a deleted
+// node before this runs, and NotFound here is a race that the next pass
+// resolves.
+func (r *NodeGroupUpgradeReconciler) activeBatchNodes(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
+	names []string) ([]corev1.Node, error) {
+	replace := ng.Spec.Strategy == upgradev1alpha1.StrategyReplace
 	nodes := make([]corev1.Node, 0, len(names))
 	for _, name := range names {
 		var node corev1.Node
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+			if replace && apierrors.IsNotFound(err) {
+				nodes = append(nodes, corev1.Node{Name: name})
+				continue
+			}
 			return nil, fmt.Errorf("getting node %q: %w", name, err)
 		}
 		nodes = append(nodes, node)

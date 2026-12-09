@@ -69,6 +69,15 @@ type KubernetesUpgradeReconciler struct {
 
 const (
 	pausedConditionType = "Paused"
+	// waitingConditionType is True while the upgrade is queued behind
+	// another one holding the mutual-exclusion lease.
+	waitingConditionType = "Waiting"
+	// drainStuckConditionType is True while draining a node has been
+	// blocked past the drain timeout, on the group and on its upgrade.
+	drainStuckConditionType = "DrainStuck"
+	// waitingForControlPlaneConditionType is set on a worker group while
+	// its next batch waits for a control-plane node to catch up.
+	waitingForControlPlaneConditionType = "WaitingForControlPlane"
 
 	// kubernetesUpgradeFinalizer ensures Reconcile gets one last chance to
 	// release the mutual-exclusion lease before a KubernetesUpgrade is
@@ -183,6 +192,19 @@ func (r *KubernetesUpgradeReconciler) recordTransitions(
 	previous upgradev1alpha1.KubernetesUpgradeStatus,
 ) {
 	target := hopTarget(ku)
+	if cond := meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType); cond != nil &&
+		cond.Status == metav1.ConditionTrue {
+		// Again whenever the reason changes, such as from queued behind a
+		// running upgrade to held back by one that failed.
+		was := meta.FindStatusCondition(previous.Conditions, waitingConditionType)
+		if was == nil || was.Status != metav1.ConditionTrue || was.Reason != cond.Reason {
+			r.event(ku, corev1.EventTypeNormal, "Waiting", "Upgrade", "%s", cond.Message)
+		}
+	}
+	if becameTrue(ku.Status.Conditions, previous.Conditions, drainStuckConditionType) {
+		cond := meta.FindStatusCondition(ku.Status.Conditions, drainStuckConditionType)
+		r.event(ku, corev1.EventTypeWarning, "DrainBlocked", "Drain", "%s", cond.Message)
+	}
 	if preflightPassed(ku.Status) && !preflightPassed(previous) {
 		cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType)
 		r.event(ku, corev1.EventTypeNormal, "PreflightPassed", "Preflight",
@@ -306,17 +328,10 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 		// An active phase; handled below once the lease is held.
 	}
 
-	// Every other phase represents an actively-running upgrade: hold (and
-	// continuously renew) the mutual-exclusion lease for the whole
-	// duration, not just during Prechecks - otherwise an upgrade running
-	// longer than leaseDuration looks abandoned to any other
-	// KubernetesUpgrade checking it, even while still legitimately active.
-	acquired, err := r.acquireLease(ctx, holderID)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("acquiring upgrade lease: %w", err)
-	}
-	if !acquired {
-		log.Info("another KubernetesUpgrade is already active, waiting")
+	if wait, err := r.mustWait(ctx, &ku, holderID); err != nil || wait {
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 
@@ -337,6 +352,169 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 		log.Info("unknown phase, taking no action", "phase", ku.Status.Phase)
 		return ctrl.Result{}, nil
 	}
+}
+
+// mustWait decides whether ku may run this pass, and keeps its Waiting
+// marker in step: it waits while another upgrade that stopped partway is
+// still present (only before it starts; see stoppedUpgrade), and while
+// another upgrade holds the mutual-exclusion lease. Every active phase
+// holds and renews the lease for the whole upgrade, not only during
+// Prechecks, so an upgrade running longer than leaseDuration never looks
+// abandoned to another one checking it.
+func (r *KubernetesUpgradeReconciler) mustWait(
+	ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade,
+	holderID string,
+) (bool, error) {
+	log := logf.FromContext(ctx)
+	wait := func(reason, msg string) (bool, error) {
+		if setWaitingCondition(ku, reason, msg) {
+			if err := r.updateStatus(ctx, ku); err != nil {
+				return true, err
+			}
+		}
+		return true, nil
+	}
+
+	if notStarted(ku) {
+		blocker, why, err := r.stoppedUpgrade(ctx, ku)
+		if err != nil {
+			return true, fmt.Errorf("checking for stopped upgrades: %w", err)
+		}
+		if blocker != "" {
+			log.Info("Waiting for a stopped KubernetesUpgrade to be dealt with", "stopped", blocker, "state", why)
+			return wait("PreviousUpgradeStopped",
+				fmt.Sprintf("Waiting: %s %s. Find out why and delete it to let this upgrade start", blocker, why))
+		}
+	}
+
+	acquired, err := r.acquireLease(ctx, holderID)
+	if err != nil {
+		return true, fmt.Errorf("acquiring upgrade lease: %w", err)
+	}
+	if !acquired {
+		holder := r.leaseHolder(ctx)
+		if holder == "" {
+			holder = "another KubernetesUpgrade"
+		}
+		log.Info("Waiting for another KubernetesUpgrade to finish", "active", holder)
+		return wait("AnotherUpgradeActive",
+			fmt.Sprintf("Waiting for %s to finish: only one KubernetesUpgrade runs at a time", holder))
+	}
+	if clearWaitingCondition(ku) {
+		if err := r.updateStatus(ctx, ku); err != nil {
+			return true, err
+		}
+	}
+	return false, nil
+}
+
+// setWaitingCondition marks an upgrade that cannot start or continue yet,
+// with reason and msg saying why, so kubectl shows why nothing is
+// happening. A queued upgrade that has not started shows as Pending.
+// Returns whether anything changed.
+func setWaitingCondition(ku *upgradev1alpha1.KubernetesUpgrade, reason, msg string) bool {
+	changed := setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType, reason, msg)
+	if ku.Status.Phase == "" {
+		ku.Status.Phase = upgradev1alpha1.PhasePending
+		changed = true
+	}
+	return changed
+}
+
+// notStarted reports whether ku has not yet begun its upgrade.
+func notStarted(ku *upgradev1alpha1.KubernetesUpgrade) bool {
+	return ku.Status.Phase == "" || ku.Status.Phase == upgradev1alpha1.PhasePending
+}
+
+// stoppedUpgrade names another KubernetesUpgrade that stopped partway and
+// is still present, with how it stopped: it failed, the operator paused it
+// for a human, or a user paused it mid-upgrade. An upgrade that has not
+// started waits while one exists: whatever stopped it may stop this one
+// too, and a paused one has released, or will let go of, the lease without
+// finishing. Deleting it is the acknowledgement that lets this one start.
+func (r *KubernetesUpgradeReconciler) stoppedUpgrade(
+	ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade,
+) (string, string, error) {
+	var all upgradev1alpha1.KubernetesUpgradeList
+	if err := r.List(ctx, &all); err != nil {
+		return "", "", err
+	}
+	for i := range all.Items {
+		other := &all.Items[i]
+		if (other.Namespace == ku.Namespace && other.Name == ku.Name) || !other.DeletionTimestamp.IsZero() {
+			continue
+		}
+		name := other.Namespace + "/" + other.Name
+		switch {
+		case other.Status.Phase == upgradev1alpha1.PhaseFailed:
+			return name, "failed", nil
+		case other.Status.Phase == upgradev1alpha1.PhasePaused:
+			return name, "is paused", nil
+		case other.Spec.Paused && !notStarted(other) && other.Status.Phase != upgradev1alpha1.PhaseComplete:
+			return name, "was paused mid-upgrade", nil
+		}
+	}
+	return "", "", nil
+}
+
+// clearWaitingCondition removes the waiting marker once the upgrade holds
+// the lease.
+func clearWaitingCondition(ku *upgradev1alpha1.KubernetesUpgrade) bool {
+	return clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType)
+}
+
+// mirrorDrainStuck copies a blocked drain from one of children onto the
+// upgrade, so the KubernetesUpgrade itself says why it is not moving
+// rather than only its NodeGroupUpgrade, and removes it once no child is
+// blocked. Returns whether anything changed.
+func mirrorDrainStuck(ku *upgradev1alpha1.KubernetesUpgrade, children ...*upgradev1alpha1.NodeGroupUpgrade) bool {
+	for _, child := range children {
+		cond := meta.FindStatusCondition(child.Status.Conditions, drainStuckConditionType)
+		if cond != nil && cond.Status == metav1.ConditionTrue {
+			return setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, drainStuckConditionType, cond.Reason,
+				fmt.Sprintf("Group %q: %s", child.Name, cond.Message))
+		}
+	}
+	return clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, drainStuckConditionType)
+}
+
+// setStatusMarker sets a True condition for a state that holds an upgrade
+// up without changing its phase, and puts the same text in status.message
+// so it shows without reading conditions. Returns whether anything changed.
+func setStatusMarker(conditions *[]metav1.Condition, message *string, condType, reason, msg string) bool {
+	changed := meta.SetStatusCondition(conditions, metav1.Condition{
+		Type:    condType,
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: msg,
+	})
+	if *message != msg {
+		*message = msg
+		changed = true
+	}
+	return changed
+}
+
+// clearStatusMarker removes a condition set by setStatusMarker, and its
+// message unless something has written another one since.
+func clearStatusMarker(conditions *[]metav1.Condition, message *string, condType string) bool {
+	cond := meta.FindStatusCondition(*conditions, condType)
+	if cond == nil {
+		return false
+	}
+	if *message == cond.Message {
+		*message = ""
+	}
+	meta.RemoveStatusCondition(conditions, condType)
+	return true
+}
+
+// becameTrue reports whether condType is True in current but was not in
+// previous.
+func becameTrue(current, previous []metav1.Condition, condType string) bool {
+	return meta.IsStatusConditionTrue(current, condType) && !meta.IsStatusConditionTrue(previous, condType)
 }
 
 // setPausedCondition reflects spec.paused into a status condition without

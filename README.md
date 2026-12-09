@@ -58,6 +58,10 @@ This project is under active development. Current progress:
 - [x] Preflight before any node is touched: on kubeadm, the target `kubeadm`'s own preflight checks run as a dry run on every node below the target, and a node that would refuse the upgrade fails it with the node and kubeadm's reason while every node is still at the old version (see [docs/architecture.md](docs/architecture.md))
 - [x] Events for every stored status transition on both resources, so a clean upgrade is traceable with `kubectl events`, not only a failed one
 - [x] Nodes already at a group's target are never cordoned or drained
+- [x] An upgrade queued behind another shows why it is waiting (`Pending`, a `Waiting` condition naming the active upgrade, and an event), and does not start after an upgrade that failed or was paused mid-way until that one is deleted
+- [x] An executor Job deleted mid-upgrade is recreated once its old pod has stopped, instead of failing the upgrade
+- [x] A drain blocked past its timeout (typically by a PodDisruptionBudget) is reported on the group and on the `KubernetesUpgrade`, naming the blocking pods
+- [x] Leader election survives the control-plane restarts the operator itself causes: the lease is renewed over its own HTTP/1.1 connection, so a renewal stuck on a restarting API server is retried on another (see [docs/architecture.md](docs/architecture.md))
 - [x] envtest integration coverage for both controllers, including a full multi-hop upgrade cycle
 - [x] Kubeadm executor image source (`images/kubeadm-executor/`) — hardened per [SECURITY.md](SECURITY.md)
 - [x] A pinned, version-checksummed table for the kubeadm, kubelet and etcdctl fetches (`pkg/checksums`, see [SECURITY.md](SECURITY.md))
@@ -65,6 +69,6 @@ This project is under active development. Current progress:
 - [ ] `ExecutorImage`/the manager image pinned to a digest rather than a mutable tag (currently `:test`, acceptable for the active testing phase this project is still in, not for a real deployment)
 - [x] End-to-end testing against real multi-control-plane kubeadm clusters (InPlace worker upgrades, control-plane upgrades with real etcd quorum via both the apiserver-proxy and real-`etcdctl` checks, multi-minor-hop upgrades, patch-only upgrades, and failure injection: etcd member loss, operator crashes, node reboots and permanent node loss mid-upgrade; preflight refusals and unpinned targets stopped before any node changed; two upgrades at once, with the active one deleted mid-preflight)
 - [ ] Downgrades: groups are only ever moved to a newer version (`upgrade.NextGroupTarget`), so a `targetVersion` below the cluster's version is refused at discovery and `spec.safety.allowDowngrade` has no effect.
-- [ ] A node that joins a group mid-upgrade (while its `NodeGroupUpgrade` is already past `Pending`) is not picked up until the *next* `KubernetesUpgrade` starts fresh — `NodeProgress` is only (re)seeded from `spec.Nodes` in `reconcilePending`. Not dangerous (the node is simply deferred a cycle, never mishandled), but not immediate either.
+- [x] Nodes joining or leaving mid-upgrade: a joined worker or control-plane node is upgraded in the same run (or left alone if already at the target), a node in a new group gets its own group, and a node deleted mid-batch is dropped so the rest still finish. Workers never move past a control-plane node that joined behind (see [docs/architecture.md](docs/architecture.md))
 - [ ] Observability: custom Prometheus metrics beyond controller-runtime's generic reconcile metrics; Grafana dashboard
 - [x] `make lint` runs clean (also enforced in CI — see `.github/workflows/lint.yml`)
