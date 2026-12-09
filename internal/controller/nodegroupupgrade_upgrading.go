@@ -50,14 +50,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		return ctrl.Result{}, r.updateStatus(ctx, ng)
 	}
 
-	uc := provider.UpgradeContext{
-		Client:        r.Client,
-		Log:           log,
-		Group:         ng,
-		TargetVersion: ng.Spec.TargetVersion,
-		RestConfig:    r.RestConfig,
-		APIReader:     r.APIReader,
-	}
+	uc := r.upgradeContext(ctx, ng)
 
 	batch, err := r.activeBatchNodes(ctx, ng, active)
 	if err != nil {
@@ -72,6 +65,10 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 	}
 
 	if needsBegin(ng.Status.NodeProgress, active) {
+		// The batch passed Precheck before it was cordoned (see
+		// precheckNextBatch), but a drain can take a long time, so health
+		// is checked again right before anything runs on the nodes.
+		//
 		// Precheck gates STARTING a batch only. Once a batch is dispatched
 		// it must not run again: upgrading a control-plane node restarts
 		// etcd and the API server, so Precheck legitimately reports
@@ -79,38 +76,9 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		// polling, launch extra etcdctl Jobs onto the node being upgraded,
 		// and could fail the group while its upgrade is still running on
 		// the host. Post-batch health is Verify's job.
-		//
-		// A Precheck error counts as "not ready" rather than failing the
-		// group outright: the checks talk to API servers and etcd over the
-		// network, and a blip (a load balancer health check flapping, a
-		// leader election) must not end an upgrade. Either way the wait is
-		// bounded by spec.controlPlaneHealthTimeoutSeconds.
-		ready, reason, err := adapter.Precheck(ctx, uc)
-		if errors.Is(err, provider.ErrNotImplemented) {
-			return r.handleAdapterError(ctx, ng, "Precheck", err)
+		if passed, res, err := r.precheckGate(ctx, ng, adapter, uc, active); !passed {
+			return res, err
 		}
-		if err != nil {
-			reason = err.Error()
-		}
-		if err != nil || !ready {
-			limit := controlPlaneHealthTimeout(ng)
-			expired, started, waited := trackWait(ng, limit)
-			if expired {
-				ng.Status.Phase = upgradev1alpha1.NGFailed
-				ng.Status.Message = fmt.Sprintf("precheck still not passing after %s (limit %s), not starting the next batch: %s",
-					waited.Round(time.Second), limit, reason)
-				log.Info("Precheck timed out, failing group", "waited", waited, "reason", reason)
-				return ctrl.Result{}, r.updateStatus(ctx, ng)
-			}
-			log.Info("Adapter precheck not ready, waiting", "reason", reason, "waited", waited.Round(time.Second), "limit", limit)
-			if started {
-				if err := r.updateStatus(ctx, ng); err != nil {
-					return ctrl.Result{}, err
-				}
-			}
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
-		endWait(ng)
 
 		if err := adapter.BeginBatch(ctx, uc, batch); err != nil {
 			return r.handleAdapterError(ctx, ng, "BeginBatch", err)
@@ -209,6 +177,119 @@ func skipNodesAtTarget(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade
 		changed = true
 	}
 	return remaining, changed
+}
+
+func (r *NodeGroupUpgradeReconciler) upgradeContext(ctx context.Context, group *upgradev1alpha1.NodeGroupUpgrade) provider.UpgradeContext {
+	return provider.UpgradeContext{
+		Client:        r.Client,
+		Log:           logf.FromContext(ctx),
+		Group:         group,
+		TargetVersion: group.Spec.TargetVersion,
+		RestConfig:    r.RestConfig,
+		APIReader:     r.APIReader,
+	}
+}
+
+// precheckNextBatch runs the provider's precheck before any node of the
+// next batch is cordoned or drained, so a cluster not healthy enough to
+// upgrade is left as it was, not with drained nodes waiting on it, and a
+// precheck that never passes fails the group with nothing cordoned.
+// Precheck must see the batch as started, since the etcd quorum check asks
+// whether the cluster can lose exactly these nodes, but nothing may be
+// recorded as started until it passes, so it is shown a copy of the group.
+func (r *NodeGroupUpgradeReconciler) precheckNextBatch(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
+	next []string) (passed bool, res ctrl.Result, err error) {
+	adapter, ok := r.adapterFor(ng)
+	if !ok {
+		ng.Status.Phase = upgradev1alpha1.NGFailed
+		ng.Status.Message = fmt.Sprintf("no adapter registered for provider %q", ng.Spec.Provider)
+		return false, ctrl.Result{}, r.updateStatus(ctx, ng)
+	}
+	probe := ng.DeepCopy()
+	now := metav1.Now()
+	for _, name := range next {
+		if idx := findNodeProgress(probe.Status.NodeProgress, name); idx != -1 {
+			probe.Status.NodeProgress[idx].StartedAt = &now
+		}
+	}
+	return r.precheckGate(ctx, ng, adapter, r.upgradeContext(ctx, probe), nil)
+}
+
+// precheckGate runs the provider's precheck and reports whether the batch
+// may start; when it returns false the caller returns res and err. While
+// the precheck does not pass the group waits, up to
+// spec.controlPlaneHealthTimeoutSeconds, and then fails with the reason.
+// A Precheck error counts as not passing rather than failing the group
+// outright: the checks talk to API servers and etcd over the network, and
+// a blip (a load balancer health check flapping, a leader election) must
+// not end an upgrade. On a timeout the nodes in cordoned that this group
+// cordoned are uncordoned, since nothing has run on them yet and a failed
+// group would otherwise leave them unschedulable until it is deleted.
+func (r *NodeGroupUpgradeReconciler) precheckGate(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
+	adapter provider.Adapter, uc provider.UpgradeContext, cordoned []string) (passed bool, res ctrl.Result, err error) {
+	log := logf.FromContext(ctx)
+	ready, reason, err := adapter.Precheck(ctx, uc)
+	if errors.Is(err, provider.ErrNotImplemented) {
+		res, err = r.handleAdapterError(ctx, ng, "Precheck", err)
+		return false, res, err
+	}
+	if err != nil {
+		reason = err.Error()
+	}
+	if err == nil && ready {
+		endWait(ng)
+		return true, ctrl.Result{}, nil
+	}
+
+	limit := controlPlaneHealthTimeout(ng)
+	expired, started, waited := trackWait(ng, limit)
+	if !expired {
+		log.Info("Adapter precheck not ready, waiting", "reason", reason, "waited", waited.Round(time.Second), "limit", limit)
+		if started {
+			if err := r.updateStatus(ctx, ng); err != nil {
+				return false, ctrl.Result{}, err
+			}
+		}
+		return false, ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+
+	released, err := r.releaseCordons(ctx, ng, cordoned)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	ng.Status.Phase = upgradev1alpha1.NGFailed
+	ng.Status.Message = fmt.Sprintf("precheck still not passing after %s (limit %s), not starting the next batch: %s",
+		waited.Round(time.Second), limit, reason)
+	if len(released) > 0 {
+		ng.Status.Message += fmt.Sprintf("; uncordoned %v, which were drained but not upgraded", released)
+	}
+	log.Info("Precheck timed out, failing group", "waited", waited, "reason", reason, "uncordoned", released)
+	return false, ctrl.Result{}, r.updateStatus(ctx, ng)
+}
+
+// releaseCordons uncordons the named nodes that this group cordoned and
+// returns their names. A node someone else cordoned stays cordoned.
+func (r *NodeGroupUpgradeReconciler) releaseCordons(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
+	names []string) ([]string, error) {
+	owner := cordonOwner(ng)
+	var released []string
+	for _, name := range names {
+		var node corev1.Node
+		if err := r.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return released, fmt.Errorf("getting node %q: %w", name, err)
+		}
+		if node.Annotations[k8sutil.CordonedByAnnotation] != owner {
+			continue
+		}
+		if _, err := k8sutil.UncordonNode(ctx, r.Client, &node, owner); err != nil {
+			return released, fmt.Errorf("uncordoning node %q: %w", name, err)
+		}
+		released = append(released, name)
+	}
+	return released, nil
 }
 
 // recordPollResults copies the provider's per-node results into status.

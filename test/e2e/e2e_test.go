@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -475,8 +476,11 @@ spec: {targetVersion: "v1.0.0", paused: true}
 		// target version through the operator's own executor Jobs. It runs
 		// last, and along the way checks what only a real cluster can show:
 		// a PodDisruptionBudget holding a drain without being overridden,
-		// a second upgrade queued behind the first, and the operator
-		// resuming after its pod is replaced mid-upgrade.
+		// a second upgrade queued behind the first, the operator resuming
+		// after its pod is replaced mid-upgrade, and the control plane
+		// upgraded in stages with etcd healthy at the end. It runs against
+		// one control-plane node (make test-e2e) and three (make
+		// test-e2e-ha).
 		It("should upgrade every node in place to the target version", func() {
 			const (
 				upgradeName = "e2e-upgrade"
@@ -549,6 +553,11 @@ spec:
 				_, _ = kubectl("delete", "kubernetesupgrade", upgradeName, queuedName, "-n", "default",
 					"--ignore-not-found", "--timeout=2m")
 			})
+			stopWatch := make(chan struct{})
+			var stopOnce sync.Once
+			stopWatching := func() { stopOnce.Do(func() { close(stopWatch) }) }
+			DeferCleanup(stopWatching)
+			watched := watchControlPlane(target, stopWatch)
 
 			By("checking every node passed preflight before any node changed")
 			Eventually(func(g Gomega) {
@@ -578,13 +587,16 @@ spec: {targetVersion: %q}
 			_, err = kubectl("-n", namespace, "delete", "pod", "-l", "control-plane=controller-manager", "--wait=false")
 			Expect(err).NotTo(HaveOccurred())
 
+			// The worker drains only after the whole control plane is
+			// upgraded, which on three nodes takes about 15 minutes on a
+			// fast machine.
 			By("waiting for the worker's drain to report the PodDisruptionBudget, without evicting through it")
 			Eventually(func(g Gomega) {
 				g.Expect(upgradeField(g, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].status}`)).
 					To(Equal("True"))
 				g.Expect(upgradeField(g, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].message}`)).
 					To(ContainSubstring("web-"))
-			}, 20*time.Minute, 5*time.Second).Should(Succeed())
+			}, 40*time.Minute, 5*time.Second).Should(Succeed())
 			running, err := kubectl("-n", workloadNS, "get", "pods", "-l", "app=web",
 				"--field-selector=status.phase=Running", "-o", "name")
 			Expect(err).NotTo(HaveOccurred())
@@ -612,6 +624,40 @@ spec: {targetVersion: %q}
 			serverVersion, err := kubectl("get", "--raw", "/version")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(serverVersion).To(ContainSubstring(`"gitVersion": "` + target + `"`))
+
+			By("checking the control plane was upgraded in stages, one node out of service at a time")
+			stopWatching()
+			seen := <-watched
+			Expect(seen.violations).To(BeEmpty())
+			Expect(seen.sawComponentsAhead).To(BeTrue(),
+				"never saw every API server at the target while a control-plane kubelet was still below it")
+
+			By("checking every control-plane node runs the target components")
+			cpOut, err := kubectl("get", "nodes", "-l", "node-role.kubernetes.io/control-plane",
+				"-o", "jsonpath={.items[*].metadata.name}")
+			Expect(err).NotTo(HaveOccurred())
+			controlPlane := strings.Fields(cpOut)
+			Expect(controlPlane).NotTo(BeEmpty())
+			for _, component := range []string{"kube-apiserver", "kube-controller-manager", "kube-scheduler"} {
+				images, err := kubectl("-n", "kube-system", "get", "pods", "-l", "component="+component, "-o",
+					`jsonpath={range .items[*]}{.spec.nodeName}={.spec.containers[0].image}{"\n"}{end}`)
+				Expect(err).NotTo(HaveOccurred())
+				lines := utils.GetNonEmptyLines(images)
+				Expect(lines).To(HaveLen(len(controlPlane)), "one %s per control-plane node", component)
+				for _, line := range lines {
+					Expect(line).To(HaveSuffix(":"+target), "%s not at the target: %s", component, line)
+				}
+			}
+
+			By("checking every etcd member is healthy")
+			health, err := kubectl("-n", "kube-system", "exec", "etcd-"+controlPlane[0], "--", "etcdctl",
+				"--endpoints=https://127.0.0.1:2379",
+				"--cacert=/etc/kubernetes/pki/etcd/ca.crt",
+				"--cert=/etc/kubernetes/pki/etcd/healthcheck-client.crt",
+				"--key=/etc/kubernetes/pki/etcd/healthcheck-client.key",
+				"endpoint", "health", "--cluster")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.Count(health, "is healthy")).To(Equal(len(controlPlane)), health)
 
 			By("checking the upgrade cleared its drain condition and recorded its completion")
 			Expect(upgradeField(Default, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].status}`)).
@@ -709,6 +755,115 @@ func upgradeField(g Gomega, name, path string) string {
 	out, err := kubectl("get", "kubernetesupgrade", name, "-n", "default", "-o", "jsonpath="+path)
 	g.Expect(err).NotTo(HaveOccurred())
 	return out
+}
+
+// controlPlaneWatch is what watchControlPlane saw.
+type controlPlaneWatch struct {
+	violations         []string
+	sawComponentsAhead bool
+}
+
+// watchControlPlane samples the control-plane nodes every two seconds until
+// stop is closed, then reports on the returned channel. A staged upgrade
+// promises that no control-plane kubelet runs the target while some API
+// server does not, since a kubelet must never be newer than an API server
+// it can reach, and that at most one control-plane node is out of service
+// at a time, which is what keeps etcd's quorum. It also records whether it
+// saw the moment between the stages, every API server at the target and a
+// kubelet still below it, so that it cannot pass by never looking at the
+// right time. A read that fails is skipped, since API servers restart
+// during the upgrade, and kubectl is run directly so that thousands of
+// samples stay out of the test log.
+func watchControlPlane(target string, stop <-chan struct{}) <-chan controlPlaneWatch {
+	result := make(chan controlPlaneWatch, 1)
+	go func() {
+		defer GinkgoRecover()
+		var w controlPlaneWatch
+		seen := map[string]bool{}
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				result <- w
+				return
+			case <-ticker.C:
+			}
+			nodes, err := quietKubectl("get", "nodes", "-l", "node-role.kubernetes.io/control-plane", "-o",
+				`jsonpath={range .items[*]}{.metadata.name} {.status.nodeInfo.kubeletVersion} {.spec.unschedulable}{"\n"}{end}`)
+			if err != nil {
+				continue
+			}
+			apiservers, err := quietKubectl("-n", "kube-system", "get", "pods", "-l", "component=kube-apiserver", "-o",
+				`jsonpath={range .items[*]}{.spec.nodeName} {.spec.containers[0].image}{"\n"}{end}`)
+			if err != nil {
+				continue
+			}
+
+			var total int
+			var kubeletsAtTarget, kubeletsBelow, cordoned []string
+			for _, line := range utils.GetNonEmptyLines(nodes) {
+				f := strings.Fields(line)
+				if len(f) < 2 {
+					continue
+				}
+				total++
+				if atOrPast(f[1], target) {
+					kubeletsAtTarget = append(kubeletsAtTarget, f[0])
+				} else {
+					kubeletsBelow = append(kubeletsBelow, f[0])
+				}
+				if len(f) > 2 && f[2] == "true" {
+					cordoned = append(cordoned, f[0])
+				}
+			}
+			var apiserversAtTarget, apiserversBelow []string
+			for _, line := range utils.GetNonEmptyLines(apiservers) {
+				f := strings.Fields(line)
+				if len(f) < 2 {
+					continue
+				}
+				if atOrPast(f[1][strings.LastIndex(f[1], ":")+1:], target) {
+					apiserversAtTarget = append(apiserversAtTarget, f[0])
+				} else {
+					apiserversBelow = append(apiserversBelow, f[0])
+				}
+			}
+
+			var found []string
+			if len(kubeletsAtTarget) > 0 && len(apiserversBelow) > 0 {
+				found = append(found, fmt.Sprintf("kubelet on %v at the target while the API server on %v is not",
+					kubeletsAtTarget, apiserversBelow))
+			}
+			if len(cordoned) > 1 {
+				found = append(found, fmt.Sprintf("control-plane nodes %v out of service at once", cordoned))
+			}
+			for _, v := range found {
+				if !seen[v] {
+					seen[v] = true
+					w.violations = append(w.violations, v)
+				}
+			}
+			if len(apiserversAtTarget) == total && len(kubeletsBelow) > 0 {
+				w.sawComponentsAhead = true
+			}
+		}
+	}()
+	return result
+}
+
+// atOrPast reports whether version is at or past target; an unparsable
+// version is not.
+func atOrPast(version, target string) bool {
+	cmp, err := k8sutil.CompareVersions(version, target)
+	return err == nil && cmp >= 0
+}
+
+// quietKubectl runs kubectl without logging the command, with a short
+// request timeout so a restarting API server cannot hang the caller.
+func quietKubectl(args ...string) (string, error) {
+	out, err := exec.Command("kubectl", append([]string{"--request-timeout=5s"}, args...)...).Output()
+	return string(out), err
 }
 
 // e2eTargetVersion is the version the real upgrade moves the cluster to.

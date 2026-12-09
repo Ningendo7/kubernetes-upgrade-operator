@@ -10,8 +10,15 @@ jobs:
   test-e2e:
     permissions:
       contents: read
-    name: Run on Ubuntu
+    name: Run on Ubuntu (${{ matrix.topology }})
     runs-on: ubuntu-latest
+    # One control-plane node (single) and three (ha) take different paths
+    # through the upgrade, for etcd quorum above all; each runs on its own
+    # runner so neither waits on the other.
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [single, ha]
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -47,6 +54,11 @@ jobs:
         run: kind version
 
       - name: Running Test e2e
+        env:
+          TOPOLOGY: ${{ matrix.topology }}
         run: |
           go mod tidy
-          make test-e2e
+          case "${TOPOLOGY}" in
+            ha) make test-e2e-ha ;;
+            *) make test-e2e ;;
+          esac

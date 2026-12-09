@@ -70,6 +70,13 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 			ng.Status.Phase = upgradev1alpha1.NGComplete
 			return ctrl.Result{}, r.updateStatus(ctx, ng)
 		}
+		// The components stage cordons nothing, and Upgrading runs the
+		// precheck before dispatching anyway.
+		if ng.Status.Stage != upgradev1alpha1.StageControlPlaneComponents {
+			if passed, res, err := r.precheckNextBatch(ctx, ng, next); !passed {
+				return res, err
+			}
+		}
 
 		phase := progressDraining
 		if ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents {

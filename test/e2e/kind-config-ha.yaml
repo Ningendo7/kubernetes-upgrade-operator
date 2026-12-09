@@ -1,0 +1,12 @@
+# The highly available e2e cluster (make test-e2e-ha): three control-plane
+# nodes behind kind's load balancer and one worker. Against it the upgrade
+# has to keep etcd's quorum batch by batch, and every API server has to run
+# the target before any control-plane kubelet does, which one control-plane
+# node cannot show. The node image is the same as for kind-config.yaml.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: control-plane
+  - role: control-plane
+  - role: worker

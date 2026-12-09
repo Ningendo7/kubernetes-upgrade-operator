@@ -75,28 +75,35 @@ KIND_CLUSTER ?= kubernetes-upgrade-operator-test-e2e
 KIND_NODE_IMAGE ?= kindest/node:v1.35.1
 E2E_TARGET_VERSION ?= v1.36.7
 KIND_KUBECONFIG ?= $(LOCALBIN)/kind-e2e.kubeconfig
+KIND_CONFIG ?= test/e2e/kind-config.yaml
 
+# The cluster name is matched whole: the HA cluster's name starts with the
+# single-node one's.
 .PHONY: setup-test-e2e
 setup-test-e2e: $(LOCALBIN) ## Set up a Kind cluster for e2e tests if it does not exist
 	@command -v $(KIND) >/dev/null 2>&1 || { \
 		echo "Kind is not installed. Please install Kind manually."; \
 		exit 1; \
 	}
-	@case "$$($(KIND) get clusters)" in \
-		*"$(KIND_CLUSTER)"*) \
-			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
-			$(KIND) export kubeconfig --name $(KIND_CLUSTER) --kubeconfig "$(KIND_KUBECONFIG)" ;; \
-		*) \
-			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) --image $(KIND_NODE_IMAGE) \
-				--config test/e2e/kind-config.yaml --kubeconfig "$(KIND_KUBECONFIG)" ;; \
-	esac
+	@if $(KIND) get clusters | grep -qx "$(KIND_CLUSTER)"; then \
+		echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation."; \
+		$(KIND) export kubeconfig --name $(KIND_CLUSTER) --kubeconfig "$(KIND_KUBECONFIG)"; \
+	else \
+		echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
+		$(KIND) create cluster --name $(KIND_CLUSTER) --image $(KIND_NODE_IMAGE) \
+			--config $(KIND_CONFIG) --kubeconfig "$(KIND_KUBECONFIG)"; \
+	fi
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
 	KUBECONFIG="$(KIND_KUBECONFIG)" KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_TARGET_VERSION=$(E2E_TARGET_VERSION) \
-		go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 60m
+		go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 90m
 	$(MAKE) cleanup-test-e2e
+
+.PHONY: test-e2e-ha
+test-e2e-ha: ## Run the e2e tests against a Kind cluster with three control-plane nodes.
+	$(MAKE) test-e2e KIND_CLUSTER=$(KIND_CLUSTER)-ha KIND_CONFIG=test/e2e/kind-config-ha.yaml \
+		KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-ha.kubeconfig
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests

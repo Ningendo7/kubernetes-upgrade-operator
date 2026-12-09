@@ -215,16 +215,21 @@ func TestReconcileUpgrading_SkipsNodeAlreadyAtOrPastTarget(t *testing.T) {
 }
 
 // unhealthyPrecheckAdapter is a recordingAdapter whose Precheck always
-// reports the given result and counts how often it was called.
+// reports the given result, counts how often it was called, and records
+// the batch each call was shown.
 type unhealthyPrecheckAdapter struct {
 	recordingAdapter
 	ready         bool
 	err           error
 	precheckCalls int
+	sawBatches    [][]string
 }
 
-func (f *unhealthyPrecheckAdapter) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
+func (f *unhealthyPrecheckAdapter) Precheck(_ context.Context, uc provider.UpgradeContext) (bool, string, error) {
 	f.precheckCalls++
+	if uc.Group != nil {
+		f.sawBatches = append(f.sawBatches, activeBatch(uc.Group.Status.NodeProgress))
+	}
 	return f.ready, "control plane unhealthy", f.err
 }
 
@@ -493,6 +498,105 @@ func TestPrecheck_ErrorsAreRetriedThenTimeOut(t *testing.T) {
 	}
 	if ng.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(ng.Status.Message, "connection refused") {
 		t.Fatalf("expected Failed naming the precheck error, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+}
+
+// TestPrecheck_FailingBeforeABatchCordonsNothing: the precheck runs before
+// a batch is cordoned, so a cluster that is not healthy enough to upgrade
+// keeps its nodes schedulable while the group waits, and still has them
+// schedulable when the group gives up. The precheck must still be shown
+// the batch it is gating, which the etcd quorum check depends on.
+func TestPrecheck_FailingBeforeABatchCordonsNothing(t *testing.T) {
+	ctx := context.Background()
+	adapter := &unhealthyPrecheckAdapter{providerType: upgradev1alpha1.ProviderKubeadm}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
+		readyNode("w1", "v1.30.0"), readyNode("w2", "v1.30.0"))
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	reconcileOnce := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertNothingCordonedOrStarted := func() {
+		t.Helper()
+		for _, name := range []string{"w1", "w2"} {
+			var node corev1.Node
+			if err := r.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+				t.Fatal(err)
+			}
+			if node.Spec.Unschedulable {
+				t.Errorf("node %s was cordoned although the precheck never passed", name)
+			}
+		}
+		if active := activeBatch(ng.Status.NodeProgress); len(active) != 0 {
+			t.Errorf("batch %v recorded as started although the precheck never passed", active)
+		}
+		if len(adapter.beginBatchCalled) != 0 {
+			t.Errorf("batch dispatched although the precheck never passed: %v", adapter.beginBatchCalled)
+		}
+	}
+
+	for i := 0; adapter.precheckCalls == 0; i++ {
+		if i == 10 {
+			t.Fatalf("precheck never ran; phase %q", ng.Status.Phase)
+		}
+		reconcileOnce()
+	}
+	if !slices.Equal(adapter.sawBatches[0], []string{"w1"}) {
+		t.Errorf("expected the precheck to be shown the next batch [w1], got %v", adapter.sawBatches[0])
+	}
+	if ng.Status.WaitingSince == nil {
+		t.Fatal("expected the wait clock to start")
+	}
+	assertNothingCordonedOrStarted()
+
+	past := metav1.NewTime(time.Now().Add(-defaultControlPlaneHealthTimeout - time.Minute))
+	ng.Status.WaitingSince = &past
+	if err := r.Status().Update(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce()
+	if ng.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(ng.Status.Message, "control plane unhealthy") {
+		t.Fatalf("expected Failed naming the precheck reason, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	assertNothingCordonedOrStarted()
+}
+
+// TestPrecheck_TimeoutAfterDrainUncordonsTheBatch: health can drop while a
+// batch drains, so the precheck runs again before dispatch. If it then
+// never passes, the drained nodes were never touched, and the failed group
+// must not leave them unschedulable.
+func TestPrecheck_TimeoutAfterDrainUncordonsTheBatch(t *testing.T) {
+	ctx := context.Background()
+	ng := pendingBatchGroup("w1")
+	past := metav1.NewTime(time.Now().Add(-defaultControlPlaneHealthTimeout - time.Minute))
+	ng.Status.WaitingSince = &past
+	node := readyNode("w1", "v1.30.14")
+	node.Spec.Unschedulable = true
+	node.Annotations = map[string]string{k8sutil.CordonedByAnnotation: cordonOwner(ng)}
+	adapter := &unhealthyPrecheckAdapter{providerType: upgradev1alpha1.ProviderKubeadm}
+	r := newTimeoutTestReconciler(t, adapter, ng, node)
+
+	if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(ng.Status.Message, "uncordoned [w1]") {
+		t.Fatalf("expected Failed saying w1 was uncordoned, got %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	var got corev1.Node
+	if err := r.Get(ctx, client.ObjectKey{Name: "w1"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.Unschedulable || got.Annotations[k8sutil.CordonedByAnnotation] != "" {
+		t.Errorf("expected w1 uncordoned and its cordon annotation removed, got unschedulable=%v annotations=%v",
+			got.Spec.Unschedulable, got.Annotations)
+	}
+	if len(adapter.beginBatchCalled) != 0 {
+		t.Errorf("batch dispatched although the precheck never passed: %v", adapter.beginBatchCalled)
 	}
 }
 
