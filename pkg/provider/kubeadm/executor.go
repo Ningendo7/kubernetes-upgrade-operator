@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"fmt"
 	"hash/fnv"
+	"slices"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -89,6 +90,49 @@ func SetAllowUnpinnedChecksums(allow bool) {
 // allowUnpinnedEnv tells the executor scripts whether AllowUnpinnedChecksums
 // is set.
 const allowUnpinnedEnv = "ALLOW_UNPINNED_CHECKSUMS"
+
+// ArtifactSourceSettings names the executor script settings that point a
+// fetch at a mirror instead of its public source, for clusters that cannot
+// reach the internet or must fetch through a mirror they control. A mirror
+// is trusted no more than the public source: what it serves is still
+// checked against the pinned checksums, and the distro archive against its
+// signature. Only these names are passed on, so nothing else can be set in
+// the environment of a Job that runs as root on a node.
+var ArtifactSourceSettings = []string{
+	"KUBEADM_RELEASE_BASE_URL",    // kubeadm and kubelet binaries; default https://dl.k8s.io/release
+	"KUBE_DEB_REPO_BASE_URL",      // kubelet .deb; {minor} becomes e.g. v1.36
+	"OS_PACKAGE_ARCHIVE_BASE_URL", // distro archive for kubelet's dependencies
+	"OS_PACKAGE_ARCHIVE_KEYRING",  // host path of the keyring that signs that archive
+	"ETCD_RELEASE_BASE_URL",       // etcdctl; default https://github.com/etcd-io/etcd/releases/download
+}
+
+var artifactSources = map[string]string{}
+
+// SetArtifactSource sets one of ArtifactSourceSettings for every executor
+// Job; an empty value restores the default.
+func SetArtifactSource(name, value string) error {
+	if !slices.Contains(ArtifactSourceSettings, name) {
+		return fmt.Errorf("%s is not an artifact source setting", name)
+	}
+	if value == "" {
+		delete(artifactSources, name)
+		return nil
+	}
+	artifactSources[name] = value
+	return nil
+}
+
+// artifactSourceEnv is the environment for the artifact sources that are
+// set, in a fixed order so a Job built twice comes out the same.
+func artifactSourceEnv() []corev1.EnvVar {
+	var env []corev1.EnvVar
+	for _, name := range ArtifactSourceSettings {
+		if v, ok := artifactSources[name]; ok {
+			env = append(env, corev1.EnvVar{Name: name, Value: v})
+		}
+	}
+	return env
+}
 
 func boolEnv(b bool) string {
 	if b {
@@ -324,7 +368,7 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 							// why a node failed (e.g. kubeadm's FATAL line)
 							// without needing pods/log access.
 							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-							Env:                      spec.env,
+							Env:                      append(spec.env, artifactSourceEnv()...),
 							SecurityContext: &corev1.SecurityContext{
 								// Deliberately not "privileged: true": the
 								// capabilities below are each needed by name.

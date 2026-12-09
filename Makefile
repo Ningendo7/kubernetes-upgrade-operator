@@ -93,6 +93,19 @@ setup-test-e2e: $(LOCALBIN) ## Set up a Kind cluster for e2e tests if it does no
 		$(KIND) create cluster --name $(KIND_CLUSTER) --image $(KIND_NODE_IMAGE) \
 			--config $(KIND_CONFIG) --kubeconfig "$(KIND_KUBECONFIG)"; \
 	fi
+	@# kubeadm's SystemVerification preflight reads the kernel config, which
+	@# a node container cannot see when the host kernel neither exposes
+	@# /proc/config.gz nor has the configs module (Ubuntu's cloud kernels).
+	@# Such hosts keep it in /boot, outside the container, so it is copied in.
+	@KCONF="/boot/config-$$(uname -r)"; \
+	if [ -r "$$KCONF" ]; then \
+		for n in $$($(KIND) get nodes --name $(KIND_CLUSTER)); do \
+			case "$$n" in *-external-load-balancer) continue ;; esac; \
+			$(CONTAINER_TOOL) exec "$$n" mkdir -p /boot && \
+			$(CONTAINER_TOOL) cp "$$KCONF" "$$n:$$KCONF" || exit 1; \
+		done; \
+		echo "Copied $$KCONF into the Kind nodes"; \
+	fi
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
@@ -108,6 +121,20 @@ test-e2e-ha: ## Run the e2e tests against a Kind cluster with three control-plan
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER) --kubeconfig "$(KIND_KUBECONFIG)"
+
+# The distros whose archive upgrade.sh installs kubelet's dependencies from.
+# Pinned by digest, as the tests run as root inside them.
+EXECUTOR_TEST_IMAGES ?= \
+	ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 \
+	debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+.PHONY: test-executor-deps
+test-executor-deps: ## Run upgrade.sh's dependency install against each distro's live archive and forgeries of it (needs network)
+	@for img in $(EXECUTOR_TEST_IMAGES); do \
+		$(CONTAINER_TOOL) run --rm \
+			-v "$(CURDIR)/images/kubeadm-executor/upgrade.sh:/upgrade.sh:ro" \
+			-v "$(CURDIR)/test/executor/dependency-install.sh:/dependency-install.sh:ro" \
+			"$$img" sh /dependency-install.sh || exit 1; \
+	done
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
@@ -128,9 +155,9 @@ vulncheck: govulncheck ## Report known vulnerabilities in dependencies the code 
 # The executor scripts run as root on every node being upgraded, so they get
 # the same scrutiny as the Go code. Uses a local shellcheck when present,
 # otherwise the pinned container image.
-SHELL_SCRIPTS ?= $(wildcard images/*/*.sh hack/*.sh)
+SHELL_SCRIPTS ?= $(wildcard images/*/*.sh hack/*.sh test/*/*.sh)
 .PHONY: shellcheck
-shellcheck: ## Lint the executor and hack shell scripts
+shellcheck: ## Lint the executor, hack and test shell scripts
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck $(SHELL_SCRIPTS); \
 	else \

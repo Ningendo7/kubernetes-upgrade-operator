@@ -150,8 +150,13 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
   # and installing it with dpkg touches only the root-owned dpkg database,
   # and keeps the same checksum-verified direct fetch as the kubeadm
   # binary above.
-  MINOR_CHANNEL="$(printf "%s" "${KUBE_VERSION}" | cut -d. -f1,2)"
-  DEB_BASE_URL="${KUBE_DEB_REPO_BASE_URL:-https://pkgs.k8s.io/core:/stable:/v${MINOR_CHANNEL}/deb}"
+  # The repo is per minor version, so one setting serves every hop of an
+  # upgrade through the {minor} placeholder.
+  # The default is a variable of its own: inside ${...:-default} the shell
+  # would end the default at the brace that closes {minor}.
+  MINOR_CHANNEL="v$(printf "%s" "${KUBE_VERSION}" | cut -d. -f1,2)"
+  DEB_REPO_DEFAULT="https://pkgs.k8s.io/core:/stable:/{minor}/deb"
+  DEB_BASE_URL="$(printf "%s" "${KUBE_DEB_REPO_BASE_URL:-${DEB_REPO_DEFAULT}}" | sed "s|{minor}|${MINOR_CHANNEL}|g")"
   PKG_INDEX="$(curl -fsSL "${DEB_BASE_URL}/Packages")"
   RESULT="$(printf "%s" "${PKG_INDEX}" | awk -v arch="${ARCH}" -v ver="${KUBE_VERSION}-" "
     BEGIN { RS=\"\"; FS=\"\n\" }
@@ -191,57 +196,126 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
   # a host whose kubelet was never installed with real apt dependency
   # resolution (e.g. this dpkg path is all it has ever gone through) can
   # be missing plain packages kubelet depends on (conntrack, ethtool,
-  # socat, ebtables, and similar). Read the REAL dependency list out of
-  # the .deb itself rather than guessing/hardcoding one, and fetch any
-  # that are missing the same checksum-verified way, from the distro
-  # archive rather than the Kubernetes package repo.
+  # socat, ebtables, and similar), and those packages can be missing their
+  # own. Read the REAL dependency list out of the .deb itself rather than
+  # guessing/hardcoding one, and fetch any that are missing, with theirs,
+  # from the distro archive rather than the Kubernetes package repo.
+
+  # dep_names reads a Depends field on stdin and prints one package name
+  # per line, without version constraints or architecture qualifiers, and
+  # only the first of any alternatives.
+  dep_names() {
+    tr "," "\n" | sed -e "s/|.*//" -e "s/^ *//" -e "s/[ (:].*//" | grep -v "^$" || true
+  }
+  # satisfied reports whether a package, or one that provides it, is
+  # installed. dpkg -s alone is not enough: it also succeeds for a package
+  # that was removed but left its configuration files behind.
+  satisfied() {
+    dpkg-query -W -f="\${Status}\n" "$1" 2>/dev/null | grep -q "ok installed$" && return 0
+    dpkg-query -W -f="\${Status}|\${Provides}\n" 2>/dev/null | grep " ok installed|" |
+      cut -d"|" -f2 | dep_names | grep -qxF "$1"
+  }
   MISSING_DEPS="$(
-    dpkg-deb -f /tmp/kubelet.new.deb Depends |
-      tr "," "\n" |
-      sed -e "s/^ *//" -e "s/ *(.*//" -e "s/ .*//" |
+    dpkg-deb -f /tmp/kubelet.new.deb Depends | dep_names |
       while read -r dep; do
-        dpkg -s "$dep" >/dev/null 2>&1 || echo "$dep"
+        satisfied "$dep" || echo "$dep"
       done
   )"
 
+  # The archive is trusted the way apt trusts it, not by how it is
+  # reached: its InRelease is signed with the distro key already on the
+  # host, lists the checksum of the package index, and the index lists the
+  # checksum of each package. Checking a package only against an index
+  # fetched over the same plain HTTP would let anyone on the path serve
+  # both. Only the part of InRelease the signature covers is read.
   if [ -n "${MISSING_DEPS}" ]; then
     . /etc/os-release
     case "${ARCH}" in
       amd64) OS_ARCHIVE_DEFAULT="http://archive.ubuntu.com/ubuntu" ;;
       arm64) OS_ARCHIVE_DEFAULT="http://ports.ubuntu.com/ubuntu-ports" ;;
     esac
+    OS_KEYRING_DEFAULT=/usr/share/keyrings/ubuntu-archive-keyring.gpg
     if [ "${ID:-}" = "debian" ]; then
       OS_ARCHIVE_DEFAULT="http://deb.debian.org/debian"
+      OS_KEYRING_DEFAULT=/usr/share/keyrings/debian-archive-keyring.gpg
     fi
     OS_ARCHIVE_BASE_URL="${OS_PACKAGE_ARCHIVE_BASE_URL:-${OS_ARCHIVE_DEFAULT}}"
-    OS_INDEX="$(curl -fsSL "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/main/binary-${ARCH}/Packages.gz" | zcat)"
+    OS_KEYRING="${OS_PACKAGE_ARCHIVE_KEYRING:-${OS_KEYRING_DEFAULT}}"
+    if ! command -v gpgv >/dev/null 2>&1; then
+      echo "gpgv is needed to verify ${OS_ARCHIVE_BASE_URL} but is not installed" >&2
+      exit 1
+    fi
+    if [ ! -r "${OS_KEYRING}" ]; then
+      echo "archive keyring ${OS_KEYRING} not found; set OS_PACKAGE_ARCHIVE_KEYRING to the keyring that signs ${OS_ARCHIVE_BASE_URL}" >&2
+      exit 1
+    fi
+    ARCHIVE_DIR="$(mktemp -d)"
+    # Expanded now on purpose: the directory does not change.
+    # shellcheck disable=SC2064
+    trap "rm -rf ${ARCHIVE_DIR}" EXIT
+    curl -fsSL -o "${ARCHIVE_DIR}/InRelease" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/InRelease"
+    gpgv --keyring "${OS_KEYRING}" --output "${ARCHIVE_DIR}/Release" "${ARCHIVE_DIR}/InRelease"
+    INDEX_PATH="main/binary-${ARCH}/Packages.gz"
+    INDEX_SHA256="$(awk -v path="${INDEX_PATH}" "
+      /^[^ ]/ { in_sha256 = (\$0 == \"SHA256:\"); next }
+      in_sha256 && \$3 == path { print \$1; exit }
+    " "${ARCHIVE_DIR}/Release")"
+    if [ -z "${INDEX_SHA256}" ]; then
+      echo "the signed Release of ${OS_ARCHIVE_BASE_URL} lists no ${INDEX_PATH}" >&2
+      exit 1
+    fi
+    curl -fsSL -o "${ARCHIVE_DIR}/Packages.gz" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/${INDEX_PATH}"
+    echo "${INDEX_SHA256}  ${ARCHIVE_DIR}/Packages.gz" | sha256sum -c -
+    zcat "${ARCHIVE_DIR}/Packages.gz" > "${ARCHIVE_DIR}/Packages"
 
-    for dep in ${MISSING_DEPS}; do
-      DEP_RESULT="$(printf "%s" "${OS_INDEX}" | awk -v pkg="${dep}" -v arch="${ARCH}" "
+    # index_field <package> <field> prints the field of the package built
+    # for this architecture, or for all, from the verified index, and fails
+    # if the index has no such package.
+    index_field() {
+      awk -v pkg="$1" -v field="$2" -v arch="${ARCH}" "
         BEGIN { RS=\"\"; FS=\"\n\" }
         {
-          p=\"\"; a=\"\"; f=\"\"; s=\"\"
+          p=\"\"; a=\"\"; v=\"\"
           for (i=1;i<=NF;i++) {
-            line=\$i
-            if (line ~ /^Package: /)           { p=line; sub(/^Package: /,\"\",p) }
-            else if (line ~ /^Architecture: /)  { a=line; sub(/^Architecture: /,\"\",a) }
-            else if (line ~ /^Filename: /)      { f=line; sub(/^Filename: /,\"\",f) }
-            else if (line ~ /^SHA256: /)        { s=line; sub(/^SHA256: /,\"\",s) }
+            if (\$i ~ /^Package: /)           { p=substr(\$i, 10) }
+            else if (\$i ~ /^Architecture: /) { a=substr(\$i, 15) }
+            else if (index(\$i, field \": \") == 1) { v=substr(\$i, length(field)+3) }
           }
-          if (p==pkg && a==arch) { print f, s; exit }
+          if (p==pkg && (a==arch || a==\"all\")) { print v; found=1; exit }
         }
-      ")"
-      if [ -z "${DEP_RESULT}" ]; then
-        echo "could not find dependency package ${dep} for ${ARCH} in ${OS_ARCHIVE_BASE_URL}" >&2
-        exit 1
-      fi
-      DEP_PATH="${DEP_RESULT%% *}"
-      DEP_SHA256="${DEP_RESULT##* }"
-      curl -fsSL -o "/tmp/${dep}.deb" "${OS_ARCHIVE_BASE_URL}/${DEP_PATH}"
-      echo "${DEP_SHA256}  /tmp/${dep}.deb" | sha256sum -c -
-      dpkg -i "/tmp/${dep}.deb"
-      rm -f "/tmp/${dep}.deb"
+        END { exit !found }
+      " "${ARCHIVE_DIR}/Packages"
+    }
+
+    NEEDED=""
+    TODO="${MISSING_DEPS}"
+    while [ -n "${TODO}" ]; do
+      NEXT=""
+      for dep in ${TODO}; do
+        case " ${NEEDED} " in *" ${dep} "*) continue ;; esac
+        if ! index_field "${dep}" Package >/dev/null; then
+          echo "could not find dependency package ${dep} for ${ARCH} in ${OS_ARCHIVE_BASE_URL}" >&2
+          exit 1
+        fi
+        NEEDED="${NEEDED} ${dep}"
+        for sub in $({ index_field "${dep}" Pre-Depends; index_field "${dep}" Depends; } | dep_names); do
+          satisfied "${sub}" || NEXT="${NEXT} ${sub}"
+        done
+      done
+      TODO="${NEXT}"
     done
+
+    DEP_DEBS=""
+    for dep in ${NEEDED}; do
+      DEP_DEB="${ARCHIVE_DIR}/${dep}.deb"
+      curl -fsSL -o "${DEP_DEB}" "${OS_ARCHIVE_BASE_URL}/$(index_field "${dep}" Filename)"
+      echo "$(index_field "${dep}" SHA256)  ${DEP_DEB}" | sha256sum -c -
+      DEP_DEBS="${DEP_DEBS} ${DEP_DEB}"
+    done
+    echo "installing missing dependencies:${NEEDED}"
+    # One dpkg run, so that it configures them in dependency order.
+    # shellcheck disable=SC2086
+    dpkg -i ${DEP_DEBS}
   fi
 
   dpkg -i /tmp/kubelet.new.deb

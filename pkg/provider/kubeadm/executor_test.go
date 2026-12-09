@@ -176,6 +176,53 @@ func TestBuildUpgradeJob_PassesEveryPinnedChecksum(t *testing.T) {
 	}
 }
 
+// TestArtifactSources_ReachEveryExecutorJob: a cluster that fetches
+// through mirrors configures them once, on the manager, and every Job that
+// fetches anything must then use them. Nothing but the known settings may
+// reach these Jobs, which run as root on the node.
+func TestArtifactSources_ReachEveryExecutorJob(t *testing.T) {
+	t.Cleanup(func() {
+		for _, name := range ArtifactSourceSettings {
+			_ = SetArtifactSource(name, "")
+		}
+	})
+	jobs := func() map[string]*batchv1.Job {
+		return map[string]*batchv1.Job{
+			"upgrade":   buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
+			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", ""),
+			"etcdctl":   buildEtcdctlHealthCheckJob("cp-1", "3.5.15", ""),
+		}
+	}
+
+	for kind, job := range jobs() {
+		for _, name := range ArtifactSourceSettings {
+			if got := envValue(job.Spec.Template.Spec.Containers[0], name); got != "" {
+				t.Errorf("%s Job sets %s=%q with no source configured", kind, name, got)
+			}
+		}
+	}
+
+	if err := SetArtifactSource("LD_PRELOAD", "/tmp/evil.so"); err == nil {
+		t.Error("expected a setting outside ArtifactSourceSettings to be refused")
+	}
+	for _, name := range ArtifactSourceSettings {
+		if err := SetArtifactSource(name, "https://mirror.example/"+name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for kind, job := range jobs() {
+		c := job.Spec.Template.Spec.Containers[0]
+		for _, name := range ArtifactSourceSettings {
+			if got, want := envValue(c, name), "https://mirror.example/"+name; got != want {
+				t.Errorf("%s Job: %s = %q, want %q", kind, name, got, want)
+			}
+		}
+		if got := envValue(c, "LD_PRELOAD"); got != "" {
+			t.Errorf("%s Job carries a refused setting: LD_PRELOAD=%q", kind, got)
+		}
+	}
+}
+
 func TestBuildPreflightJob(t *testing.T) {
 	job := buildPreflightJob("cp-1", "v1.30.0", "apply", "abc123")
 	container := job.Spec.Template.Spec.Containers[0]

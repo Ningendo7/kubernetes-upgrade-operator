@@ -1155,7 +1155,14 @@ var _ = Describe("Node membership changes during an upgrade", func() {
 				name: "join-w-twobehind", cps: []string{"jw2-cp1"}, ws: []string{"jw2-w1", "jw2-w2"},
 				trigger: joinWhen("jw2-w1", "jw2-w3", false, twoBehindVersion),
 				verify: func(sim *upgradeSim, v versions) {
-					Expect(sim.versions["jw2-w3"]).To(Equal([]string{v.twoBehind, v.old, v.target}))
+					// The middle hop lands on the newest pinned patch of its
+					// minor, so only that minor is asserted.
+					hopMinor := strings.TrimSuffix(v.old, "0")
+					history := sim.versions["jw2-w3"]
+					Expect(history).To(HaveLen(3), "versions seen: %v", history)
+					Expect(history[0]).To(Equal(v.twoBehind))
+					Expect(history[1]).To(HavePrefix(hopMinor), "versions seen: %v", history)
+					Expect(history[2]).To(Equal(v.target))
 				},
 			})
 		})

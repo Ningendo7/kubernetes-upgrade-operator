@@ -263,6 +263,15 @@ func main() {
 			"will fall back to a fetch-alongside checksum (an integrity check, not an authenticity one)")
 		kubeadm.SetAllowUnpinnedChecksums(true)
 	}
+	for _, name := range kubeadm.ArtifactSourceSettings {
+		if value := os.Getenv(name); value != "" {
+			if err := kubeadm.SetArtifactSource(name, value); err != nil {
+				setupLog.Error(err, "Failed to set artifact source", "setting", name)
+				os.Exit(1)
+			}
+			setupLog.Info("Executor Jobs fetch from a configured source", "setting", name, "value", value)
+		}
+	}
 
 	if err := (&controller.KubernetesUpgradeReconciler{
 		Client:            mgr.GetClient(),

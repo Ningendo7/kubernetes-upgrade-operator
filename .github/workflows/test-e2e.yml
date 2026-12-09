@@ -53,6 +53,13 @@ jobs:
       - name: Verify kind installation
         run: kind version
 
+      # Every kubelet and containerd in the Kind nodes shares the host's
+      # inotify limits, and the runner's defaults are too low for five
+      # containers: the last kubelet to start fails its health check. These
+      # are the values kind's known-issues page gives.
+      - name: Raise inotify limits
+        run: sudo sysctl -w fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512
+
       - name: Running Test e2e
         env:
           TOPOLOGY: ${{ matrix.topology }}

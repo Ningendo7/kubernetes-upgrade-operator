@@ -27,3 +27,20 @@ jobs:
         run: |
           go mod tidy
           make test
+
+  # upgrade.sh installs kubelet's missing dependencies as root on every node
+  # it upgrades. This runs that part for real against the Ubuntu and Debian
+  # archives, and checks that forged indexes and signatures are refused.
+  executor-deps:
+    permissions:
+      contents: read
+    name: Executor dependency install
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Running the dependency install tests
+        run: make test-executor-deps

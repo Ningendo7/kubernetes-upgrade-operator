@@ -104,7 +104,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 							Name:    "etcdctl-check",
 							Image:   ExecutorImage,
 							Command: []string{"/usr/local/bin/etcd-healthcheck.sh"},
-							Env: []corev1.EnvVar{
+							Env: append([]corev1.EnvVar{
 								{
 									Name:  "ETCD_VERSION",
 									Value: etcdVersion,
@@ -117,7 +117,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 									Name:  allowUnpinnedEnv,
 									Value: boolEnv(AllowUnpinnedChecksums),
 								},
-							},
+							}, artifactSourceEnv()...),
 							SecurityContext: &corev1.SecurityContext{
 								Capabilities: &corev1.Capabilities{
 									Add:  []corev1.Capability{"SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"},
