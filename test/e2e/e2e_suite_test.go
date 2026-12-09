@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -34,6 +35,8 @@ import (
 var (
 	// managerImage is the manager image to be built and loaded for testing.
 	managerImage = "example.com/kubernetes-upgrade-operator:v0.0.1"
+	// executorImage is the image of the Jobs that upgrade each node.
+	executorImage = "example.com/kubernetes-upgrade-operator-executor:v0.0.1"
 )
 
 // TestE2E runs the e2e test suite to validate the solution in an isolated environment.
@@ -48,16 +51,33 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	// The suite upgrades the cluster it runs against, so it must never
+	// reach anything but its own Kind cluster.
+	By("checking kubectl points at the e2e Kind cluster")
+	ExpectWithOffset(1, os.Getenv("KUBECONFIG")).NotTo(BeEmpty(),
+		"KUBECONFIG must name the e2e cluster's own kubeconfig; run the suite with make test-e2e")
+	kubeContext, err := utils.Run(exec.Command("kubectl", "config", "current-context"))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	ExpectWithOffset(1, strings.TrimSpace(kubeContext)).To(Equal("kind-"+os.Getenv("KIND_CLUSTER")),
+		"refusing to run: the e2e suite upgrades the cluster it runs against")
+
 	By("building the manager image")
 	cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", managerImage))
-	_, err := utils.Run(cmd)
+	_, err = utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the manager image")
+
+	By("building the executor image")
+	cmd = exec.Command("docker", "build", "-t", executorImage, "images/kubeadm-executor")
+	_, err = utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the executor image")
 
 	// TODO(user): If you want to change the e2e test vendor from Kind,
 	// ensure the image is built and available, then remove the following block.
-	By("loading the manager image on Kind")
-	err = utils.LoadImageToKindClusterWithName(managerImage)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the manager image into Kind")
+	By("loading the images on Kind")
+	for _, image := range []string{managerImage, executorImage} {
+		err = utils.LoadImageToKindClusterWithName(image)
+		ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load %s into Kind", image)
+	}
 
 	configureKubectlKubeRC()
 })

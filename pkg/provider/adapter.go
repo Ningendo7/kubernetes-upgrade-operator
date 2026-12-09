@@ -45,6 +45,12 @@ type UpgradeContext struct {
 	// reads it back in the same reconcile uses it, so it never acts on a
 	// stale or not-yet-seen copy. Nil means use Client.
 	APIReader client.Reader
+
+	// PreflightNodes, when set, limits Preflight to these nodes: ones that
+	// joined after the upgrade started and are not in Group.Spec.Nodes yet.
+	// By then the group's first node has started, so none of them is the
+	// one that performs a cluster-wide step (kubeadm's "upgrade apply").
+	PreflightNodes []string
 }
 
 // Reader returns APIReader, or Client when it is not set.
@@ -105,7 +111,7 @@ type Adapter interface {
 	Verify(ctx context.Context, uc UpgradeContext) (verified bool, reason string, err error)
 }
 
-// StagedControlPlane is implemented by adapters that upgrade a
+// StagedControlPlane is implemented by adapters that upgrade an InPlace
 // control-plane group in two passes (see upgradev1alpha1.UpgradeStage):
 // first the control-plane components on every node, then each node's
 // kubelet. Their BeginBatch, PollBatch and Verify act on the stage in

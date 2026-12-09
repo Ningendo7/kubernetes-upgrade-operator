@@ -45,9 +45,9 @@ const (
 func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	var nodes corev1.NodeList
-	if err := r.List(ctx, &nodes); err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing nodes: %w", err)
+	nodes, err := r.listNodesReadOnly(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 	for i := range nodes.Items {
 		if !k8sutil.IsNodeReady(&nodes.Items[i]) {

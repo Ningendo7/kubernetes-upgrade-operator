@@ -23,7 +23,7 @@ import (
 
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-func TestLookupKube_KnownVersionReturnsBothChecksums(t *testing.T) {
+func TestLookupKube_KnownVersionReturnsEveryChecksum(t *testing.T) {
 	// A version we have actually exercised end-to-end against a real
 	// cluster - if this ever fails, the embedded table was regenerated
 	// without it, which would silently break upgrades to that version.
@@ -33,6 +33,9 @@ func TestLookupKube_KnownVersionReturnsBothChecksums(t *testing.T) {
 	}
 	if !sha256Hex.MatchString(set.Kubeadm) {
 		t.Errorf("kubeadm checksum %q is not a 64-char hex sha256", set.Kubeadm)
+	}
+	if !sha256Hex.MatchString(set.Kubelet) {
+		t.Errorf("kubelet checksum %q is not a 64-char hex sha256", set.Kubelet)
 	}
 	if !sha256Hex.MatchString(set.KubeletDeb) {
 		t.Errorf("kubelet_deb checksum %q is not a 64-char hex sha256", set.KubeletDeb)
@@ -81,6 +84,9 @@ func TestEmbeddedTableIsWellFormed(t *testing.T) {
 		for arch, set := range byArch {
 			if !sha256Hex.MatchString(set.Kubeadm) {
 				t.Errorf("kubernetes %s/%s: kubeadm checksum %q is not a valid sha256", version, arch, set.Kubeadm)
+			}
+			if !sha256Hex.MatchString(set.Kubelet) {
+				t.Errorf("kubernetes %s/%s: kubelet checksum %q is not a valid sha256", version, arch, set.Kubelet)
 			}
 			if !sha256Hex.MatchString(set.KubeletDeb) {
 				t.Errorf(

@@ -34,6 +34,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
@@ -47,9 +48,9 @@ const (
 func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	var nodes corev1.NodeList
-	if err := r.List(ctx, &nodes); err != nil {
-		return ctrl.Result{}, fmt.Errorf("listing nodes: %w", err)
+	nodes, err := r.listNodesReadOnly(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
 	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
@@ -209,23 +210,26 @@ func discoveredStatus(group upgrade.DiscoveredGroup, child *upgradev1alpha1.Node
 // NodeGroupUpgrade's syncMembership). Only spec.nodes is patched: applying
 // the whole desired child would put back the hold this phase cleared. A
 // node that forms a group of its own gets a new child, held like every
-// child until the phase for its role releases it. It reports whether
+// child until the phase for its role releases it. A joined node below its
+// group's target is added only once it has passed the same preflight as
+// the nodes checked at Prechecks (see preflightJoined); failure names one
+// that would refuse the upgrade. changed reports whether
 // status.discoveredGroups changed.
-func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (bool, error) {
+func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (changed bool, failure string, err error) {
 	log := logf.FromContext(ctx)
 
-	var nodes corev1.NodeList
-	if err := r.List(ctx, &nodes); err != nil {
-		return false, fmt.Errorf("listing nodes: %w", err)
+	nodes, err := r.listNodesReadOnly(ctx)
+	if err != nil {
+		return false, "", err
 	}
 	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
 	if err != nil {
-		return false, fmt.Errorf("discovering node groups: %w", err)
+		return false, "", fmt.Errorf("discovering node groups: %w", err)
 	}
 	var children upgradev1alpha1.NodeGroupUpgradeList
 	if err := r.List(ctx, &children, client.InNamespace(ku.Namespace),
 		client.MatchingLabels{parentLabelKey: ku.Name}); err != nil {
-		return false, fmt.Errorf("listing NodeGroupUpgrade children: %w", err)
+		return false, "", fmt.Errorf("listing NodeGroupUpgrade children: %w", err)
 	}
 	byGroup := make(map[string]*upgradev1alpha1.NodeGroupUpgrade, len(children.Items))
 	for i := range children.Items {
@@ -233,7 +237,7 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 	}
 
 	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
-	changed := false
+	changed = false
 	for _, group := range groups {
 		override := findOverride(ku.Spec.GroupOverrides, group.Name)
 		if override != nil && override.Skip != nil && *override.Skip {
@@ -241,18 +245,24 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 		}
 
 		if child, ok := byGroup[truncateLabelValue(group.Name)]; ok {
-			if slices.Equal(child.Spec.Nodes, group.Nodes) {
+			joined := slices.DeleteFunc(slices.Clone(group.Nodes), func(n string) bool { return slices.Contains(child.Spec.Nodes, n) })
+			checking, failure, err := r.preflightJoined(ctx, child, joined)
+			if err != nil || failure != "" {
+				return changed, failure, err
+			}
+			members := slices.DeleteFunc(slices.Clone(group.Nodes), func(n string) bool { return slices.Contains(checking, n) })
+			if slices.Equal(child.Spec.Nodes, members) {
 				continue
 			}
 			patch := client.MergeFrom(child.DeepCopy())
-			child.Spec.Nodes = group.Nodes
+			child.Spec.Nodes = members
 			if err := r.Patch(ctx, child, patch); err != nil {
-				return false, fmt.Errorf("updating nodes of NodeGroupUpgrade %q: %w", child.Name, err)
+				return changed, "", fmt.Errorf("updating nodes of NodeGroupUpgrade %q: %w", child.Name, err)
 			}
-			log.Info("Updated NodeGroupUpgrade members", "name", child.Name, "nodes", group.Nodes)
+			log.Info("Updated NodeGroupUpgrade members", "name", child.Name, "nodes", members)
 			for i := range ku.Status.DiscoveredGroups {
 				if ku.Status.DiscoveredGroups[i].Name == group.Name {
-					ku.Status.DiscoveredGroups[i].NodeCount = int32(len(group.Nodes))
+					ku.Status.DiscoveredGroups[i].NodeCount = int32(len(members))
 					changed = true
 				}
 			}
@@ -261,14 +271,18 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 
 		targetVersion, err := groupTarget(nodes.Items, group, hopTarget)
 		if err != nil {
-			return false, err
+			return changed, "", err
 		}
 		child := buildDesiredChild(ku, group, targetVersion, override, ku.Spec.Defaults)
+		checking, failure, err := r.preflightJoined(ctx, child, group.Nodes)
+		if err != nil || failure != "" || len(checking) > 0 {
+			return changed, failure, err
+		}
 		if err := controllerutil.SetControllerReference(ku, child, r.Scheme); err != nil {
-			return false, fmt.Errorf("setting controller reference for group %q: %w", group.Name, err)
+			return changed, "", fmt.Errorf("setting controller reference for group %q: %w", group.Name, err)
 		}
 		if err := r.applyChild(ctx, child); err != nil {
-			return false, fmt.Errorf("applying NodeGroupUpgrade for group %q: %w", group.Name, err)
+			return changed, "", fmt.Errorf("applying NodeGroupUpgrade for group %q: %w", group.Name, err)
 		}
 		log.Info("Created NodeGroupUpgrade for a group that appeared during the upgrade",
 			"name", child.Name, "nodes", group.Nodes, "targetVersion", targetVersion)
@@ -277,7 +291,55 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 		ku.Status.DiscoveredGroups = append(ku.Status.DiscoveredGroups, discoveredStatus(group, child))
 		changed = true
 	}
-	return changed, nil
+	return changed, "", nil
+}
+
+// preflightJoined runs the group's provider preflight on the nodes of
+// joined that are below the group's target. Prechecks only checked the
+// nodes known then, so a node that joins later would otherwise be upgraded
+// unchecked. It returns the nodes whose checks are still running, which
+// are kept out of the group until they pass, and a failure naming any node
+// that would refuse the upgrade.
+func (r *KubernetesUpgradeReconciler) preflightJoined(ctx context.Context, group *upgradev1alpha1.NodeGroupUpgrade,
+	joined []string) (checking []string, failure string, err error) {
+	if r.Adapters == nil || len(joined) == 0 {
+		return nil, "", nil
+	}
+	adapter, ok := r.Adapters.Get(group.Spec.Provider)
+	if !ok {
+		return nil, "", nil
+	}
+	var below []string
+	for _, name := range joined {
+		behind, err := r.anyNodeBelow(ctx, []string{name}, group.Spec.TargetVersion)
+		if err != nil {
+			return nil, "", err
+		}
+		if behind {
+			below = append(below, name)
+		}
+	}
+	if len(below) == 0 {
+		return nil, "", nil
+	}
+	done, failure, err := provider.Preflight(ctx, adapter, provider.UpgradeContext{
+		Client:         r.Client,
+		Log:            logf.FromContext(ctx).WithValues("nodeGroup", group.Name),
+		Group:          group,
+		TargetVersion:  group.Spec.TargetVersion,
+		APIReader:      r.APIReader,
+		PreflightNodes: below,
+	})
+	switch {
+	case err != nil:
+		return nil, "", err
+	case failure != "":
+		return nil, fmt.Sprintf("a node that joined group %q during the upgrade would refuse it: %s", group.Name, failure), nil
+	case !done:
+		logf.FromContext(ctx).Info("Running preflight checks on nodes that joined", "name", group.Name, "nodes", below)
+		return below, "", nil
+	}
+	return nil, "", nil
 }
 
 // childComplete reports whether a child has finished what its current spec
@@ -465,4 +527,17 @@ func truncateLabelValue(s string) string {
 		return s[:63]
 	}
 	return s
+}
+
+// listNodesReadOnly lists every Node from the cache without copying each
+// one, as a List otherwise does. The parent reconciles on every change to
+// one of its children, and copying every Node each time allocates in
+// proportion to the cluster (about 3 MB per 1,000 Nodes). Callers must not
+// modify what it returns: the Nodes are the cache's own.
+func (r *KubernetesUpgradeReconciler) listNodesReadOnly(ctx context.Context) (corev1.NodeList, error) {
+	var nodes corev1.NodeList
+	if err := r.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {
+		return corev1.NodeList{}, fmt.Errorf("listing nodes: %w", err)
+	}
+	return nodes, nil
 }

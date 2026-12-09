@@ -1,0 +1,9 @@
+# The e2e cluster: one control-plane node and one worker, so a real upgrade
+# runs both the staged control-plane path and a worker drain. The node image
+# (KIND_NODE_IMAGE in the Makefile) must be a minor below the upgrade target
+# (E2E_TARGET_VERSION).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker

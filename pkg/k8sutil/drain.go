@@ -29,9 +29,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// NodeNameIndexField is the field index key that must be registered via
-// mgr.GetFieldIndexer().IndexField(ctx, &corev1.Pod{}, NodeNameIndexField, PodNodeName)
-// before DrainNode can list pods by node.
+// NodeNameIndexField selects the pods on one node. The operator reads pods
+// from the API server (see controller.ClientOptions), which supports it as
+// a field selector; a cached or fake client needs it registered as an
+// index with PodNodeName.
 const NodeNameIndexField = "spec.nodeName"
 
 // PodNodeName is the indexer for NodeNameIndexField. Unscheduled pods are

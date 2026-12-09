@@ -77,6 +77,12 @@ spec:
                 fieldPath: metadata.name
           - name: EXECUTOR_IMAGE
             value: "docker.io/ningendo7/k8s-upgrade-operator-executor:test"
+          # The container's memory limit, in bytes, so the Go runtime can
+          # collect harder before reaching it (see cmd/main.go).
+          - name: MEMORY_LIMIT
+            valueFrom:
+              resourceFieldRef:
+                resource: limits.memory
         ports:
         - containerPort: 8081
           name: health

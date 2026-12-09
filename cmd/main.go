@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -74,12 +75,15 @@ func main() {
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var enableLeaderElection bool
 	var probeAddr string
+	var pprofAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
+	flag.StringVar(&pprofAddr, "pprof-bind-address", "",
+		"The address the pprof endpoint binds to, for profiling (e.g. 127.0.0.1:8082). Empty disables it.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -120,6 +124,7 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	setMemoryLimit(os.Getenv("MEMORY_LIMIT"), os.Getenv("GOMEMLIMIT"))
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -184,10 +189,18 @@ func main() {
 		})
 	}
 
+	// Before the manager: its cache holds Jobs only in this namespace.
+	if executorNamespace := os.Getenv("EXECUTOR_NAMESPACE"); executorNamespace != "" {
+		kubeadm.SetExecutorNamespace(executorNamespace)
+	}
+
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  controller.CacheOptions(kubeadm.ExecutorNamespace),
+		Client:                 controller.ClientOptions(),
 		Metrics:                metricsServerOptions,
 		HealthProbeBindAddress: probeAddr,
+		PprofBindAddress:       pprofAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "e6f48364.k8s-upgrade-operator",
 		LeaderElectionConfig:   leaderElectionConfig,
@@ -233,9 +246,6 @@ func main() {
 	operatorNamespace := os.Getenv("POD_NAMESPACE")
 	if operatorNamespace == "" {
 		operatorNamespace = defaultOperatorNamespace
-	}
-	if executorNamespace := os.Getenv("EXECUTOR_NAMESPACE"); executorNamespace != "" {
-		kubeadm.SetExecutorNamespace(executorNamespace)
 	}
 	if executorImage := os.Getenv("EXECUTOR_IMAGE"); executorImage != "" {
 		kubeadm.SetExecutorImage(executorImage)
@@ -296,6 +306,26 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// setMemoryLimit gives the Go runtime a soft memory limit below the
+// container's own, so the garbage collector works harder as memory nears
+// it instead of the container being killed for crossing it. The headroom
+// covers memory the runtime does not count, such as thread stacks the OS
+// allocates. GOMEMLIMIT, if set, takes precedence; the runtime has read it
+// already.
+func setMemoryLimit(containerLimit, goMemLimit string) {
+	if goMemLimit != "" || containerLimit == "" {
+		return
+	}
+	limit, err := strconv.ParseInt(containerLimit, 10, 64)
+	if err != nil || limit <= 0 {
+		setupLog.Info("Ignoring unreadable MEMORY_LIMIT", "value", containerLimit)
+		return
+	}
+	soft := limit / 10 * 9
+	debug.SetMemoryLimit(soft)
+	setupLog.Info("Set Go memory limit", "bytes", soft, "containerLimit", limit)
 }
 
 // requestTimeout bounds each request sent through next. Over HTTP/1.1 a

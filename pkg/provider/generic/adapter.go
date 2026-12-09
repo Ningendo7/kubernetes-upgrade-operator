@@ -91,6 +91,33 @@ func (a *Adapter) Verify(ctx context.Context, uc provider.UpgradeContext) (bool,
 	return true, "", nil
 }
 
+// An InPlace group runs the kubeadm executor, so it needs everything the
+// kubeadm adapter does around it, not only the batch steps: the preflight
+// before any node changes, the staged control plane (see
+// kubeadm.Adapter.StagesControlPlane), and stopping executor Jobs when the
+// group is deleted. Without them a kubeadm cluster whose nodes carry a
+// providerID (any cloud controller manager sets one) would be upgraded
+// unchecked, one control-plane node at a time end to end.
+
+// Preflight runs kubeadm's preflight for an InPlace group. A Replace group
+// changes no node in place, so there is nothing to check.
+func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
+	if isInPlace(uc) {
+		return a.inPlace.Preflight(ctx, uc)
+	}
+	return true, "", nil
+}
+
+// StagesControlPlane is true as for kubeadm; the controller stages only
+// InPlace groups.
+func (a *Adapter) StagesControlPlane() bool { return a.inPlace.StagesControlPlane() }
+
+// Abandon stops the group's executor Jobs. A Replace group has none, and
+// the kubeadm adapter then finds nothing to stop.
+func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error {
+	return a.inPlace.Abandon(ctx, uc)
+}
+
 func isInPlace(uc provider.UpgradeContext) bool {
 	return uc.Group != nil && uc.Group.Spec.Strategy == upgradev1alpha1.StrategyInPlace
 }

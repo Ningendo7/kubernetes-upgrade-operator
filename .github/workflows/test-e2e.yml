@@ -23,9 +23,23 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install the latest version of kind
+      # Pinned and verified: the e2e upgrades a real cluster from a specific
+      # node image (KIND_NODE_IMAGE in the Makefile), which needs a kind
+      # release that supports it, and the binary runs with sudo.
+      - name: Install kind
+        env:
+          KIND_VERSION: v0.33.0
+          KIND_SHA256_AMD64: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+          KIND_SHA256_ARM64: 20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
         run: |
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          ARCH=$(go env GOARCH)
+          case "${ARCH}" in
+            amd64) SUM="${KIND_SHA256_AMD64}" ;;
+            arm64) SUM="${KIND_SHA256_ARM64}" ;;
+            *) echo "no pinned kind checksum for ${ARCH}"; exit 1 ;;
+          esac
+          curl -fsSLo ./kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-${ARCH}"
+          echo "${SUM}  ./kind" | sha256sum -c -
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
 

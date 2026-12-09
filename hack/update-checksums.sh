@@ -54,6 +54,10 @@ kubeadm_sha() { # version arch
   curl -fsSL "${KUBE_RELEASE_BASE}/$1/bin/linux/$2/kubeadm.sha256"
 }
 
+kubelet_sha() { # version arch
+  curl -fsSL "${KUBE_RELEASE_BASE}/$1/bin/linux/$2/kubelet.sha256"
+}
+
 kubelet_deb_sha() { # version arch  (version without leading v)
   local ver="${1#v}" arch="$2" minor base tmp
   minor="$(printf %s "$ver" | cut -d. -f1,2)"
@@ -99,12 +103,14 @@ for v in "${KUBE_VERSIONS[@]}"; do
   emit "  ${v}:"
   for arch in "${ARCHES[@]}"; do
     ka="$(kubeadm_sha "$v" "$arch")"
+    kb="$(kubelet_sha "$v" "$arch")"
     kd="$(kubelet_deb_sha "$v" "$arch")"
-    if [ -z "$ka" ] || [ -z "$kd" ]; then
-      echo "WARN: missing checksum for kubernetes ${v}/${arch} (kubeadm='${ka}' kubelet_deb='${kd}')" >&2
+    if [ -z "$ka" ] || [ -z "$kb" ] || [ -z "$kd" ]; then
+      echo "WARN: missing checksum for kubernetes ${v}/${arch} (kubeadm='${ka}' kubelet='${kb}' kubelet_deb='${kd}')" >&2
     fi
     emit "    ${arch}:"
     emit "      kubeadm: ${ka}"
+    emit "      kubelet: ${kb}"
     emit "      kubelet_deb: ${kd}"
   done
 done

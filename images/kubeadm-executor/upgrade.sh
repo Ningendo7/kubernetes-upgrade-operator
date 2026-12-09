@@ -30,6 +30,7 @@ export TARGET_VERSION UPGRADE_MODE UPGRADE_KUBELET
 # fetched alongside the artifact, which is an integrity check only, not an
 # authenticity one (see SECURITY.md).
 export KUBEADM_SHA256="${KUBEADM_SHA256:-}"
+export KUBELET_SHA256="${KUBELET_SHA256:-}"
 export KUBELET_DEB_SHA256="${KUBELET_DEB_SHA256:-}"
 export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 
@@ -60,7 +61,11 @@ BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
 KUBE_VERSION="${TARGET_VERSION#v}"
 
 if [ "${UPGRADE_MODE}" != "none" ]; then
-  if [ -n "${KUBEADM_SHA256}" ] && echo "${KUBEADM_SHA256}  /usr/bin/kubeadm" | sha256sum -c - >/dev/null 2>&1; then
+  # Replaced where it is, not always in /usr/bin: a kubeadm installed by
+  # hand usually lives in /usr/local/bin, which comes first on PATH, so a
+  # new one written elsewhere would never run.
+  KUBEADM_BIN="$(command -v kubeadm || echo /usr/bin/kubeadm)"
+  if [ -n "${KUBEADM_SHA256}" ] && echo "${KUBEADM_SHA256}  ${KUBEADM_BIN}" | sha256sum -c - >/dev/null 2>&1; then
     echo "kubeadm ${TARGET_VERSION} already installed (matches pinned checksum); skipping fetch"
   else
     echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
@@ -76,7 +81,7 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
       EXPECTED_KUBEADM_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
     fi
     echo "${EXPECTED_KUBEADM_SHA}  /tmp/kubeadm.new" | sha256sum -c -
-    install -m 0755 /tmp/kubeadm.new /usr/bin/kubeadm
+    install -m 0755 /tmp/kubeadm.new "${KUBEADM_BIN}"
     rm -f /tmp/kubeadm.new
   fi
 
@@ -88,9 +93,9 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
     # Preflight errors are not ignored: the operator ran these same checks
     # on every node before starting (see preflight.sh), so one failing now
     # means the node changed since, and kubeadm should stop.
-    kubeadm upgrade apply "${TARGET_VERSION}" -y
+    "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y
   else
-    kubeadm upgrade node
+    "${KUBEADM_BIN}" upgrade node
   fi
 fi
 
@@ -100,9 +105,44 @@ if [ "${UPGRADE_KUBELET}" != "true" ]; then
 fi
 
 CURRENT_KUBELET="$(kubelet --version 2>/dev/null | awk "{print \$2}" || true)"
+# The kubelet is replaced the way it was installed. One no package owns -
+# installed as a plain binary, as in the kubeadm docs for hosts without a
+# package manager, and in Kind node images - is replaced in place by the
+# release binary: installing the package over it would leave two kubelets
+# and pull in dependencies the host never had.
+KUBELET_BIN="$(readlink -f "$(command -v kubelet)")"
+KUBELET_PKG=none
+if command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; then
+  KUBELET_PKG=deb
+elif command -v rpm >/dev/null 2>&1 && rpm -qf "${KUBELET_BIN}" >/dev/null 2>&1; then
+  KUBELET_PKG=rpm
+fi
 if [ "${CURRENT_KUBELET#v}" = "${KUBE_VERSION}" ]; then
   echo "kubelet ${TARGET_VERSION} already installed; skipping package install"
-elif command -v dpkg >/dev/null 2>&1; then
+elif [ "${KUBELET_PKG}" = "none" ]; then
+  echo "kubelet at ${KUBELET_BIN} belongs to no package; replacing the binary"
+  NEW_KUBELET="${KUBELET_BIN}.kuo-new"
+  curl -fsSL -o "${NEW_KUBELET}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet"
+  EXPECTED_KUBELET_SHA="${KUBELET_SHA256}"
+  if [ -z "${EXPECTED_KUBELET_SHA}" ]; then
+    if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
+      rm -f "${NEW_KUBELET}"
+      echo "no pinned checksum for kubelet ${TARGET_VERSION}; refusing an unverifiable fetch" >&2
+      exit 1
+    fi
+    echo "WARNING: kubelet ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
+    EXPECTED_KUBELET_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet.sha256")"
+  fi
+  if ! echo "${EXPECTED_KUBELET_SHA}  ${NEW_KUBELET}" | sha256sum -c -; then
+    rm -f "${NEW_KUBELET}"
+    exit 1
+  fi
+  chmod 0755 "${NEW_KUBELET}"
+  # Written next to the old binary so this is a rename within one
+  # filesystem: the path never holds a partial file, and the running
+  # kubelet keeps its own copy until it is restarted below.
+  mv -f "${NEW_KUBELET}" "${KUBELET_BIN}"
+elif [ "${KUBELET_PKG}" = "deb" ]; then
   # apt-get is not used: it drops privileges to the _apt user to fetch
   # package lists, then needs to chmod and unlink the files it owns in
   # /var/lib/apt/lists/partial, which needs CAP_FOWNER, a capability this
@@ -209,7 +249,7 @@ elif command -v dpkg >/dev/null 2>&1; then
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y "kubelet-${KUBE_VERSION}"
 else
-  echo "unsupported package manager: neither dpkg nor dnf found on this host" >&2
+  echo "kubelet at ${KUBELET_BIN} comes from an rpm, but dnf is not installed to upgrade it" >&2
   exit 1
 fi
 
@@ -219,7 +259,7 @@ fi
 # mtime would always look older than the running process.
 systemctl daemon-reload
 KUBELET_PID="$(systemctl show -p MainPID --value kubelet 2>/dev/null || echo 0)"
-KUBELET_BIN_CHANGED="$(stat -c %Z "$(command -v kubelet)")"
+KUBELET_BIN_CHANGED="$(stat -c %Z "${KUBELET_BIN}")"
 KUBELET_STARTED=0
 if [ "${KUBELET_PID:-0}" -gt 0 ]; then
   KUBELET_STARTED=$(( $(date +%s) - $(ps -o etimes= -p "${KUBELET_PID}" | tr -d " ") ))

@@ -34,9 +34,13 @@ esac
 BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
 
 # The target kubeadm goes in a private temporary directory, never over the
-# installed one: this Job must leave the node as it found it.
-WORKDIR="$(mktemp -d /tmp/kuo-preflight.XXXXXX)"
-trap "rm -rf ${WORKDIR}" EXIT
+# installed one: this Job must leave the node as it found it. Not under
+# /tmp: hardened hosts mount it noexec, and kubeadm is run from here.
+# /var/lib holds the kubelet and containerd state, so it allows exec.
+STATE_DIR=/var/lib/kubernetes-upgrade-operator
+mkdir -p "${STATE_DIR}"
+WORKDIR="$(mktemp -d "${STATE_DIR}/preflight.XXXXXX")"
+trap "rm -rf ${WORKDIR}; rmdir ${STATE_DIR} 2>/dev/null || true" EXIT
 KUBEADM="${WORKDIR}/kubeadm"
 
 echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"

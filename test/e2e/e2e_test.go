@@ -38,6 +38,9 @@ import (
 // namespace where the project is deployed in
 const namespace = "kubernetes-upgrade-operator-system"
 
+// managerDeployment is the name of the controller-manager Deployment.
+const managerDeployment = "kubernetes-upgrade-operator-controller-manager"
+
 // serviceAccountName created for the project
 const serviceAccountName = "kubernetes-upgrade-operator-controller-manager"
 
@@ -70,10 +73,27 @@ var _ = Describe("Manager", Ordered, func() {
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
-		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
+		// Not make deploy, which writes the image into
+		// config/manager/kustomization.yaml: running the suite must leave
+		// the working tree as it was.
+		By("deploying the controller-manager and the executor namespace")
+		for _, dir := range []string{"config/executor", "config/default"} {
+			cmd = exec.Command("sh", "-c", "bin/kustomize build "+dir+" | kubectl apply -f -")
+			_, err = utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred(), "Failed to apply %s", dir)
+		}
+		cmd = exec.Command("kubectl", "-n", namespace, "set", "image", "deployment/"+managerDeployment,
+			"manager="+managerImage)
 		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
+		Expect(err).NotTo(HaveOccurred())
+		cmd = exec.Command("kubectl", "-n", namespace, "set", "env", "deployment/"+managerDeployment,
+			"EXECUTOR_IMAGE="+executorImage)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		cmd = exec.Command("kubectl", "-n", namespace, "rollout", "status", "deployment/"+managerDeployment,
+			"--timeout=3m")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred(), "The controller-manager did not become ready")
 	})
 
 	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
@@ -110,8 +130,10 @@ var _ = Describe("Manager", Ordered, func() {
 	AfterEach(func() {
 		specReport := CurrentSpecReport()
 		if specReport.Failed() {
+			// By Deployment, not the pod name seen earlier: the upgrade
+			// spec replaces the pod, and the kubelet upgrade restarts it.
 			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
+			cmd := exec.Command("kubectl", "logs", "deployment/"+managerDeployment, "-n", namespace, "--tail=500")
 			controllerLogs, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
@@ -424,6 +446,191 @@ spec:
 				g.Expect(output).To(BeElementOf("Discovering", "Prechecks"))
 			}, 15*time.Second, 3*time.Second).Should(Succeed())
 		})
+
+		It("should reject an invalid or changed target version at the API", func() {
+			err := kubectlApply(`
+apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+kind: KubernetesUpgrade
+metadata: {name: e2e-invalid, namespace: default}
+spec: {targetVersion: "latest"}
+`)
+			Expect(err).To(HaveOccurred(), "a target that is not a version must be rejected")
+
+			Expect(kubectlApply(`
+apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+kind: KubernetesUpgrade
+metadata: {name: e2e-immutable, namespace: default}
+spec: {targetVersion: "v1.0.0", paused: true}
+`)).To(Succeed())
+			DeferCleanup(func() {
+				_, _ = kubectl("delete", "kubernetesupgrade", "e2e-immutable", "-n", "default", "--ignore-not-found")
+			})
+			_, err = kubectl("patch", "kubernetesupgrade", "e2e-immutable", "-n", "default",
+				"--type=merge", "-p", `{"spec":{"targetVersion":"v1.0.1"}}`)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("targetVersion is immutable"))
+		})
+
+		// This spec changes the cluster for real: every node goes to the
+		// target version through the operator's own executor Jobs. It runs
+		// last, and along the way checks what only a real cluster can show:
+		// a PodDisruptionBudget holding a drain without being overridden,
+		// a second upgrade queued behind the first, and the operator
+		// resuming after its pod is replaced mid-upgrade.
+		It("should upgrade every node in place to the target version", func() {
+			const (
+				upgradeName = "e2e-upgrade"
+				queuedName  = "e2e-upgrade-queued"
+				workloadNS  = "e2e-workload"
+			)
+			target := e2eTargetVersion()
+
+			By("checking every node starts below the target")
+			versions, err := kubectl("get", "nodes", "-o", "jsonpath={.items[*].status.nodeInfo.kubeletVersion}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.Fields(versions)).NotTo(BeEmpty())
+			for _, v := range strings.Fields(versions) {
+				cmp, err := k8sutil.CompareVersions(v, target)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(cmp).To(BeNumerically("<", 0),
+					"node at %s is not below %s; recreate the e2e cluster", v, target)
+			}
+
+			By("running a workload on the worker whose PodDisruptionBudget allows no eviction")
+			_, err = kubectl("create", "namespace", workloadNS)
+			Expect(err).NotTo(HaveOccurred())
+			DeferCleanup(func() { _, _ = kubectl("delete", "namespace", workloadNS, "--wait=false") })
+			Expect(kubectlApply(fmt.Sprintf(`
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: %[1]s}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+      containers:
+        - name: web
+          image: registry.k8s.io/pause:3.10
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65535
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: web, namespace: %[1]s}
+spec:
+  minAvailable: 2
+  selector: {matchLabels: {app: web}}
+`, workloadNS))).To(Succeed())
+			_, err = kubectl("-n", workloadNS, "rollout", "status", "deployment/web", "--timeout=3m")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("creating the upgrade")
+			Expect(kubectlApply(fmt.Sprintf(`
+apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+kind: KubernetesUpgrade
+metadata: {name: %s, namespace: default}
+spec:
+  targetVersion: %q
+  defaults: {drainTimeoutSeconds: 20}
+`, upgradeName, target))).To(Succeed())
+			DeferCleanup(func() {
+				_, _ = kubectl("delete", "kubernetesupgrade", upgradeName, queuedName, "-n", "default",
+					"--ignore-not-found", "--timeout=2m")
+			})
+
+			By("checking every node passed preflight before any node changed")
+			Eventually(func(g Gomega) {
+				g.Expect(upgradeField(g, upgradeName, `{.status.conditions[?(@.type=="Preflight")].reason}`)).
+					To(Equal("Passed"))
+			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+
+			By("creating a second upgrade, which waits for the first")
+			Expect(kubectlApply(fmt.Sprintf(`
+apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+kind: KubernetesUpgrade
+metadata: {name: %s, namespace: default}
+spec: {targetVersion: %q}
+`, queuedName, target))).To(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(upgradeField(g, queuedName, "{.status.phase}")).To(Equal("Pending"))
+				g.Expect(upgradeField(g, queuedName, `{.status.conditions[?(@.type=="Waiting")].status}`)).
+					To(Equal("True"))
+			}, time.Minute, 2*time.Second).Should(Succeed())
+
+			// The replacement pod must have somewhere to run: during the
+			// control-plane upgrade the worker is still schedulable.
+			By("replacing the operator's pod while the control plane is being upgraded")
+			Eventually(func(g Gomega) {
+				g.Expect(upgradeField(g, upgradeName, "{.status.phase}")).To(Equal("ControlPlaneUpgrade"))
+			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+			_, err = kubectl("-n", namespace, "delete", "pod", "-l", "control-plane=controller-manager", "--wait=false")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("waiting for the worker's drain to report the PodDisruptionBudget, without evicting through it")
+			Eventually(func(g Gomega) {
+				g.Expect(upgradeField(g, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].status}`)).
+					To(Equal("True"))
+				g.Expect(upgradeField(g, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].message}`)).
+					To(ContainSubstring("web-"))
+			}, 20*time.Minute, 5*time.Second).Should(Succeed())
+			running, err := kubectl("-n", workloadNS, "get", "pods", "-l", "app=web",
+				"--field-selector=status.phase=Running", "-o", "name")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.Fields(running)).To(HaveLen(2), "a pod protected by the budget was evicted")
+
+			By("relaxing the PodDisruptionBudget")
+			_, err = kubectl("-n", workloadNS, "delete", "pdb", "web")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("waiting for the upgrade to complete")
+			Eventually(func(g Gomega) {
+				phase := upgradeField(g, upgradeName, "{.status.phase}")
+				g.Expect(phase).NotTo(Equal("Failed"), upgradeField(g, upgradeName, "{.status.message}"))
+				g.Expect(phase).To(Equal("Complete"))
+			}, 20*time.Minute, 5*time.Second).Should(Succeed())
+
+			By("checking every node runs the target version, Ready and schedulable")
+			nodes, err := kubectl("get", "nodes", "-o",
+				`jsonpath={range .items[*]}{.metadata.name}={.status.nodeInfo.kubeletVersion},`+
+					`{.spec.unschedulable},{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}`)
+			Expect(err).NotTo(HaveOccurred())
+			for _, line := range utils.GetNonEmptyLines(nodes) {
+				Expect(line).To(HaveSuffix("="+target+",,True"), "node not upgraded, Ready and schedulable: %s", line)
+			}
+			serverVersion, err := kubectl("get", "--raw", "/version")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(serverVersion).To(ContainSubstring(`"gitVersion": "` + target + `"`))
+
+			By("checking the upgrade cleared its drain condition and recorded its completion")
+			Expect(upgradeField(Default, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].status}`)).
+				NotTo(Equal("True"))
+			events, err := kubectl("get", "events", "-n", "default",
+				"--field-selector=involvedObject.name="+upgradeName, "-o", "jsonpath={.items[*].reason}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.Fields(events)).To(ContainElements("PreflightPassed", "DrainBlocked", "UpgradeCompleted"))
+
+			By("checking the workload came back")
+			_, err = kubectl("-n", workloadNS, "rollout", "status", "deployment/web", "--timeout=3m")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the queued upgrade ran once the first released the lease")
+			Eventually(func(g Gomega) {
+				g.Expect(upgradeField(g, queuedName, "{.status.phase}")).To(Equal("Complete"))
+				g.Expect(upgradeField(g, queuedName, "{.status.message}")).To(ContainSubstring("already at the target"))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+		})
 	})
 })
 
@@ -481,4 +688,33 @@ type tokenRequest struct {
 	Status struct {
 		Token string `json:"token"`
 	} `json:"status"`
+}
+
+// kubectl runs kubectl with args and returns its trimmed output.
+func kubectl(args ...string) (string, error) {
+	out, err := utils.Run(exec.Command("kubectl", args...))
+	return strings.TrimSpace(out), err
+}
+
+// kubectlApply applies a manifest given inline.
+func kubectlApply(manifest string) error {
+	cmd := exec.Command("kubectl", "apply", "-f", "-")
+	cmd.Stdin = strings.NewReader(manifest)
+	_, err := utils.Run(cmd)
+	return err
+}
+
+// upgradeField reads a jsonpath of the KubernetesUpgrade name in default.
+func upgradeField(g Gomega, name, path string) string {
+	out, err := kubectl("get", "kubernetesupgrade", name, "-n", "default", "-o", "jsonpath="+path)
+	g.Expect(err).NotTo(HaveOccurred())
+	return out
+}
+
+// e2eTargetVersion is the version the real upgrade moves the cluster to.
+func e2eTargetVersion() string {
+	if v := os.Getenv("E2E_TARGET_VERSION"); v != "" {
+		return v
+	}
+	return "v1.36.7"
 }

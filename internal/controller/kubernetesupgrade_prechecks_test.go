@@ -291,6 +291,95 @@ func TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode(t *testing.T) {
 	}
 }
 
+// TestWorkers_JoinedNodeIsPreflightedFirst: Prechecks only checked the
+// nodes known then, so a worker that joins later is added to its group only
+// once it has passed the same preflight, checked on its own. One that would
+// refuse the upgrade fails it, as it would have at Prechecks.
+func TestWorkers_JoinedNodeIsPreflightedFirst(t *testing.T) {
+	setup := func(t *testing.T, adapter *preflightingAdapter) (*KubernetesUpgradeReconciler, func() *upgradev1alpha1.KubernetesUpgrade) {
+		t.Helper()
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = upgradev1alpha1.AddToScheme(scheme)
+		ku := &upgradev1alpha1.KubernetesUpgrade{
+			Name: "up", Namespace: "default",
+			Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+			Status: upgradev1alpha1.KubernetesUpgradeStatus{
+				Phase:    upgradev1alpha1.PhaseWorkersUpgrade,
+				StepPlan: []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.30.14", ToVersion: "v1.31.14"}},
+			},
+		}
+		workers := &upgradev1alpha1.NodeGroupUpgrade{
+			Name: "up-workers", Namespace: "default",
+			Labels: map[string]string{parentLabelKey: "up", groupLabelKey: "workers"},
+			Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+				TargetVersion: "v1.31.14", Role: upgradev1alpha1.RoleWorker,
+				Provider: upgradev1alpha1.ProviderKubeadm, Nodes: []string{"w-1"},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(ku, workers, readyNode("w-1", "v1.30.14"), readyNode("w-2", "v1.30.14")).
+			WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
+			Build()
+		adapter.providerType = upgradev1alpha1.ProviderKubeadm
+		adapters := provider.NewRegistry()
+		adapters.Register(adapter)
+		r := &KubernetesUpgradeReconciler{Client: c, Adapters: adapters}
+		return r, func() *upgradev1alpha1.KubernetesUpgrade {
+			t.Helper()
+			var got upgradev1alpha1.KubernetesUpgrade
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ku), &got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.reconcileWorkersUpgrade(context.Background(), &got); err != nil {
+				t.Fatalf("reconcileWorkersUpgrade: %v", err)
+			}
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(ku), &got); err != nil {
+				t.Fatal(err)
+			}
+			return &got
+		}
+	}
+	members := func(t *testing.T, r *KubernetesUpgradeReconciler) []string {
+		t.Helper()
+		var ng upgradev1alpha1.NodeGroupUpgrade
+		if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up-workers"}, &ng); err != nil {
+			t.Fatal(err)
+		}
+		return ng.Spec.Nodes
+	}
+
+	t.Run("added once it passes", func(t *testing.T) {
+		adapter := &preflightingAdapter{}
+		r, reconcile := setup(t, adapter)
+		reconcile()
+		if got := members(t, r); !slices.Equal(got, []string{"w-1"}) {
+			t.Fatalf("members while w-2's preflight runs = %v, want only w-1", got)
+		}
+		if n := len(adapter.asked); n == 0 || !slices.Equal(adapter.asked[n-1].PreflightNodes, []string{"w-2"}) {
+			t.Fatalf("preflight calls %+v, want one limited to w-2", adapter.asked)
+		}
+		adapter.done = true
+		reconcile()
+		if got := members(t, r); !slices.Equal(got, []string{"w-1", "w-2"}) {
+			t.Fatalf("members after w-2 passed = %v, want w-1 and w-2", got)
+		}
+	})
+
+	t.Run("one that would refuse fails the upgrade", func(t *testing.T) {
+		adapter := &preflightingAdapter{done: true, failure: "node w-2: [ERROR SystemVerification]: permission denied"}
+		r, reconcile := setup(t, adapter)
+		ku := reconcile()
+		if ku.Status.Phase != upgradev1alpha1.PhaseFailed || !strings.Contains(ku.Status.Message, "joined") ||
+			!strings.Contains(ku.Status.Message, "w-2") {
+			t.Fatalf("phase %q message %q, want Failed naming the joined node", ku.Status.Phase, ku.Status.Message)
+		}
+		if got := members(t, r); slices.Contains(got, "w-2") {
+			t.Errorf("w-2 was added to the group despite failing preflight: %v", got)
+		}
+	})
+}
+
 func TestPrechecks_PreflightTimesOut(t *testing.T) {
 	adapter := &preflightingAdapter{}
 	r, ku := newPreflightTestReconciler(t, adapter)

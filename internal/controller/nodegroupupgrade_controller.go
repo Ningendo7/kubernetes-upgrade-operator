@@ -369,7 +369,9 @@ func (r *NodeGroupUpgradeReconciler) reconcilePending(ctx context.Context, ng *u
 	ng.Status.UpgradedNodes = 0
 	ng.Status.Stage = ""
 	ng.Status.WaitingSince = nil
-	if ng.Spec.Role == upgradev1alpha1.RoleControlPlane {
+	// Staging upgrades components and kubelets on the same nodes in turn;
+	// a Replace group swaps whole nodes and has no such split.
+	if ng.Spec.Role == upgradev1alpha1.RoleControlPlane && ng.Spec.Strategy == upgradev1alpha1.StrategyInPlace {
 		if adapter, ok := r.Adapters.Get(ng.Spec.Provider); ok && provider.StagesControlPlane(adapter) {
 			ng.Status.Stage = upgradev1alpha1.StageControlPlaneComponents
 		}
@@ -396,11 +398,6 @@ func needsReset(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *NodeGroupUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Pod{}, k8sutil.NodeNameIndexField,
-		k8sutil.PodNodeName); err != nil {
-		return fmt.Errorf("indexing pods by spec.nodeName: %w", err)
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&upgradev1alpha1.NodeGroupUpgrade{}).
 		Named("nodegroupupgrade").

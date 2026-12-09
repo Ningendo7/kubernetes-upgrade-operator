@@ -97,6 +97,11 @@ func assertHardenedExecutorPod(t *testing.T, job *batchv1.Job, containerName str
 	}
 	if pod.ActiveDeadlineSeconds == nil {
 		t.Errorf("expected ActiveDeadlineSeconds to be set")
+	} else if strings.Contains(containerName, "upgrade") && *pod.ActiveDeadlineSeconds < 25*60 {
+		// kubeadm can take up to 5 minutes for each of four static pods
+		// and rolls back by itself; a shorter deadline can kill it
+		// halfway through.
+		t.Errorf("upgrade pod deadline = %ds, want more than kubeadm's own worst case", *pod.ActiveDeadlineSeconds)
 	}
 	if job.Spec.TTLSecondsAfterFinished == nil {
 		t.Errorf("expected TTLSecondsAfterFinished to be set")
@@ -150,6 +155,24 @@ func assertHardenedExecutorPod(t *testing.T, job *batchv1.Job, containerName str
 	}
 	if len(pod.Volumes) != 0 {
 		t.Errorf("expected no volumes at all, got %+v", pod.Volumes)
+	}
+}
+
+// TestBuildUpgradeJob_PassesEveryPinnedChecksum: the script picks the
+// kubelet binary or package depending on how the host installed it, so it
+// needs the pin for both.
+func TestBuildUpgradeJob_PassesEveryPinnedChecksum(t *testing.T) {
+	job := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false),
+		pinnedChecksums{kubeadm: "ka", kubelet: "kb", kubeletDeb: "kd"})
+	container := job.Spec.Template.Spec.Containers[0]
+	for name, want := range map[string]string{
+		"KUBEADM_SHA256":     "ka",
+		"KUBELET_SHA256":     "kb",
+		"KUBELET_DEB_SHA256": "kd",
+	} {
+		if got := envValue(container, name); got != want {
+			t.Errorf("expected %s=%q, got %q", name, want, got)
+		}
 	}
 }
 

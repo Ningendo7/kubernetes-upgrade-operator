@@ -62,6 +62,13 @@ type EtcdQuorumStatus struct {
 // down, 2/3 passes, and upgrading either healthy node then leaves 1/3.
 // Upgrading the unhealthy node itself is allowed, since that takes no vote
 // away.
+//
+// With one or two members, quorum is every member, so restarting any of
+// them loses it whatever the batch, and requiring quorum would mean such a
+// cluster can never be upgraded. kubeadm upgrades it anyway, with writes
+// paused while the member restarts. That is allowed here when every member
+// is healthy and the batch restarts only one: the pause is then the
+// shortest the topology permits.
 func (s EtcdQuorumStatus) ToleratesLosing(nodes []string) (bool, string) {
 	if s.TotalMembers == 0 {
 		return true, ""
@@ -80,6 +87,9 @@ func (s EtcdQuorumStatus) ToleratesLosing(nodes []string) (bool, string) {
 	if remaining >= quorum {
 		return true, ""
 	}
+	if s.CannotKeepQuorum() && len(s.HealthyNodes) == s.TotalMembers && len(s.HealthyNodes)-remaining == 1 {
+		return true, ""
+	}
 	healthy := append([]string(nil), s.HealthyNodes...)
 	slices.Sort(healthy)
 	return false, fmt.Sprintf(
@@ -90,6 +100,12 @@ func (s EtcdQuorumStatus) ToleratesLosing(nodes []string) (bool, string) {
 		healthy,
 		quorum,
 	)
+}
+
+// CannotKeepQuorum reports whether restarting any single member loses
+// quorum, which is true of every etcd cluster with fewer than three members.
+func (s EtcdQuorumStatus) CannotKeepQuorum() bool {
+	return s.TotalMembers > 0 && s.TotalMembers < 3
 }
 
 // CheckEtcdQuorumViaAPIServers queries each control-plane node's own

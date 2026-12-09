@@ -140,7 +140,11 @@ func TestEtcdQuorumStatus_ToleratesLosing(t *testing.T) {
 		{"one member down, upgrading the unhealthy node", 3, []string{"cp1", "cp2"}, []string{"cp3"}, true},
 		{"five members, one down, one upgraded", 5, []string{"cp1", "cp2", "cp3", "cp4"}, []string{"cp1"}, true},
 		{"five members, two down, one upgraded", 5, []string{"cp1", "cp2", "cp3"}, []string{"cp1"}, false},
-		{"single member", 1, []string{"cp1"}, []string{"cp1"}, false},
+		{"single member, healthy", 1, []string{"cp1"}, []string{"cp1"}, true},
+		{"single member, unhealthy", 1, nil, []string{"cp1"}, false},
+		{"two members, both healthy, one upgraded", 2, []string{"cp1", "cp2"}, []string{"cp1"}, true},
+		{"two members, both upgraded at once", 2, []string{"cp1", "cp2"}, []string{"cp1", "cp2"}, false},
+		{"two members, one down, upgrading the healthy one", 2, []string{"cp1"}, []string{"cp1"}, false},
 		{"no batch yet, majority healthy", 3, []string{"cp1", "cp2"}, nil, true},
 		{"nothing to check", 0, nil, []string{"cp1"}, true},
 	}

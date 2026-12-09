@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"fmt"
 	"hash/fnv"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -165,8 +166,19 @@ func stepsFor(stage upgradev1alpha1.UpgradeStage, useApply bool) upgradeSteps {
 // fetch-alongside checksum.
 type pinnedChecksums struct {
 	kubeadm    string
+	kubelet    string
 	kubeletDeb string
 }
+
+// upgradeJobDeadline bounds one upgrade pod's run. It is longer than
+// kubeadm's own worst case: kubeadm gives each static pod it replaces (etcd,
+// API server, controller-manager, scheduler) up to 5 minutes to come up and
+// rolls a component back itself if it does not, and it rides out an etcd
+// that has lost quorum by waiting. Killing it sooner can cut it off halfway
+// through swapping a manifest, which is worse than letting it finish or
+// roll back. A node that is really stuck is caught earlier by the group's
+// NotReady bound.
+const upgradeJobDeadline = 30 * time.Minute
 
 // buildUpgradeJob constructs the privileged, node-pinned Job that performs
 // the given in-place upgrade steps on nodeName for one stage.
@@ -186,12 +198,13 @@ func buildUpgradeJob(
 		targetVersion: targetVersion,
 		container:     "kubeadm-upgrade",
 		backoffLimit:  2,
-		deadline:      900,
+		deadline:      int64(upgradeJobDeadline / time.Second),
 		env: []corev1.EnvVar{
 			{Name: "TARGET_VERSION", Value: targetVersion},
 			{Name: "UPGRADE_MODE", Value: upgradeMode},
 			{Name: "UPGRADE_KUBELET", Value: boolEnv(steps.kubelet)},
 			{Name: "KUBEADM_SHA256", Value: sums.kubeadm},
+			{Name: "KUBELET_SHA256", Value: sums.kubelet},
 			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
 		},

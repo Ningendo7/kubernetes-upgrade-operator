@@ -34,9 +34,9 @@ import (
 func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	membershipChanged, err := r.refreshMembership(ctx, ku)
-	if err != nil {
-		return ctrl.Result{}, err
+	membershipChanged, failure, err := r.refreshMembership(ctx, ku)
+	if err != nil || failure != "" {
+		return r.failOnMembership(ctx, ku, failure, err)
 	}
 
 	var children upgradev1alpha1.NodeGroupUpgradeList

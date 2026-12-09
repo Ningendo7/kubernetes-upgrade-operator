@@ -843,8 +843,19 @@ func TestAdapter_Preflight_ModeForEachNode(t *testing.T) {
 	cases := []struct {
 		name  string
 		group *upgradev1alpha1.NodeGroupUpgrade
-		want  map[string]string
+		// joined, when set, is passed as PreflightNodes.
+		joined []string
+		want   map[string]string
+		// absent names nodes that must get no preflight job.
+		absent []string
 	}{
+		{
+			name:   "control-plane node that joined later is checked alone, never as apply",
+			group:  preflightGroup(upgradev1alpha1.RoleControlPlane, "n-1"),
+			joined: []string{"n-2"},
+			want:   map[string]string{"n-2": "node"},
+			absent: []string{"n-1"},
+		},
 		{
 			name:  "workers never run apply",
 			group: preflightGroup(upgradev1alpha1.RoleWorker, "n-1", "n-2"),
@@ -859,9 +870,14 @@ func TestAdapter_Preflight_ModeForEachNode(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newAdapterTestClient(nodeAt("n-1", "v1.30.14"), nodeAt("n-2", "v1.30.14"))
-			uc := provider.UpgradeContext{Client: c, Group: tc.group, TargetVersion: target}
+			uc := provider.UpgradeContext{Client: c, Group: tc.group, TargetVersion: target, PreflightNodes: tc.joined}
 			if _, _, err := (&Adapter{}).Preflight(context.Background(), uc); err != nil {
 				t.Fatal(err)
+			}
+			for _, node := range tc.absent {
+				if _, ok := getPreflightJob(t, c, node, target); ok {
+					t.Errorf("expected no preflight job for %s", node)
+				}
 			}
 			for node, want := range tc.want {
 				job, ok := getPreflightJob(t, c, node, target)

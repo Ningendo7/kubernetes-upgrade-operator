@@ -133,6 +133,10 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 		if ok, reason := etcdctlQuorum.ToleratesLosing(batch); !ok {
 			return false, "etcdctl checks: " + reason, nil
 		}
+		if etcdctlQuorum.CannotKeepQuorum() {
+			uc.Log.Info("Upgrading with an etcd too small to keep quorum; writes pause while its member restarts",
+				"members", etcdctlQuorum.TotalMembers, "nodes", batch)
+		}
 	}
 
 	return true, "", nil
@@ -158,14 +162,19 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 	if uc.Group == nil {
 		return true, "", nil
 	}
-	nodes, err := nodesBelowTarget(ctx, uc)
+	names := uc.Group.Spec.Nodes
+	if len(uc.PreflightNodes) > 0 {
+		names = uc.PreflightNodes
+	}
+	nodes, err := nodesBelowTarget(ctx, uc, names)
 	if err != nil {
 		return false, "", err
 	}
 	// BeginBatch gives "apply" to the first node it dispatches, which is the
-	// first node in spec order still below the target.
+	// first node in spec order still below the target. A node that joined
+	// later is never that node.
 	applyNode := ""
-	if uc.Group.Spec.Role == upgradev1alpha1.RoleControlPlane && len(nodes) > 0 &&
+	if uc.Group.Spec.Role == upgradev1alpha1.RoleControlPlane && len(nodes) > 0 && len(uc.PreflightNodes) == 0 &&
 		isFirstControlPlaneUpgrade(uc.Group, uc.TargetVersion) {
 		applyNode = nodes[0].Name
 	}
@@ -239,13 +248,13 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 	return true, strings.Join(failures, "; "), nil
 }
 
-// nodesBelowTarget returns the group's nodes, in spec order, whose kubelet
-// is still below the target. Nodes already there are skipped by the
-// upgrade too (see skipNodesAtTarget in the controller), and a node that
-// no longer exists has nothing to check.
-func nodesBelowTarget(ctx context.Context, uc provider.UpgradeContext) ([]corev1.Node, error) {
-	nodes := make([]corev1.Node, 0, len(uc.Group.Spec.Nodes))
-	for _, name := range uc.Group.Spec.Nodes {
+// nodesBelowTarget returns the named nodes, in order, whose kubelet is
+// still below the target. Nodes already there are skipped by the upgrade
+// too (see skipNodesAtTarget in the controller), and a node that no longer
+// exists has nothing to check.
+func nodesBelowTarget(ctx context.Context, uc provider.UpgradeContext, names []string) ([]corev1.Node, error) {
+	nodes := make([]corev1.Node, 0, len(names))
+	for _, name := range names {
 		var node corev1.Node
 		if err := uc.Client.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -414,7 +423,7 @@ func pinnedSumsFor(targetVersion string, node corev1.Node) (pinnedChecksums, err
 		}
 		return pinnedChecksums{}, fmt.Errorf("refusing to upgrade node %q: %w", node.Name, err)
 	}
-	return pinnedChecksums{kubeadm: set.Kubeadm, kubeletDeb: set.KubeletDeb}, nil
+	return pinnedChecksums{kubeadm: set.Kubeadm, kubelet: set.Kubelet, kubeletDeb: set.KubeletDeb}, nil
 }
 
 func stageOf(group *upgradev1alpha1.NodeGroupUpgrade) upgradev1alpha1.UpgradeStage {
@@ -500,8 +509,10 @@ func (a *Adapter) PollBatch(
 
 // missingJobWindow bounds how long after a node's upgrade started its Job
 // is still created again when it disappears. Past it the node fails, so
-// something that keeps deleting the Job cannot keep the upgrade looping.
-const missingJobWindow = 30 * time.Minute
+// something that keeps deleting the Job cannot keep the upgrade looping. It
+// is twice one pod's deadline, so a Job lost near the end of a long but
+// healthy run is still replaced.
+const missingJobWindow = 2 * upgradeJobDeadline
 
 // replaceMissingJob handles a node whose executor Job has disappeared
 // mid-upgrade: deleted by hand or by a cleanup tool, or removed by its TTL
@@ -604,8 +615,8 @@ func releaseStrandedPods(
 // before its node fails. The kubelet keeps retrying a failed pull, so a
 // registry blip clears up within it; past it the image is most likely
 // missing, misnamed or unreachable, which would otherwise fail the node
-// only once every pod of the Job has run out its activeDeadlineSeconds,
-// up to 45 minutes later and without saying why.
+// only once every pod of the Job has run out its activeDeadlineSeconds
+// (see upgradeJobDeadline), over an hour later and without saying why.
 const imagePullGrace = 5 * time.Minute
 
 // imagePullFailure describes the first of pods that has been unable to

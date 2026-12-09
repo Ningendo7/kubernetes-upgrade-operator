@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,5 +134,32 @@ func TestWaitForAPIServer(t *testing.T) {
 	waitForAPIServer(func() error { return errors.New("connection refused") }, 100*time.Millisecond, 10*time.Millisecond)
 	if waited := time.Since(start); waited > time.Second {
 		t.Errorf("waited %s for an API server that never answered, want about the 100ms limit", waited)
+	}
+}
+
+// TestSetMemoryLimit: the runtime's soft limit is 90% of the container's,
+// and an explicit GOMEMLIMIT or an unreadable limit leaves it alone.
+func TestSetMemoryLimit(t *testing.T) {
+	original := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(original) })
+
+	cases := []struct {
+		name           string
+		container, env string
+		want           int64
+	}{
+		{"container limit", "134217728", "", 134217728 / 10 * 9},
+		{"GOMEMLIMIT set", "134217728", "100MiB", original},
+		{"no limit", "", "", original},
+		{"unreadable limit", "128Mi", "", original},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			debug.SetMemoryLimit(original)
+			setMemoryLimit(tc.container, tc.env)
+			if got := debug.SetMemoryLimit(-1); got != tc.want {
+				t.Errorf("memory limit = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }

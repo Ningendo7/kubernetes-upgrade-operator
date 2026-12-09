@@ -33,8 +33,8 @@ import (
 func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	if _, err := r.refreshMembership(ctx, ku); err != nil {
-		return ctrl.Result{}, err
+	if _, failure, err := r.refreshMembership(ctx, ku); err != nil || failure != "" {
+		return r.failOnMembership(ctx, ku, failure, err)
 	}
 
 	var child upgradev1alpha1.NodeGroupUpgrade
@@ -80,6 +80,19 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
+}
+
+// failOnMembership returns err to be retried, or fails the upgrade with
+// failure: a node that joined would refuse it, which is the same verdict
+// a preflight failure gives at Prechecks.
+func (r *KubernetesUpgradeReconciler) failOnMembership(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade,
+	failure string, err error) (ctrl.Result, error) {
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+	ku.Status.Message = failure
+	return ctrl.Result{}, r.updateStatus(ctx, ku)
 }
 
 func currentlyUpgradingNode(progress []upgradev1alpha1.NodeProgress) string {

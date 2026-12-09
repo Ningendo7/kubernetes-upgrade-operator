@@ -91,6 +91,63 @@ func TestAdapter_Replace_StillInProgressBeforeDeletion(t *testing.T) {
 	}
 }
 
+// TestAdapter_InPlace_HasKubeadmSafeguards: an InPlace group runs the
+// kubeadm executor, so it is preflighted, staged and cleaned up like a
+// kubeadm group; a Replace group is not preflighted.
+func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
+	ctx := context.Background()
+	node := &corev1.Node{Name: "worker-1", Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{
+		Architecture: "amd64", KubeletVersion: "v1.30.14",
+	}}}
+	group := func(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupUpgrade {
+		return &upgradev1alpha1.NodeGroupUpgrade{
+			Name: "group", Namespace: "default", UID: "group-uid",
+			Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+				Strategy: s, Role: upgradev1alpha1.RoleWorker, Nodes: []string{node.Name},
+			},
+		}
+	}
+	countJobs := func(c client.Client) int {
+		var jobs batchv1.JobList
+		if err := c.List(ctx, &jobs); err != nil {
+			t.Fatalf("listing jobs: %v", err)
+		}
+		return len(jobs.Items)
+	}
+	a := &Adapter{inPlace: &kubeadm.Adapter{}}
+
+	if !provider.StagesControlPlane(a) {
+		t.Error("expected an InPlace control plane to be staged as for kubeadm")
+	}
+
+	t.Run("InPlace is preflighted and its jobs stopped on abandon", func(t *testing.T) {
+		c := newGenericTestClient(node.DeepCopy())
+		uc := provider.UpgradeContext{Client: c, Group: group(upgradev1alpha1.StrategyInPlace), TargetVersion: "v1.31.14"}
+		done, _, err := provider.Preflight(ctx, a, uc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done || countJobs(c) != 1 {
+			t.Fatalf("expected a running preflight job, got done=%v jobs=%d", done, countJobs(c))
+		}
+		if err := provider.Abandon(ctx, a, uc); err != nil {
+			t.Fatal(err)
+		}
+		if n := countJobs(c); n != 0 {
+			t.Errorf("expected abandon to stop the preflight job, %d left", n)
+		}
+	})
+
+	t.Run("Replace is not preflighted", func(t *testing.T) {
+		c := newGenericTestClient(node.DeepCopy())
+		uc := provider.UpgradeContext{Client: c, Group: group(upgradev1alpha1.StrategyReplace), TargetVersion: "v1.31.14"}
+		done, failure, err := provider.Preflight(ctx, a, uc)
+		if err != nil || !done || failure != "" || countJobs(c) != 0 {
+			t.Errorf("got done=%v failure=%q err=%v jobs=%d, want done with no jobs", done, failure, err, countJobs(c))
+		}
+	})
+}
+
 func TestAdapter_InPlace_DelegatesToKubeadmExecutor(t *testing.T) {
 	c := newGenericTestClient()
 	a := &Adapter{inPlace: &kubeadm.Adapter{}}

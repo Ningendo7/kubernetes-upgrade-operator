@@ -24,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -407,20 +410,27 @@ func TestStagedControlPlane_NodeJoiningDuringKubeletStage(t *testing.T) {
 }
 
 // TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass: only
-// control-plane groups of a staging adapter take two passes.
+// InPlace control-plane groups of a staging adapter take two passes.
 func TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass(t *testing.T) {
 	cases := []struct {
-		name   string
-		staged bool
-		role   upgradev1alpha1.NodeGroupRole
+		name     string
+		staged   bool
+		role     upgradev1alpha1.NodeGroupRole
+		strategy upgradev1alpha1.NodeGroupStrategy
 	}{
-		{"worker group of a staging adapter", true, upgradev1alpha1.RoleWorker},
-		{"control-plane group of a single-pass adapter", false, upgradev1alpha1.RoleControlPlane},
+		{"worker group of a staging adapter", true, upgradev1alpha1.RoleWorker, upgradev1alpha1.StrategyInPlace},
+		{"control-plane group of a single-pass adapter", false, upgradev1alpha1.RoleControlPlane, upgradev1alpha1.StrategyInPlace},
+		{"Replace control-plane group of a staging adapter", true, upgradev1alpha1.RoleControlPlane, upgradev1alpha1.StrategyReplace},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := &stagedSimAdapter{target: "v1.31.0", staged: tc.staged, components: map[string]bool{}}
-			_, ng := runGroupToCompletion(t, adapter, tc.role, "n1", "n2")
+			r, ng := newGroupHarness(t, adapter, tc.role, readyNode("n1", "v1.30.14"), readyNode("n2", "v1.30.14"))
+			ng.Spec.Strategy = tc.strategy
+			if err := r.Update(context.Background(), ng); err != nil {
+				t.Fatal(err)
+			}
+			ng = reconcileUntilDone(t, r, ng)
 			if ng.Status.Phase != upgradev1alpha1.NGComplete {
 				t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)
 			}
@@ -728,5 +738,53 @@ func TestDrainStuck_ShownOnTheUpgrade(t *testing.T) {
 	if meta.FindStatusCondition(got.Status.Conditions, drainStuckConditionType) != nil || got.Status.Message != "" {
 		t.Errorf("after the group finished: conditions = %+v, message = %q; want no DrainStuck",
 			got.Status.Conditions, got.Status.Message)
+	}
+}
+
+// TestClientOptions_LargeOrChurningTypesAreReadLive: Pods, Leases and
+// DaemonSets are never cached (see ClientOptions), so the operator's memory
+// does not grow with the number of pods or nodes in the cluster, and only
+// Jobs in the executor namespace are cached.
+func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
+	live := map[string]bool{}
+	for _, obj := range ClientOptions().Cache.DisableFor {
+		live[fmt.Sprintf("%T", obj)] = true
+	}
+	for _, want := range []client.Object{&corev1.Pod{}, &coordinationv1.Lease{}, &appsv1.DaemonSet{}} {
+		if !live[fmt.Sprintf("%T", want)] {
+			t.Errorf("%T is cached, want it read live", want)
+		}
+	}
+
+	opts := CacheOptions("executor-ns")
+	for obj, by := range opts.ByObject {
+		if _, ok := obj.(*batchv1.Job); ok {
+			if _, scoped := by.Namespaces["executor-ns"]; !scoped || len(by.Namespaces) != 1 {
+				t.Errorf("Jobs cached in %v, want only executor-ns", by.Namespaces)
+			}
+		}
+		if _, ok := obj.(*corev1.Node); ok {
+			node := &corev1.Node{
+				Name: "n", ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+				Status: corev1.NodeStatus{
+					Images:   []corev1.ContainerImage{{Names: []string{"registry.example/app:v1"}}},
+					NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.31.0"},
+				},
+			}
+			out, err := by.Transform(node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slim, ok := out.(*corev1.Node)
+			if !ok {
+				t.Fatalf("transform returned %T", out)
+			}
+			if slim.Status.Images != nil || slim.ManagedFields != nil {
+				t.Errorf("cached Node keeps images %v and managed fields %v", slim.Status.Images, slim.ManagedFields)
+			}
+			if slim.Status.NodeInfo.KubeletVersion != "v1.31.0" {
+				t.Errorf("cached Node lost its kubelet version")
+			}
+		}
 	}
 }
