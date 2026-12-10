@@ -33,6 +33,9 @@ export KUBEADM_SHA256="${KUBEADM_SHA256:-}"
 export KUBELET_SHA256="${KUBELET_SHA256:-}"
 export KUBELET_DEB_SHA256="${KUBELET_DEB_SHA256:-}"
 export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
+# Comma-separated kubeadm preflight checks the cluster admin chose to
+# ignore on every node (see SetIgnorePreflightErrors); empty ignores none.
+export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
 
 # Everything from here on runs against the HOST's own namespaces - its own
 # filesystem, network, and binaries (curl, apt-get/dnf, kubeadm, systemctl),
@@ -89,13 +92,19 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
   # touched: it expects the currently-running kubelet during its own
   # health checks and manifest updates. Upgrading kubelet first risks it
   # picking up control-plane manifests kubeadm has not finished writing yet.
-  if [ "${UPGRADE_MODE}" = "apply" ]; then
-    # Preflight errors are not ignored: the operator ran these same checks
-    # on every node before starting (see preflight.sh), so one failing now
-    # means the node changed since, and kubeadm should stop.
-    "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y
+  # Only the checks the cluster admin listed are ignored: the operator ran
+  # these same checks on every node before starting (see preflight.sh), so
+  # any other one failing now means the node changed since, and kubeadm
+  # should stop.
+  if [ -n "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" ]; then
+    set -- "--ignore-preflight-errors=${KUBEADM_IGNORE_PREFLIGHT_ERRORS}"
   else
-    "${KUBEADM_BIN}" upgrade node
+    set --
+  fi
+  if [ "${UPGRADE_MODE}" = "apply" ]; then
+    "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y "$@"
+  else
+    "${KUBEADM_BIN}" upgrade node "$@"
   fi
 fi
 

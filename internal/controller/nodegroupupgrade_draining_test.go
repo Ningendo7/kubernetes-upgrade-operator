@@ -788,3 +788,33 @@ func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
 		}
 	}
 }
+
+func TestPollAfter_FastAtFirstThenSlow(t *testing.T) {
+	ago := func(d time.Duration) *metav1.Time { at := metav1.NewTime(time.Now().Add(-d)); return &at }
+	for _, tc := range []struct {
+		name  string
+		since *metav1.Time
+		want  time.Duration
+	}{
+		{"just started", ago(time.Second), fastPoll},
+		{"lasting", ago(fastPollWindow + time.Second), slowPoll},
+		{"start unknown", nil, slowPoll},
+	} {
+		if got := pollAfter(tc.since); got != tc.want {
+			t.Errorf("%s: pollAfter = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+
+	ng := &upgradev1alpha1.NodeGroupUpgrade{}
+	ng.Status.NodeProgress = []upgradev1alpha1.NodeProgress{
+		{Name: "a", StartedAt: ago(30 * time.Second)},
+		{Name: "b", StartedAt: ago(2 * time.Minute)},
+		{Name: "c"},
+	}
+	if got := batchStartedAt(ng, []string{"a", "b", "c", "gone"}); got == nil || !got.Equal(ng.Status.NodeProgress[1].StartedAt) {
+		t.Errorf("batchStartedAt = %v, want the earliest start, b's", got)
+	}
+	if got := batchStartedAt(ng, []string{"c"}); got != nil {
+		t.Errorf("batchStartedAt of an unstarted node = %v, want nil", got)
+	}
+}

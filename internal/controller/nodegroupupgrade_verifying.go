@@ -79,7 +79,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileVerifying(ctx context.Context, ng 
 				return ctrl.Result{}, err
 			}
 		}
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: pollAfter(ng.Status.WaitingSince)}, nil
 	}
 	endWait(ng)
 

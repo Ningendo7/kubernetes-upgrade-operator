@@ -76,7 +76,7 @@ func TestBuildEtcdctlHealthCheckJob_HardenedAndNarrower(t *testing.T) {
 
 func TestCheckEtcdQuorumViaEtcdctl_NoNodesTriviallyHealthy(t *testing.T) {
 	c := newAdapterTestClient()
-	done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nil, "v3.5.24")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nil, "v3.5.24", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -89,7 +89,7 @@ func TestCheckEtcdQuorumViaEtcdctl_CreatesJobsAndWaits(t *testing.T) {
 	c := newAdapterTestClient()
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	done, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "v3.5.24")
+	done, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "v3.5.24", "uid-cp")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -102,6 +102,11 @@ func TestCheckEtcdQuorumViaEtcdctl_CreatesJobsAndWaits(t *testing.T) {
 		key := client.ObjectKey{Namespace: ExecutorNamespace, Name: etcdctlCheckJobName(n.Name)}
 		if err := c.Get(context.Background(), key, &job); err != nil {
 			t.Errorf("expected a job to have been created for node %q: %v", n.Name, err)
+			continue
+		}
+		// The label is how the asking group hears that the check finished.
+		if got := job.Labels[groupUIDLabel]; got != "uid-cp" {
+			t.Errorf("job for node %q has group label %q, want uid-cp", n.Name, got)
 		}
 	}
 }
@@ -148,7 +153,7 @@ func TestCheckEtcdQuorumViaEtcdctl_MajorityArithmetic(t *testing.T) {
 				}
 			}
 
-			done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "v3.5.24")
+			done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "v3.5.24", "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -210,13 +215,13 @@ func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 	c := newAdapterTestClient()
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
 		t.Fatalf("pass 1: done=%v err=%v, want jobs created and not done", done, err)
 	}
 
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-3", batchv1.JobComplete, time.Now())
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
 		t.Fatalf("pass 2: done=%v err=%v, want not done while cp-2 runs", done, err)
 	}
 	for _, n := range []string{"cp-1", "cp-3"} {
@@ -226,7 +231,7 @@ func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 	}
 
 	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", "")
 	if err != nil || !done || !status.Healthy || status.HealthyMembers != 3 {
 		t.Fatalf("pass 3: done=%v status=%+v err=%v, want a healthy 3/3 verdict", done, status, err)
 	}
@@ -244,11 +249,11 @@ func TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun(t *testing.T) {
 	c := newAdapterTestClient()
 	nodes := []corev1.Node{testNode("cp-1")}
 
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil {
 		t.Fatal(err)
 	}
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now().Add(-time.Hour))
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
 		t.Fatalf("done=%v err=%v, want the stale result discarded", done, err)
 	}
 	if jobExists(t, c, "cp-1") {
@@ -264,13 +269,13 @@ func TestCheckEtcdQuorumViaEtcdctl_NamesHealthyMembers(t *testing.T) {
 	c := newAdapterTestClient()
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24"); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil {
 		t.Fatal(err)
 	}
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-3", batchv1.JobFailed, time.Now())
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", "")
 	if err != nil || !done {
 		t.Fatalf("done=%v err=%v, want a verdict", done, err)
 	}

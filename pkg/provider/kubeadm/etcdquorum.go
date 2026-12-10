@@ -156,11 +156,13 @@ func pinnedEtcdctlSHA(etcdVersion string, node corev1.Node) (string, error) {
 // arithmetic exactly. Each nodes check runs as its own short-lived Job;
 // done is false while any of them is still pending or running, in which
 // case the caller should retry later rather than treat this as a result.
+// owner is the UID of the group asking, set on the Jobs it creates so that
+// group is reconciled as soon as they finish; empty sets none.
 func CheckEtcdQuorumViaEtcdctl(
 	ctx context.Context,
 	c client.Client,
 	cpNodes []corev1.Node,
-	etcdVersion string,
+	etcdVersion, owner string,
 ) (done bool, status k8sutil.EtcdQuorumStatus, err error) {
 	if len(cpNodes) == 0 {
 		return true, k8sutil.EtcdQuorumStatus{Healthy: true, Reason: "no control-plane nodes to check"}, nil
@@ -190,6 +192,9 @@ func CheckEtcdQuorumViaEtcdctl(
 				return false, k8sutil.EtcdQuorumStatus{}, shaErr
 			}
 			newJob := buildEtcdctlHealthCheckJob(node.Name, etcdVersion, etcdctlSHA)
+			if owner != "" {
+				newJob.Labels[groupUIDLabel] = owner
+			}
 			if createErr := c.Create(ctx, newJob); createErr != nil && !apierrors.IsAlreadyExists(createErr) {
 				return false, k8sutil.EtcdQuorumStatus{}, fmt.Errorf(
 					"creating etcdctl health check job for node %q: %w",

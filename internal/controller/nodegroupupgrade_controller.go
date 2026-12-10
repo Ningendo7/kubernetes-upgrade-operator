@@ -19,8 +19,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -30,9 +32,14 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -85,6 +92,11 @@ type NodeGroupUpgradeReconciler struct {
 	// which draining always leaves in place - see k8sutil.DrainOptions.
 	// Empty when unknown, e.g. running outside the cluster.
 	SelfPod types.NamespacedName
+
+	// prechecks holds, per group UID, the batch whose precheck passed just
+	// before it was cordoned (a precheckPass), so a quick drain does not
+	// have to wait for a second precheck. See precheckReuseWindow.
+	prechecks sync.Map
 }
 
 // +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
@@ -396,12 +408,68 @@ func needsReset(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
 	return ng.Status.NodeProgress[0].ToVersion != ng.Spec.TargetVersion
 }
 
+// groupUIDIndex indexes NodeGroupUpgrades by UID, the value adapters put
+// in provider.GroupUIDLabel on the Jobs they create.
+const groupUIDIndex = "metadata.uid"
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *NodeGroupUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &upgradev1alpha1.NodeGroupUpgrade{},
+		groupUIDIndex, func(o client.Object) []string { return []string{string(o.GetUID())} }); err != nil {
+		return fmt.Errorf("indexing NodeGroupUpgrades by UID: %w", err)
+	}
+	// A group waits on its executor Jobs (the upgrade itself, and the etcd
+	// health checks of a control-plane precheck), and is reconciled the
+	// moment one finishes. The periodic requeue stays as the fallback.
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&upgradev1alpha1.NodeGroupUpgrade{}).
+		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.groupOfJob),
+			builder.WithPredicates(jobFinished)).
 		Named("nodegroupupgrade").
 		Complete(r)
+}
+
+// groupOfJob maps an executor Job to the group named by its
+// provider.GroupUIDLabel, if that group still exists.
+func (r *NodeGroupUpgradeReconciler) groupOfJob(ctx context.Context, obj client.Object) []reconcile.Request {
+	uid := obj.GetLabels()[provider.GroupUIDLabel]
+	if uid == "" {
+		return nil
+	}
+	var groups upgradev1alpha1.NodeGroupUpgradeList
+	if err := r.List(ctx, &groups, client.MatchingFields{groupUIDIndex: uid}); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not look up the NodeGroupUpgrade of a finished Job", "job", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(groups.Items))
+	for i := range groups.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&groups.Items[i])})
+	}
+	return requests
+}
+
+// jobFinished passes only the update in which a Job completes or fails.
+// Creation is left out: a group creates its own Jobs, and after a restart
+// every group is reconciled anyway.
+var jobFinished = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		oldJob, okOld := e.ObjectOld.(*batchv1.Job)
+		newJob, okNew := e.ObjectNew.(*batchv1.Job)
+		return okOld && okNew && !jobDone(oldJob) && jobDone(newJob)
+	},
+}
+
+// jobDone reports whether a Job has reached Complete or Failed.
+func jobDone(job *batchv1.Job) bool {
+	for _, c := range job.Status.Conditions {
+		if c.Status == corev1.ConditionTrue && (c.Type == batchv1.JobComplete || c.Type == batchv1.JobFailed) {
+			return true
+		}
+	}
+	return false
 }
 
 // Fallbacks for groups created before the CRD defaulted these fields.
@@ -423,6 +491,26 @@ func secondsOr(v *int32, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return time.Duration(*v) * time.Second
+}
+
+// Polling intervals for waits nothing watched can end: a drain waiting for
+// evicted pods to go, and a batch waiting for its system pods (pods are not
+// cached, see ClientOptions). Both usually end within seconds, so they are
+// looked at often at first. One that lasts, behind a PodDisruptionBudget or
+// on a node slow to come back, is looked at less often, as each look lists
+// pods and retries evictions against the API server.
+const (
+	fastPoll       = 5 * time.Second
+	fastPollWindow = time.Minute
+	slowPoll       = 15 * time.Second
+)
+
+// pollAfter is when to look again at a wait that began at since.
+func pollAfter(since *metav1.Time) time.Duration {
+	if since != nil && time.Since(since.Time) < fastPollWindow {
+		return fastPoll
+	}
+	return slowPoll
 }
 
 // trackWait records the start of a wait the first time it is called and

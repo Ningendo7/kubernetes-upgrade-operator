@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -76,7 +77,9 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		// polling, launch extra etcdctl Jobs onto the node being upgraded,
 		// and could fail the group while its upgrade is still running on
 		// the host. Post-batch health is Verify's job.
-		if passed, res, err := r.precheckGate(ctx, ng, adapter, uc, active); !passed {
+		if r.recentPrecheck(ng, active) {
+			log.Info("Dispatching batch on the precheck that passed before it was cordoned", "nodes", active)
+		} else if passed, res, err := r.precheckGate(ctx, ng, adapter, uc, active); !passed {
 			return res, err
 		}
 
@@ -212,7 +215,36 @@ func (r *NodeGroupUpgradeReconciler) precheckNextBatch(ctx context.Context, ng *
 			probe.Status.NodeProgress[idx].StartedAt = &now
 		}
 	}
-	return r.precheckGate(ctx, ng, adapter, r.upgradeContext(ctx, probe), nil)
+	passed, res, err = r.precheckGate(ctx, ng, adapter, r.upgradeContext(ctx, probe), nil)
+	if passed {
+		r.prechecks.Store(ng.UID, precheckPass{batch: slices.Sorted(slices.Values(next)), at: time.Now()})
+	}
+	return passed, res, err
+}
+
+// precheckReuseWindow is how long a precheck that passed just before a
+// batch was cordoned still counts when the batch is dispatched. The check
+// before dispatch is there for drains that take minutes, during which
+// health can change; a batch drained sooner is dispatched on the first
+// result instead of waiting for another round of etcd health Jobs. The
+// result is kept in memory only, so after a restart the check runs again.
+const precheckReuseWindow = 30 * time.Second
+
+// precheckPass records which batch passed the precheck, and when.
+type precheckPass struct {
+	batch []string // sorted
+	at    time.Time
+}
+
+// recentPrecheck reports whether this exact batch passed the precheck
+// within precheckReuseWindow. A pass counts once: it is cleared either way.
+func (r *NodeGroupUpgradeReconciler) recentPrecheck(ng *upgradev1alpha1.NodeGroupUpgrade, batch []string) bool {
+	v, ok := r.prechecks.LoadAndDelete(ng.UID)
+	if !ok {
+		return false
+	}
+	pass, ok := v.(precheckPass)
+	return ok && time.Since(pass.at) <= precheckReuseWindow && slices.Equal(pass.batch, slices.Sorted(slices.Values(batch)))
 }
 
 // precheckGate runs the provider's precheck and reports whether the batch

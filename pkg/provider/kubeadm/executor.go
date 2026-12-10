@@ -19,7 +19,9 @@ package kubeadm
 import (
 	"fmt"
 	"hash/fnv"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -27,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
 var (
@@ -134,6 +137,56 @@ func artifactSourceEnv() []corev1.EnvVar {
 	return env
 }
 
+// ignorePreflightErrors lists kubeadm preflight checks whose failure is
+// reported as a warning rather than stopping the upgrade, both in the
+// preflight Jobs and in the upgrade itself. Some hosts fail a check that
+// says nothing about whether the upgrade is safe there, above all
+// SystemVerification on kernels whose config kubeadm cannot read. Such a
+// cluster was usually created with the same check ignored, and could not
+// be upgraded at all without this. Empty by default.
+var ignorePreflightErrors string
+
+// ignorePreflightErrorsEnv passes ignorePreflightErrors to the executor
+// scripts, which hand it to kubeadm's --ignore-preflight-errors.
+const ignorePreflightErrorsEnv = "KUBEADM_IGNORE_PREFLIGHT_ERRORS"
+
+// preflightCheckName matches kubeadm's check names, such as
+// SystemVerification, Port-10250 or FileContent--proc-sys-net-ipv4-ip_forward.
+var preflightCheckName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// SetIgnorePreflightErrors sets the comma-separated kubeadm preflight
+// checks every node ignores; an empty value ignores none. "all" is refused,
+// in any case, as kubeadm reads it: it would also silence the checks that
+// guard the cluster rather than the host, such as ControlPlaneNodesReady.
+func SetIgnorePreflightErrors(value string) error {
+	if value == "" {
+		ignorePreflightErrors = ""
+		return nil
+	}
+	names := strings.Split(value, ",")
+	for i, name := range names {
+		name = strings.TrimSpace(name)
+		if strings.EqualFold(name, "all") {
+			return fmt.Errorf("ignoring all preflight checks is not allowed; name the checks to ignore")
+		}
+		if !preflightCheckName.MatchString(name) {
+			return fmt.Errorf("%q is not a kubeadm preflight check name", name)
+		}
+		names[i] = name
+	}
+	ignorePreflightErrors = strings.Join(names, ",")
+	return nil
+}
+
+// ignorePreflightEnv is the environment for ignorePreflightErrors, empty
+// when no check is ignored.
+func ignorePreflightEnv() []corev1.EnvVar {
+	if ignorePreflightErrors == "" {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: ignorePreflightErrorsEnv, Value: ignorePreflightErrors}}
+}
+
 func boolEnv(b bool) string {
 	if b {
 		return "true"
@@ -155,8 +208,9 @@ const (
 	// names are deterministic per node, target and stage, so an upgrade
 	// that is deleted and recreated asks for the same names, and a
 	// finished Job left from the old one must not be read as the new
-	// one's result.
-	groupUIDLabel = "upgrade.k8s-upgrade-operator/group-uid"
+	// one's result. It is also what tells the controller which group to
+	// reconcile when a Job finishes.
+	groupUIDLabel = provider.GroupUIDLabel
 )
 
 // jobNameFor deterministically names the executor Job for a given node,
@@ -243,7 +297,7 @@ func buildUpgradeJob(
 		container:     "kubeadm-upgrade",
 		backoffLimit:  2,
 		deadline:      int64(upgradeJobDeadline / time.Second),
-		env: []corev1.EnvVar{
+		env: append([]corev1.EnvVar{
 			{Name: "TARGET_VERSION", Value: targetVersion},
 			{Name: "UPGRADE_MODE", Value: upgradeMode},
 			{Name: "UPGRADE_KUBELET", Value: boolEnv(steps.kubelet)},
@@ -251,7 +305,7 @@ func buildUpgradeJob(
 			{Name: "KUBELET_SHA256", Value: sums.kubelet},
 			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
-		},
+		}, ignorePreflightEnv()...),
 	})
 }
 
@@ -281,12 +335,14 @@ func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA string) *batchv
 		// node's answer.
 		backoffLimit: 1,
 		deadline:     300,
-		env: []corev1.EnvVar{
+		// The same checks are ignored here as in the upgrade, so preflight
+		// passes exactly when the upgrade's own checks will.
+		env: append([]corev1.EnvVar{
 			{Name: "TARGET_VERSION", Value: targetVersion},
 			{Name: "PREFLIGHT_MODE", Value: mode},
 			{Name: "KUBEADM_SHA256", Value: kubeadmSHA},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
-		},
+		}, ignorePreflightEnv()...),
 	})
 }
 

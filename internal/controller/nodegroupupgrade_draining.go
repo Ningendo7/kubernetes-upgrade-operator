@@ -151,7 +151,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 		if err := r.updateStatus(ctx, ng); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: pollAfter(batchStartedAt(ng, active))}, nil
 	}
 
 	clearStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType)
@@ -255,6 +255,22 @@ func findNodeProgress(progress []upgradev1alpha1.NodeProgress, name string) int 
 		}
 	}
 	return -1
+}
+
+// batchStartedAt is when the earliest of the named nodes started, or nil if
+// none has.
+func batchStartedAt(ng *upgradev1alpha1.NodeGroupUpgrade, names []string) *metav1.Time {
+	var earliest *metav1.Time
+	for _, name := range names {
+		idx := findNodeProgress(ng.Status.NodeProgress, name)
+		if idx == -1 {
+			continue
+		}
+		if at := ng.Status.NodeProgress[idx].StartedAt; at != nil && (earliest == nil || at.Before(earliest)) {
+			earliest = at
+		}
+	}
+	return earliest
 }
 
 // nextBatchFor picks the next nodes to start from status.nodeProgress,

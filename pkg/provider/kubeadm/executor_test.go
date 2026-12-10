@@ -223,6 +223,46 @@ func TestArtifactSources_ReachEveryExecutorJob(t *testing.T) {
 	}
 }
 
+func TestIgnorePreflightErrors(t *testing.T) {
+	t.Cleanup(func() { _ = SetIgnorePreflightErrors("") })
+	jobs := func() map[string]*batchv1.Job {
+		return map[string]*batchv1.Job{
+			"upgrade":   buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
+			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", ""),
+		}
+	}
+	for kind, job := range jobs() {
+		if got := envValue(job.Spec.Template.Spec.Containers[0], ignorePreflightErrorsEnv); got != "" {
+			t.Errorf("%s Job ignores %q with nothing configured", kind, got)
+		}
+	}
+
+	for _, bad := range []string{"all", "ALL", "SystemVerification,All", "Swap;reboot", "$(id)", "Swap,,NumCPU", " "} {
+		if err := SetIgnorePreflightErrors(bad); err == nil {
+			t.Errorf("expected %q to be refused", bad)
+		}
+	}
+
+	if err := SetIgnorePreflightErrors(" SystemVerification, FileContent--proc-sys-net-ipv4-ip_forward "); err != nil {
+		t.Fatal(err)
+	}
+	want := "SystemVerification,FileContent--proc-sys-net-ipv4-ip_forward"
+	for kind, job := range jobs() {
+		if got := envValue(job.Spec.Template.Spec.Containers[0], ignorePreflightErrorsEnv); got != want {
+			t.Errorf("%s Job: %s = %q, want %q", kind, ignorePreflightErrorsEnv, got, want)
+		}
+	}
+
+	// A refused value leaves the setting as it was, so a typo cannot
+	// widen what is ignored.
+	if err := SetIgnorePreflightErrors("all"); err == nil {
+		t.Fatal("expected all to be refused")
+	}
+	if ignorePreflightErrors != want {
+		t.Errorf("a refused value changed the setting to %q", ignorePreflightErrors)
+	}
+}
+
 func TestBuildPreflightJob(t *testing.T) {
 	job := buildPreflightJob("cp-1", "v1.30.0", "apply", "abc123")
 	container := job.Spec.Template.Spec.Containers[0]

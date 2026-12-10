@@ -53,6 +53,12 @@ type UpgradeContext struct {
 	PreflightNodes []string
 }
 
+// GroupUIDLabel is set, to the group's UID, on every Job an adapter
+// creates for a NodeGroupUpgrade. The controller watches those Jobs and
+// reconciles their group as soon as one finishes, instead of noticing on
+// its next poll.
+const GroupUIDLabel = "upgrade.k8s-upgrade-operator/group-uid"
+
 // Reader returns APIReader, or Client when it is not set.
 func (uc UpgradeContext) Reader() client.Reader {
 	if uc.APIReader != nil {

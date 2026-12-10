@@ -272,6 +272,13 @@ func main() {
 			setupLog.Info("Executor Jobs fetch from a configured source", "setting", name, "value", value)
 		}
 	}
+	if value := os.Getenv("KUBEADM_IGNORE_PREFLIGHT_ERRORS"); value != "" {
+		if err := kubeadm.SetIgnorePreflightErrors(value); err != nil {
+			setupLog.Error(err, "Invalid KUBEADM_IGNORE_PREFLIGHT_ERRORS")
+			os.Exit(1)
+		}
+		setupLog.Info("Ignoring kubeadm preflight checks on every node", "checks", value)
+	}
 
 	if err := (&controller.KubernetesUpgradeReconciler{
 		Client:            mgr.GetClient(),

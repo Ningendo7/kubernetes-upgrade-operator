@@ -26,6 +26,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -33,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	crevent "sigs.k8s.io/controller-runtime/pkg/event"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -566,6 +568,51 @@ func TestPrecheck_FailingBeforeABatchCordonsNothing(t *testing.T) {
 	assertNothingCordonedOrStarted()
 }
 
+// TestPrecheck_QuickDrainReusesThePassBeforeCordon: a batch drained within
+// precheckReuseWindow of passing the precheck is dispatched on that result,
+// not after a second round. An older pass, or one for another batch, does
+// not count.
+func TestPrecheck_QuickDrainReusesThePassBeforeCordon(t *testing.T) {
+	ctx := context.Background()
+	adapter := &unhealthyPrecheckAdapter{providerType: upgradev1alpha1.ProviderKubeadm, ready: true}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
+		readyNode("w1", "v1.30.0"), readyNode("w2", "v1.30.0"))
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	for i := 0; len(adapter.beginBatchCalled) == 0; i++ {
+		if i == 10 {
+			t.Fatalf("batch never dispatched; phase %q", ng.Status.Phase)
+		}
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if adapter.precheckCalls != 1 {
+		t.Errorf("precheck ran %d times for a batch drained at once, want 1", adapter.precheckCalls)
+	}
+
+	store := func(batch []string, age time.Duration) {
+		r.prechecks.Store(ng.UID, precheckPass{batch: batch, at: time.Now().Add(-age)})
+	}
+	store([]string{"w1", "w2"}, 0)
+	if !r.recentPrecheck(ng, []string{"w2", "w1"}) {
+		t.Error("a fresh pass for the same batch, listed in another order, did not count")
+	}
+	if r.recentPrecheck(ng, []string{"w1", "w2"}) {
+		t.Error("a pass counted twice")
+	}
+	store([]string{"w1"}, precheckReuseWindow+time.Second)
+	if r.recentPrecheck(ng, []string{"w1"}) {
+		t.Error("a pass older than the window counted")
+	}
+	store([]string{"w1"}, 0)
+	if r.recentPrecheck(ng, []string{"w2"}) {
+		t.Error("a pass for another batch counted")
+	}
+}
+
 // TestPrecheck_TimeoutAfterDrainUncordonsTheBatch: health can drop while a
 // batch drains, so the precheck runs again before dispatch. If it then
 // never passes, the drained nodes were never touched, and the failed group
@@ -850,5 +897,64 @@ func TestUpdateStatus_RecordsEachStoredTransitionOnce(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("events =\n  %q\nwant\n  %q", got, want)
+	}
+}
+
+func TestJobWatch_FinishedJobReconcilesItsGroup(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	mine := &upgradev1alpha1.NodeGroupUpgrade{Name: "cp", Namespace: "default", UID: "uid-cp"}
+	other := &upgradev1alpha1.NodeGroupUpgrade{Name: "workers", Namespace: "default", UID: "uid-w"}
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(mine, other).
+		WithIndex(&upgradev1alpha1.NodeGroupUpgrade{}, groupUIDIndex,
+			func(o client.Object) []string { return []string{string(o.GetUID())} }).
+		Build()
+	r := &NodeGroupUpgradeReconciler{Client: c}
+
+	job := func(uid string, conds ...batchv1.JobConditionType) *batchv1.Job {
+		j := &batchv1.Job{Name: "kuo-upgrade-1", Namespace: "executor"}
+		if uid != "" {
+			j.Labels = map[string]string{provider.GroupUIDLabel: uid}
+		}
+		for _, cond := range conds {
+			j.Status.Conditions = append(j.Status.Conditions, batchv1.JobCondition{Type: cond, Status: corev1.ConditionTrue})
+		}
+		return j
+	}
+
+	got := r.groupOfJob(context.Background(), job("uid-cp"))
+	want := []ctrl.Request{{Namespace: "default", Name: "cp"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("groupOfJob = %v, want %v", got, want)
+	}
+	if got := r.groupOfJob(context.Background(), job("")); len(got) != 0 {
+		t.Errorf("an unlabelled Job mapped to %v", got)
+	}
+	if got := r.groupOfJob(context.Background(), job("uid-deleted")); len(got) != 0 {
+		t.Errorf("a Job of a deleted group mapped to %v", got)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		old, new *batchv1.Job
+		want     bool
+	}{
+		{"running", job("uid-cp"), job("uid-cp"), false},
+		{"completes", job("uid-cp"), job("uid-cp", batchv1.JobSuccessCriteriaMet, batchv1.JobComplete), true},
+		{"fails", job("uid-cp"), job("uid-cp", batchv1.JobFailureTarget, batchv1.JobFailed), true},
+		// Pods may still be running until Complete or Failed is set.
+		{"only a target reached", job("uid-cp"), job("uid-cp", batchv1.JobSuccessCriteriaMet), false},
+		{"already finished", job("uid-cp", batchv1.JobComplete), job("uid-cp", batchv1.JobComplete), false},
+	} {
+		if got := jobFinished.Update(crevent.UpdateEvent{ObjectOld: tc.old, ObjectNew: tc.new}); got != tc.want {
+			t.Errorf("%s: jobFinished = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if jobFinished.Create(crevent.CreateEvent{Object: job("uid-cp", batchv1.JobComplete)}) {
+		t.Error("a created Job passed the filter")
 	}
 }

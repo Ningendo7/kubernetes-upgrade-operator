@@ -119,7 +119,7 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 		if err != nil {
 			return false, "", fmt.Errorf("determining running etcd version for etcdctl health check: %w", err)
 		}
-		done, etcdctlQuorum, err := CheckEtcdQuorumViaEtcdctl(ctx, uc.Client, cpNodes, etcdVersion)
+		done, etcdctlQuorum, err := CheckEtcdQuorumViaEtcdctl(ctx, uc.Client, cpNodes, etcdVersion, groupUID(uc.Group))
 		if err != nil {
 			return false, "", err
 		}
@@ -378,11 +378,12 @@ func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error
 	}
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
-		// A preflight Job changes nothing on its node, so stopping it
-		// halfway is safe. Left running, it keeps downloading and checking
-		// for an upgrade that no longer exists.
-		preflight := job.Name == preflightJobName(job.Labels[nodeNameLabel], job.Labels[targetVerLabel])
-		if !preflight && jobConditionState(job) == jobRunning {
+		// Preflight and etcd health check Jobs change nothing on their
+		// node, so stopping one halfway is safe. Left running, it keeps
+		// downloading and checking for an upgrade that no longer exists.
+		readOnly := job.Name == preflightJobName(job.Labels[nodeNameLabel], job.Labels[targetVerLabel]) ||
+			job.Name == etcdctlCheckJobName(job.Labels[nodeNameLabel])
+		if !readOnly && jobConditionState(job) == jobRunning {
 			var node corev1.Node
 			err := uc.Client.Get(ctx, client.ObjectKey{Name: job.Labels[nodeNameLabel]}, &node)
 			if err != nil && !apierrors.IsNotFound(err) {

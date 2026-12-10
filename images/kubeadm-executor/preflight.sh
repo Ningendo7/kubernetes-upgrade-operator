@@ -17,6 +17,9 @@ export TARGET_VERSION PREFLIGHT_MODE
 # Same pinned-checksum rules as upgrade.sh (see pkg/checksums).
 export KUBEADM_SHA256="${KUBEADM_SHA256:-}"
 export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
+# Checks the cluster admin chose to ignore, the same ones upgrade.sh
+# ignores, so preflight passes exactly when the upgrade's checks will.
+export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
 
 # Runs against the host's own namespaces, as the upgrade does, so the
 # checks see the same host the upgrade will. The body is single-quoted so
@@ -83,6 +86,9 @@ else
     # pulls anyway.
     set -- upgrade node phase preflight
   fi
+fi
+if [ -n "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" ]; then
+  set -- "$@" "--ignore-preflight-errors=${KUBEADM_IGNORE_PREFLIGHT_ERRORS}"
 fi
 
 if ! "${KUBEADM}" "$@" >"${OUT}" 2>&1; then

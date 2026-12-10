@@ -566,8 +566,8 @@ func TestAdapter_PollBatch_ReleasesPodStrandedByNodeRestart(t *testing.T) {
 
 // TestAdapter_Abandon: deleting a group stops its Jobs that can no longer
 // do useful work, and leaves an upgrade Job running on a live node to
-// finish. A running preflight Job is stopped even there: it changes
-// nothing on the node.
+// finish. A running preflight or etcd health check Job is stopped even
+// there: neither changes anything on the node.
 func TestAdapter_Abandon(t *testing.T) {
 	ctx := context.Background()
 	job := func(node, owner string, cond batchv1.JobConditionType) *batchv1.Job {
@@ -593,6 +593,9 @@ func TestAdapter_Abandon(t *testing.T) {
 	preflight := buildPreflightJob("live", "v1.32.13", "node", "")
 	preflight.Labels[groupUIDLabel] = "mine"
 	jobs["preflight on a live node"] = preflight
+	etcdCheck := buildEtcdctlHealthCheckJob("live", "v3.5.24", "")
+	etcdCheck.Labels[groupUIDLabel] = "mine"
+	jobs["etcd health check on a live node"] = etcdCheck
 	wantKept := map[string]bool{"on a live node": true, "of another group": true}
 
 	objs := make([]client.Object, 0, 3+len(jobs))
