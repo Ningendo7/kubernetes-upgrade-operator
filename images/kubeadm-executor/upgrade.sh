@@ -54,6 +54,24 @@ set -eu
 # a large file on a slow link still finishes.
 fetch() { curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 --retry-connrefused "$@"; }
 
+# dpkg does not wait for its lock, and on Ubuntu unattended-upgrades holds
+# it for minutes at a time, daily and after a boot. An install that finds
+# it held is tried again every 10 seconds for up to 10 minutes, and then
+# fails with the message from dpkg. Any other failure fails at once.
+dpkg_install() {
+  waited=0
+  until dpkg -i "$@" 2>/tmp/dpkg-install.err; do
+    cat /tmp/dpkg-install.err >&2
+    if ! grep -q "locked by another process" /tmp/dpkg-install.err || [ "${waited}" -ge 600 ]; then
+      return 1
+    fi
+    echo "dpkg is in use by another package manager run; trying again in 10s"
+    sleep 10
+    waited=$((waited + 10))
+  done
+  cat /tmp/dpkg-install.err >&2
+}
+
 case "$(uname -m)" in
   x86_64)  ARCH=amd64 ;;
   aarch64) ARCH=arm64 ;;
@@ -331,10 +349,10 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
     echo "installing missing dependencies:${NEEDED}"
     # One dpkg run, so that it configures them in dependency order.
     # shellcheck disable=SC2086
-    dpkg -i ${DEP_DEBS}
+    dpkg_install ${DEP_DEBS}
   fi
 
-  dpkg -i /tmp/kubelet.new.deb
+  dpkg_install /tmp/kubelet.new.deb
   rm -f /tmp/kubelet.new.deb
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y "kubelet-${KUBE_VERSION}"

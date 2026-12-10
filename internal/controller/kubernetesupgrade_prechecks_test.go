@@ -118,12 +118,50 @@ func TestAcquireLease_StaleLeaseIsReclaimed(t *testing.T) {
 	}
 	r := newLeaseTestReconciler(existing)
 
-	acquired, err := r.acquireLease(context.Background(), "ns/upgrade-b")
-	if err != nil {
-		t.Fatalf("acquireLease: %v", err)
+	var acquired bool
+	var err error
+	for range 2 {
+		if acquired, err = r.acquireLease(context.Background(), "ns/upgrade-b"); err != nil {
+			t.Fatalf("acquireLease: %v", err)
+		}
+		advanceKUClock(r, leaseDuration+time.Second)
 	}
 	if !acquired {
 		t.Errorf("expected a stale (crashed-holder) lease to be reclaimable by a different holder")
+	}
+}
+
+// advanceKUClock moves r's clock d past where it is now, as if d passed.
+func advanceKUClock(r *KubernetesUpgradeReconciler, d time.Duration) {
+	at := r.now().Add(d)
+	r.clock = func() time.Time { return at }
+}
+
+// TestAcquireLease_ClockStepDoesNotStealAnActiveLease: the lease reads 20
+// minutes since its last renewal, but this process has only just seen it,
+// as when the operator's node clock steps forward or a replica whose clock
+// runs ahead takes over. A queued upgrade must not take it, and start
+// alongside the active one, until it has gone unrenewed for leaseDuration
+// as this process measures it.
+func TestAcquireLease_ClockStepDoesNotStealAnActiveLease(t *testing.T) {
+	renewed := metav1.NewMicroTime(time.Now().Add(-20 * time.Minute))
+	holder := "ns/upgrade-a"
+	r := newLeaseTestReconciler(&coordinationv1.Lease{
+		Name: upgradeLeaseName, Namespace: "operator-ns",
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &renewed},
+	})
+	ctx := context.Background()
+
+	for _, step := range []time.Duration{0, leaseDuration - time.Minute} {
+		advanceKUClock(r, step)
+		if acquired, err := r.acquireLease(ctx, "ns/upgrade-b"); err != nil || acquired {
+			t.Fatalf("lease seen unrenewed for %s of %s: acquired=%v err=%v, want held by %s",
+				step, leaseDuration, acquired, err, holder)
+		}
+	}
+	advanceKUClock(r, 2*time.Minute)
+	if acquired, err := r.acquireLease(ctx, "ns/upgrade-b"); err != nil || !acquired {
+		t.Fatalf("lease unrenewed past %s: acquired=%v err=%v, want reclaimed", leaseDuration, acquired, err)
 	}
 }
 
@@ -446,6 +484,14 @@ func TestPrechecks_PreflightTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The condition reads old, but this process has only just seen it:
+	// as with a clock step, it must not fail before the timeout passes as
+	// this process measures it.
+	ku = reconcilePrechecksOnce(t, r)
+	if ku.Status.Phase == upgradev1alpha1.PhaseFailed {
+		t.Fatalf("preflight failed the moment it was seen: %q", ku.Status.Message)
+	}
+	advanceKUClock(r, preflightTimeout+time.Minute)
 	ku = reconcilePrechecksOnce(t, r)
 	if ku.Status.Phase != upgradev1alpha1.PhaseFailed || !strings.Contains(ku.Status.Message, "did not finish") {
 		t.Errorf("expected Failed for a preflight that never finished, got %s: %q", ku.Status.Phase, ku.Status.Message)

@@ -19,6 +19,7 @@ package k8sutil
 import (
 	"context"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -87,5 +88,73 @@ func TestGetNode(t *testing.T) {
 
 	if _, err := GetNode(context.Background(), c, "missing"); err == nil {
 		t.Fatalf("expected error for missing node")
+	}
+}
+
+// TestSightings_Since: a stamp's age counts only as far as this process has
+// seen the wait itself, so a stamp written by a clock running ahead (or by
+// this one before it stepped back) cannot end a wait the moment it is seen.
+func TestSightings_Since(t *testing.T) {
+	var s Sightings
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	stamp := t0.Add(-20 * time.Minute)
+
+	if got := s.Since("drain/w1", stamp, t0); got != 0 {
+		t.Errorf("first sight of a 20m-old stamp: got %s, want 0", got)
+	}
+	if got := s.Since("drain/w1", stamp, t0.Add(11*time.Minute)); got != 11*time.Minute {
+		t.Errorf("seen for 11m: got %s, want 11m", got)
+	}
+	if got := s.Since("drain/w2", t0.Add(-time.Minute), t0.Add(11*time.Minute)); got != 0 {
+		t.Errorf("another key is a wait of its own: got %s, want 0", got)
+	}
+
+	// A stamp from a clock behind this one: never more than its own age.
+	ahead := t0.Add(12 * time.Minute)
+	s.Since("verify/cp1", ahead.Add(5*time.Minute), ahead)
+	if got := s.Since("verify/cp1", ahead.Add(5*time.Minute), ahead.Add(3*time.Minute)); got != -2*time.Minute {
+		t.Errorf("stamp 5m in the future, seen for 3m: got %s, want -2m", got)
+	}
+
+	// A new stamp under the same key is a new wait.
+	restamp := t0.Add(11 * time.Minute)
+	if got := s.Since("drain/w1", restamp, t0.Add(12*time.Minute)); got != 0 {
+		t.Errorf("new stamp: got %s, want 0", got)
+	}
+}
+
+func TestSightings_SeenForAndClear(t *testing.T) {
+	var s Sightings
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s.SeenFor("k", t0)
+	if got := s.SeenFor("k", t0.Add(time.Minute)); got != time.Minute {
+		t.Errorf("got %s, want 1m", got)
+	}
+	s.Clear("k")
+	if got := s.SeenFor("k", t0.Add(2*time.Minute)); got != 0 {
+		t.Errorf("after Clear: got %s, want 0", got)
+	}
+}
+
+// TestSightings_DropsIdleEntries: a key not looked at for over a day is
+// forgotten, so waits that end without Clear do not accumulate. One looked
+// at only every couple of hours is kept.
+func TestSightings_DropsIdleEntries(t *testing.T) {
+	var s Sightings
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	s.SeenFor("old", t0)
+	s.SeenFor("sparse", t0)
+	for h := 2; h <= 30; h += 2 {
+		s.SeenFor("sparse", t0.Add(time.Duration(h)*time.Hour))
+	}
+	s.mu.Lock()
+	_, kept := s.seen["old"]
+	n := len(s.seen)
+	s.mu.Unlock()
+	if kept || n != 1 {
+		t.Errorf("idle entry kept=%v, entries=%d; want it dropped and 1 left", kept, n)
+	}
+	if got := s.SeenFor("sparse", t0.Add(31*time.Hour)); got != 31*time.Hour {
+		t.Errorf("a wait looked at every 2h must be kept: got %s", got)
 	}
 }

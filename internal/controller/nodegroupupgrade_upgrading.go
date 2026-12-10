@@ -124,7 +124,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		// reboot fits well inside the limit.
 		if notReady := notReadyNodes(ng, batch); len(notReady) > 0 {
 			limit := nodeReadyTimeout(ng)
-			expired, _, waited := trackWait(ng, limit)
+			expired, _, waited := r.trackWait(ng, limit)
 			if expired {
 				ng.Status.Phase = upgradev1alpha1.NGFailed
 				ng.Status.Message = fmt.Sprintf("nodes %v stayed NotReady for %s (limit %s) while being upgraded; the node may be down",
@@ -274,7 +274,7 @@ func (r *NodeGroupUpgradeReconciler) precheckGate(ctx context.Context, ng *upgra
 	}
 
 	limit := controlPlaneHealthTimeout(ng)
-	expired, started, waited := trackWait(ng, limit)
+	expired, started, waited := r.trackWait(ng, limit)
 	if !expired {
 		log.Info("Adapter precheck not ready, waiting", "reason", reason, "waited", waited.Round(time.Second), "limit", limit)
 		if started {

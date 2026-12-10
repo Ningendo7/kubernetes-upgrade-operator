@@ -98,6 +98,19 @@ type NodeGroupUpgradeReconciler struct {
 	// before it was cordoned (a precheckPass), so a quick drain does not
 	// have to wait for a second precheck. See precheckReuseWindow.
 	prechecks sync.Map
+
+	// waits measures the drain and readiness timeouts by this process's
+	// own clock; see k8sutil.Sightings.
+	waits k8sutil.Sightings
+	// clock is time.Now unless a test sets it.
+	clock func() time.Time
+}
+
+func (r *NodeGroupUpgradeReconciler) now() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
 }
 
 // +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
@@ -527,14 +540,14 @@ func pollAfter(since *metav1.Time) time.Duration {
 // reports whether the wait has now lasted longer than limit. started is
 // true when this call began the wait, so the caller knows status changed
 // and must be persisted for the clock to survive a restart.
-func trackWait(ng *upgradev1alpha1.NodeGroupUpgrade, limit time.Duration) (expired, started bool, waited time.Duration) {
+func (r *NodeGroupUpgradeReconciler) trackWait(ng *upgradev1alpha1.NodeGroupUpgrade, limit time.Duration) (expired, started bool, waited time.Duration) {
+	now := r.now()
 	if ng.Status.WaitingSince == nil {
-		now := metav1.Now()
-		ng.Status.WaitingSince = &now
-		return false, true, 0
+		started = true
+		ng.Status.WaitingSince = &metav1.Time{Time: now}
 	}
-	waited = time.Since(ng.Status.WaitingSince.Time)
-	return waited > limit, false, waited
+	waited = r.waits.Since("wait/"+string(ng.UID), ng.Status.WaitingSince.Time, now)
+	return waited > limit, started, waited
 }
 
 // endWait clears the wait clock; it reports whether status changed.

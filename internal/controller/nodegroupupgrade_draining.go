@@ -192,7 +192,11 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 	if ng.Spec.Drain.TimeoutSeconds != nil {
 		timeout = time.Duration(*ng.Spec.Drain.TimeoutSeconds) * time.Second
 	}
-	elapsed := time.Since(ng.Status.NodeProgress[idx].StartedAt.Time)
+	// Measured by this process's own clock as well: forcing pods past a
+	// PodDisruptionBudget the moment a stamp merely reads old would defeat
+	// the timeout.
+	elapsed := r.waits.Since("drain/"+string(ng.UID)+"/"+nodeName,
+		ng.Status.NodeProgress[idx].StartedAt.Time, r.now())
 	if elapsed < timeout {
 		return nil
 	}

@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -48,9 +47,12 @@ func boolToFloat(b bool) float64 {
 // Adapter implements provider.Adapter for on-prem/bare-metal kubeadm
 // clusters, upgrading nodes in place via a privileged per-node Job.
 type Adapter struct {
-	// seen times, by the operator's own clock, conditions whose start the
-	// API records only by a node's clock (see sightings).
-	seen sightings
+	// seen times waits by the operator's own clock, as the start the API
+	// records for them was stamped by another machine's clock: a pod's
+	// start time and a node's Ready transition by the node's kubelet, a
+	// node's upgrade start by whichever operator replica began it. See
+	// k8sutil.Sightings.
+	seen k8sutil.Sightings
 	// clock is time.Now unless a test sets it.
 	clock func() time.Time
 }
@@ -61,25 +63,6 @@ func (a *Adapter) now() time.Time {
 	}
 	return time.Now()
 }
-
-// sightings remembers when the operator first saw a condition, by its own
-// clock, until it clears. A pod's start time and a node's Ready transition
-// are stamped by the node's kubelet, whose clock can be minutes away from
-// the operator's: a grace period measured from them can end the moment it
-// begins, or run on long after it should have ended. A restart forgets
-// what was seen, which only starts the grace period again.
-type sightings struct{ m sync.Map }
-
-// seenFor records that key's condition holds at now, and returns how long
-// it has held without a break.
-func (s *sightings) seenFor(key string, now time.Time) time.Duration {
-	first, _ := s.m.LoadOrStore(key, now)
-	t, _ := first.(time.Time)
-	return now.Sub(t)
-}
-
-// clear records that key's condition no longer holds.
-func (s *sightings) clear(key string) { s.m.Delete(key) }
 
 func (a *Adapter) Type() upgradev1alpha1.ProviderType { return upgradev1alpha1.ProviderKubeadm }
 
@@ -574,7 +557,8 @@ func (a *Adapter) replaceMissingJob(
 	jobName string,
 ) (provider.NodeResult, error) {
 	inProgress := provider.NodeResult{NodeName: node.Name, Phase: provider.NodePhaseInProgress}
-	if started := nodeStartedAt(uc.Group, node.Name); started != nil && time.Since(started.Time) > missingJobWindow {
+	if started := nodeStartedAt(uc.Group, node.Name); started != nil &&
+		a.seen.Since("missing-job/"+string(uc.Group.UID)+"/"+node.Name, started.Time, a.now()) > missingJobWindow {
 		return provider.NodeResult{
 			NodeName: node.Name,
 			Phase:    provider.NodePhaseFailed,
@@ -669,10 +653,10 @@ func (a *Adapter) imagePullFailure(pods []corev1.Pod, now time.Time) string {
 		key := "image-pull/" + string(pod.UID)
 		cs := pullFailing(pod)
 		if pod.DeletionTimestamp != nil || cs == nil {
-			a.seen.clear(key)
+			a.seen.Clear(key)
 			continue
 		}
-		if a.seen.seenFor(key, now) < imagePullGrace {
+		if a.seen.SeenFor(key, now) < imagePullGrace {
 			continue
 		}
 		return fmt.Sprintf("executor image %s could not be pulled for over %s (%s: %s)",
@@ -711,10 +695,10 @@ func (a *Adapter) strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now 
 	}
 	key := "stranded/" + string(pod.UID)
 	if !unstartedSinceNodeReturned(pod, node) {
-		a.seen.clear(key)
+		a.seen.Clear(key)
 		return false
 	}
-	return a.seen.seenFor(key, now) > strandedPodGrace
+	return a.seen.SeenFor(key, now) > strandedPodGrace
 }
 
 // unstartedSinceNodeReturned reports whether pod is Pending with no running

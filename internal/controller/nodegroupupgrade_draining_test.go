@@ -69,6 +69,20 @@ func ngWithStartedNode(startedAt time.Time, force bool, timeoutSeconds *int32) *
 	}
 }
 
+// seenThenTimedOut calls handleStuckDrain once, when the drain is first
+// seen, and again after its timeout has passed by the reconciler's clock.
+func seenThenTimedOut(t *testing.T, r *NodeGroupUpgradeReconciler, ng *upgradev1alpha1.NodeGroupUpgrade, result k8sutil.DrainResult) {
+	t.Helper()
+	now := time.Now()
+	r.clock = func() time.Time { return now }
+	for range 2 {
+		if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
+			t.Fatalf("handleStuckDrain: %v", err)
+		}
+		now = now.Add(time.Duration(*ng.Spec.Drain.TimeoutSeconds)*time.Second + time.Second)
+	}
+}
+
 func TestHandleStuckDrain_NotYetTimedOut(t *testing.T) {
 	r := newDrainingTestReconciler()
 	ng := ngWithStartedNode(time.Now(), false, nil) // just started, default 10m timeout
@@ -88,13 +102,11 @@ func TestHandleStuckDrain_NotYetTimedOut(t *testing.T) {
 func TestHandleStuckDrain_TimedOutWithoutForce_SetsCondition(t *testing.T) {
 	pod := &corev1.Pod{Namespace: "default", Name: "app-1"}
 	r := newDrainingTestReconciler(pod)
-	timeout := int32(1) // 1 second - "started 5s ago" below is comfortably timed out
+	timeout := int32(1)
 	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), false, &timeout)
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "app-1", State: k8sutil.PodDrainBlocked}}}
-	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
-		t.Fatalf("handleStuckDrain: %v", err)
-	}
+	seenThenTimedOut(t, r, ng, result)
 
 	found := false
 	for _, c := range ng.Status.Conditions {
@@ -123,13 +135,45 @@ func TestHandleStuckDrain_TimedOutWithForce_DeletesBlockedPods(t *testing.T) {
 	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), true, &timeout)
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "app-1", State: k8sutil.PodDrainBlocked}}}
-	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
-		t.Fatalf("handleStuckDrain: %v", err)
-	}
+	seenThenTimedOut(t, r, ng, result)
 
 	err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "app-1"}, &corev1.Pod{})
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("expected the blocked pod to be force-deleted, got err: %v", err)
+	}
+}
+
+// TestHandleStuckDrain_ClockStepDoesNotForceEarly: the drain's start reads
+// 20 minutes old, but this process has only just seen it, as when the
+// operator's node clock steps forward or a replica whose clock runs ahead
+// takes over. The pods a PodDisruptionBudget protects are force-deleted
+// only once the timeout has passed as this process measures it.
+func TestHandleStuckDrain_ClockStepDoesNotForceEarly(t *testing.T) {
+	pod := &corev1.Pod{Namespace: "default", Name: "app-1"}
+	r := newDrainingTestReconciler(pod)
+	now := time.Now()
+	r.clock = func() time.Time { return now }
+	timeout := int32(600)
+	ng := ngWithStartedNode(now.Add(-20*time.Minute), true, &timeout)
+	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "app-1", State: k8sutil.PodDrainBlocked}}}
+	exists := func() bool {
+		t.Helper()
+		if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
+			t.Fatalf("handleStuckDrain: %v", err)
+		}
+		return r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "app-1"}, &corev1.Pod{}) == nil
+	}
+
+	if !exists() {
+		t.Fatal("protected pod force-deleted the moment the drain was seen")
+	}
+	now = now.Add(9 * time.Minute)
+	if !exists() {
+		t.Fatal("protected pod force-deleted 9m into a 10m timeout")
+	}
+	now = now.Add(2 * time.Minute)
+	if exists() {
+		t.Error("protected pod still there 11m into a 10m timeout")
 	}
 }
 
@@ -139,9 +183,7 @@ func TestHandleStuckDrain_AlreadyDeletedPodIsNotAnError(t *testing.T) {
 	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), true, &timeout)
 
 	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "already-gone", State: k8sutil.PodDrainBlocked}}}
-	if err := r.handleStuckDrain(context.Background(), ng, "node-1", result); err != nil {
-		t.Fatalf("expected a NotFound deletion attempt to be tolerated, got: %v", err)
-	}
+	seenThenTimedOut(t, r, ng, result)
 }
 
 func TestHandleStuckDrain_NoNodeProgressEntryIsNoOp(t *testing.T) {

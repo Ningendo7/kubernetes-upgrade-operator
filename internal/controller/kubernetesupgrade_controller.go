@@ -35,6 +35,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
@@ -65,6 +66,19 @@ type KubernetesUpgradeReconciler struct {
 	// Recorder records the upgrade's progress as Events. Tests may leave
 	// it unset.
 	Recorder events.EventRecorder
+
+	// waits measures the preflight timeout and the upgrade lease's
+	// staleness by this process's own clock; see k8sutil.Sightings.
+	waits k8sutil.Sightings
+	// clock is time.Now unless a test sets it.
+	clock func() time.Time
+}
+
+func (r *KubernetesUpgradeReconciler) now() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
 }
 
 const (

@@ -18,6 +18,7 @@ package kubeadm
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -712,4 +713,69 @@ func mergeDone(a, b <-chan struct{}) <-chan struct{} {
 		close(merged)
 	}()
 	return merged
+}
+
+// TestExecutorDpkgInstall_WaitsForTheLock runs dpkg_install as upgrade.sh
+// defines it, with its waits shortened, against a stand-in dpkg. Ubuntu's
+// unattended-upgrades holds the dpkg lock for minutes, daily and after a
+// boot, and dpkg fails at once when it finds the lock held, so an upgrade
+// that meets it waits; any other dpkg failure fails the step at once.
+func TestExecutorDpkgInstall_WaitsForTheLock(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	start := strings.Index(script, "\ndpkg_install() {\n")
+	end := strings.Index(script[max(start, 0):], "\n}\n")
+	if start < 0 || end < 0 {
+		t.Fatal("upgrade.sh defines no dpkg_install()")
+	}
+	def := script[start : start+end+3]
+	for _, want := range []string{`"locked by another process"`, "-ge 600", "sleep 10"} {
+		if !strings.Contains(def, want) {
+			t.Fatalf("dpkg_install() lacks %s:\n%s", want, def)
+		}
+	}
+	for line := range strings.Lines(script) {
+		code, _, _ := strings.Cut(line, "#")
+		if strings.Contains(code, "dpkg -i ") && !strings.Contains(code, `until dpkg -i "$@"`) {
+			t.Errorf("upgrade.sh installs with dpkg directly, not through dpkg_install(): %s", strings.TrimSpace(line))
+		}
+	}
+
+	cases := []struct {
+		name      string
+		failures  int    // how many runs fail before one succeeds
+		message   string // what each failing run prints
+		wantOK    bool
+		wantCalls int
+	}{
+		{"lock held twice, then free", 2,
+			"dpkg: error: dpkg frontend lock was locked by another process with pid 10577", true, 3},
+		{"lock held throughout", 99, "dpkg: error: dpkg status database is locked by another process", false, 3},
+		{"another failure", 99, "dpkg: dependency problems prevent configuration of kubelet", false, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			fake := fmt.Sprintf("#!/bin/sh\necho x >> %q\n[ \"$(wc -l < %q)\" -gt %d ] && exit 0\necho %q >&2\nexit 2\n",
+				calls, calls, tc.failures, tc.message)
+			if err := os.WriteFile(filepath.Join(dir, "dpkg"), []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			quick := strings.NewReplacer("-ge 600", "-ge 2", "sleep 10", "sleep 0", "waited + 10", "waited + 1",
+				"/tmp/dpkg-install.err", filepath.Join(dir, "err")).Replace(def)
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", "set -eu\n"+quick+"\ndpkg_install /tmp/kubelet.new.deb")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Errorf("succeeded=%v, want %v; output:\n%s", err == nil, tc.wantOK, out)
+			}
+			got, _ := os.ReadFile(calls)
+			if n := strings.Count(string(got), "x"); n != tc.wantCalls {
+				t.Errorf("dpkg ran %d times, want %d; output:\n%s", n, tc.wantCalls, out)
+			}
+			if !tc.wantOK && !strings.Contains(string(out), tc.message) {
+				t.Errorf("the failure does not carry the message from dpkg; output:\n%s", out)
+			}
+		})
+	}
 }

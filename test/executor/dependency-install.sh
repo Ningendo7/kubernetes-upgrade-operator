@@ -13,21 +13,23 @@ export DEBIAN_FRONTEND=noninteractive
 # The block is cut from upgrade.sh itself, so this tests the script that
 # ships, not a copy of it.
 BLOCK=/tmp/dependency-block.sh
-sed -n '/# dpkg -i does not resolve dependencies the way apt-get/,/^  dpkg -i \/tmp\/kubelet.new.deb$/p' \
+sed -n '/# dpkg -i does not resolve dependencies the way apt-get/,/^  dpkg_install \/tmp\/kubelet.new.deb$/p' \
   /upgrade.sh > "${BLOCK}"
-if ! tail -n 1 "${BLOCK}" | grep -q "dpkg -i /tmp/kubelet.new.deb"; then
+if ! tail -n 1 "${BLOCK}" | grep -q "dpkg_install /tmp/kubelet.new.deb"; then
   echo "could not find the dependency block in upgrade.sh; update the markers in $0" >&2
   exit 1
 fi
 # Installing kubelet itself is not part of what is tested.
 sed -i '$d' "${BLOCK}"
-# The block downloads with the function upgrade.sh defines for that.
+# The block downloads and installs with the functions upgrade.sh defines
+# for that.
 FETCH="$(grep '^fetch() ' /upgrade.sh)"
-if [ -z "${FETCH}" ]; then
-  echo "could not find fetch() in upgrade.sh; update $0" >&2
+DPKG_INSTALL="$(sed -n '/^dpkg_install() {$/,/^}$/p' /upgrade.sh)"
+if [ -z "${FETCH}" ] || [ -z "${DPKG_INSTALL}" ]; then
+  echo "could not find fetch() or dpkg_install() in upgrade.sh; update $0" >&2
   exit 1
 fi
-{ echo "${FETCH}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
+{ echo "${FETCH}"; echo "${DPKG_INSTALL}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
 
 apt-get -qq update >/dev/null && apt-get -qq install -y curl >/dev/null
 ARCH="$(dpkg --print-architecture)"

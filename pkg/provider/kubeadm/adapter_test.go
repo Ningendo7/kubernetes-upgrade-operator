@@ -293,21 +293,37 @@ func TestAdapter_PollBatch_MissingJobWaitsForItsPods(t *testing.T) {
 	}
 }
 
-// TestAdapter_PollBatch_MissingJobFailsAfterWindow: a node whose Job is
-// still missing long after its upgrade started fails rather than looping.
+// TestAdapter_PollBatch_MissingJobFailsAfterWindow: a node whose Job keeps
+// going missing long after its upgrade started fails rather than looping.
+// The window is measured by the operator's own clock: a start that only
+// reads old, as after a clock step or a takeover by a replica whose clock
+// runs ahead, gets its Job created again first.
 func TestAdapter_PollBatch_MissingJobFailsAfterWindow(t *testing.T) {
 	c := newAdapterTestClient()
-	a := &Adapter{}
+	now := time.Now()
+	a := &Adapter{clock: func() time.Time { return now }}
 	uc := provider.UpgradeContext{
 		Client: c, Group: missingJobGroup(missingJobWindow + time.Minute), TargetVersion: "v1.31.14",
 	}
-
-	results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
-	if err != nil {
-		t.Fatalf("PollBatch: %v", err)
+	poll := func() provider.NodeResult {
+		t.Helper()
+		results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
+		if err != nil || len(results) != 1 {
+			t.Fatalf("PollBatch: %+v, %v", results, err)
+		}
+		return results[0]
 	}
-	if len(results) != 1 || results[0].Phase != provider.NodePhaseFailed || results[0].Error == nil {
-		t.Fatalf("results = %+v, want w-1 failed with an error", results)
+
+	if r := poll(); r.Phase != provider.NodePhaseInProgress {
+		t.Fatalf("first sight of the missing Job: %+v, want it created again and w-1 in progress", r)
+	}
+	name := jobNameFor("w-1", "v1.31.14", "")
+	if err := c.Delete(context.Background(), &batchv1.Job{Name: name, Namespace: ExecutorNamespace}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(missingJobWindow + time.Minute)
+	if r := poll(); r.Phase != provider.NodePhaseFailed || r.Error == nil {
+		t.Fatalf("Job missing again past the window: %+v, want w-1 failed with an error", r)
 	}
 }
 

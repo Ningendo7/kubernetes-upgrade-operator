@@ -169,7 +169,7 @@ func (r *KubernetesUpgradeReconciler) preflightGroups(ctx context.Context, ku *u
 		}
 	}
 	if len(waitingOn) > 0 {
-		if time.Since(cond.LastTransitionTime.Time) > preflightTimeout {
+		if r.waits.Since("preflight/"+string(ku.UID), cond.LastTransitionTime.Time, r.now()) > preflightTimeout {
 			return true, r.failPreflight(ctx, ku, fmt.Sprintf(
 				"preflight did not finish within %s for groups %v", preflightTimeout, waitingOn))
 		}
@@ -273,7 +273,7 @@ func nextPhaseAfterPrechecks(groups []upgradev1alpha1.DiscoveredGroupStatus) upg
 // lease not renewed within leaseDuration is treated as abandoned (e.g. its
 // holder crashed) and can be reclaimed by another KubernetesUpgrade.
 func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID string) (bool, error) {
-	now := metav1.NowMicro()
+	now := metav1.NewMicroTime(r.now())
 
 	var lease coordinationv1.Lease
 	err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
@@ -301,7 +301,12 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 
 	held := lease.Spec.HolderIdentity != nil && *lease.Spec.HolderIdentity != ""
 	isUs := held && *lease.Spec.HolderIdentity == holderID
-	stale := lease.Spec.RenewTime == nil || now.Sub(lease.Spec.RenewTime.Time) > leaseDuration
+	// Stale only once this process has itself seen the lease go unrenewed
+	// for leaseDuration: by the renew time alone, a clock running ahead of
+	// the one that renewed it would hand an active upgrade's lease to a
+	// queued one, and both would run.
+	stale := lease.Spec.RenewTime == nil ||
+		r.waits.Since("lease/"+ptr.Deref(lease.Spec.HolderIdentity, ""), lease.Spec.RenewTime.Time, now.Time) > leaseDuration
 
 	if held && !isUs && !stale {
 		return false, nil // actively held by someone else

@@ -60,7 +60,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileVerifying(ctx context.Context, ng 
 	}
 	if reason != "" {
 		limit := nodeReadyTimeout(ng)
-		expired, started, waited := trackWait(ng, limit)
+		expired, started, waited := r.trackWait(ng, limit)
 		if expired {
 			ng.Status.Phase = upgradev1alpha1.NGFailed
 			ng.Status.Message = fmt.Sprintf("batch %v not healthy %s after its upgrade (limit %s): %s",

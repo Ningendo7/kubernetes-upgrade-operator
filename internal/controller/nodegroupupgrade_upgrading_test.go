@@ -352,6 +352,12 @@ func newTimeoutTestReconciler(t *testing.T, adapter provider.Adapter, objs ...cl
 	return &NodeGroupUpgradeReconciler{Client: c, Adapters: registry}
 }
 
+// advanceClock moves r's clock d past where it is now, as if d passed.
+func advanceClock(r *NodeGroupUpgradeReconciler, d time.Duration) {
+	at := r.now().Add(d)
+	r.clock = func() time.Time { return at }
+}
+
 func verifyingGroup(node string) *upgradev1alpha1.NodeGroupUpgrade {
 	started := metav1.Now()
 	return &upgradev1alpha1.NodeGroupUpgrade{
@@ -413,8 +419,7 @@ func TestVerifying_SystemPodsGateAndTimeOut(t *testing.T) {
 		t.Fatal("node marked complete while its system pods were stuck")
 	}
 
-	past := metav1.NewTime(time.Now().Add(-defaultNodeReadyTimeout - time.Minute))
-	ng.Status.WaitingSince = &past
+	advanceClock(r, defaultNodeReadyTimeout+time.Minute)
 	if _, err := r.reconcileVerifying(ctx, ng); err != nil {
 		t.Fatal(err)
 	}
@@ -435,13 +440,47 @@ func TestVerifying_HonoursConfiguredTimeout(t *testing.T) {
 	r := newTimeoutTestReconciler(t, &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm},
 		ng, readyNode("w1", "v1.31.0"), pod, ds)
 
-	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	for range 2 {
+		if _, err := r.reconcileVerifying(ctx, ng); err != nil {
+			t.Fatal(err)
+		}
+		advanceClock(r, time.Minute)
+	}
+	if ng.Status.Phase != upgradev1alpha1.NGFailed {
+		t.Fatalf("expected a 30s limit to fail a 1m wait, got %q", ng.Status.Phase)
+	}
+}
+
+// TestVerifying_ClockStepDoesNotFailEarly: the wait's start reads 20
+// minutes old, but this process has only just seen it, as when the
+// operator's node clock steps forward or a replica whose clock runs ahead
+// takes over. The group fails only once the limit has passed as this
+// process measures it.
+func TestVerifying_ClockStepDoesNotFailEarly(t *testing.T) {
+	ctx := context.Background()
+	ng := verifyingGroup("w1")
+	past := metav1.NewTime(time.Now().Add(-20 * time.Minute))
 	ng.Status.WaitingSince = &past
+	pod, ds := stuckDaemonSetPod("w1")
+	r := newTimeoutTestReconciler(t, &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm},
+		ng, readyNode("w1", "v1.31.0"), pod, ds)
+
+	for _, step := range []time.Duration{0, defaultNodeReadyTimeout - time.Minute} {
+		advanceClock(r, step)
+		if _, err := r.reconcileVerifying(ctx, ng); err != nil {
+			t.Fatal(err)
+		}
+		if ng.Status.Phase != upgradev1alpha1.NGVerifying {
+			t.Fatalf("seen for %s of a %s limit: phase %q (%s), want still Verifying",
+				step, defaultNodeReadyTimeout, ng.Status.Phase, ng.Status.Message)
+		}
+	}
+	advanceClock(r, 2*time.Minute)
 	if _, err := r.reconcileVerifying(ctx, ng); err != nil {
 		t.Fatal(err)
 	}
 	if ng.Status.Phase != upgradev1alpha1.NGFailed {
-		t.Fatalf("expected a 30s limit to fail a 1m wait, got %q", ng.Status.Phase)
+		t.Fatalf("expected Failed once the limit passed, got %q", ng.Status.Phase)
 	}
 }
 
@@ -493,8 +532,7 @@ func TestPrecheck_ErrorsAreRetriedThenTimeOut(t *testing.T) {
 		t.Fatal("batch started despite a failing precheck")
 	}
 
-	past := metav1.NewTime(time.Now().Add(-defaultControlPlaneHealthTimeout - time.Minute))
-	ng.Status.WaitingSince = &past
+	advanceClock(r, defaultControlPlaneHealthTimeout+time.Minute)
 	if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
 		t.Fatal(err)
 	}
@@ -556,11 +594,7 @@ func TestPrecheck_FailingBeforeABatchCordonsNothing(t *testing.T) {
 	}
 	assertNothingCordonedOrStarted()
 
-	past := metav1.NewTime(time.Now().Add(-defaultControlPlaneHealthTimeout - time.Minute))
-	ng.Status.WaitingSince = &past
-	if err := r.Status().Update(ctx, ng); err != nil {
-		t.Fatal(err)
-	}
+	advanceClock(r, defaultControlPlaneHealthTimeout+time.Minute)
 	reconcileOnce()
 	if ng.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(ng.Status.Message, "control plane unhealthy") {
 		t.Fatalf("expected Failed naming the precheck reason, got %q: %s", ng.Status.Phase, ng.Status.Message)
@@ -628,8 +662,11 @@ func TestPrecheck_TimeoutAfterDrainUncordonsTheBatch(t *testing.T) {
 	adapter := &unhealthyPrecheckAdapter{providerType: upgradev1alpha1.ProviderKubeadm}
 	r := newTimeoutTestReconciler(t, adapter, ng, node)
 
-	if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if _, err := r.reconcileUpgrading(ctx, ng); err != nil {
+			t.Fatal(err)
+		}
+		advanceClock(r, defaultControlPlaneHealthTimeout+time.Minute)
 	}
 	if ng.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(ng.Status.Message, "uncordoned [w1]") {
 		t.Fatalf("expected Failed saying w1 was uncordoned, got %q: %s", ng.Status.Phase, ng.Status.Message)
@@ -767,13 +804,11 @@ func TestUpgrading_NodeDownMidUpgradeTimesOut(t *testing.T) {
 	if err := r.Status().Update(ctx, node); err != nil {
 		t.Fatal(err)
 	}
-	past := metav1.NewTime(time.Now().Add(-11 * time.Minute))
-	got.Status.WaitingSince = &past
-	if err := r.Status().Update(ctx, got); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.Reconcile(ctx, req); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		advanceClock(r, 11*time.Minute)
 	}
 	got = get()
 	if got.Status.Phase != upgradev1alpha1.NGFailed || !strings.Contains(got.Status.Message, "stayed NotReady") {
