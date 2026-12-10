@@ -315,6 +315,16 @@ func buildUpgradeJob(
 	})
 }
 
+// fetchWorstCase is the longest one download in the executor scripts can
+// take to give up: fetch() makes 4 attempts, each abandoned after a minute
+// below 1 KB/s, with 5 seconds between them.
+const fetchWorstCase = 4*time.Minute + 3*5*time.Second
+
+// preflightJobDeadline bounds one preflight pod. It leaves room for a
+// stalled kubeadm download to give up by itself and report why, which a
+// pod killed at its deadline cannot, and then for kubeadm's checks.
+const preflightJobDeadline = 10 * time.Minute
+
 // preflightJobName names the preflight Job for a node and target, the same
 // way jobNameFor does for upgrade Jobs.
 func preflightJobName(nodeName, targetVersion string) string {
@@ -340,7 +350,7 @@ func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA string) *batchv
 		// One retry absorbs a flaky download; a second failure is the
 		// node's answer.
 		backoffLimit: 1,
-		deadline:     300,
+		deadline:     int64(preflightJobDeadline / time.Second),
 		// The same checks are ignored here as in the upgrade, so preflight
 		// passes exactly when the upgrade's own checks will.
 		env: append([]corev1.EnvVar{

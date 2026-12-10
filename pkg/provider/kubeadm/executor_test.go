@@ -17,12 +17,19 @@ limitations under the License.
 package kubeadm
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -502,4 +509,207 @@ func TestExecutorScriptsParse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// executorScripts returns the scripts baked into the executor image, by
+// base name.
+func executorScripts(t *testing.T) map[string]string {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join("..", "..", "..", "images", "kubeadm-executor", "*.sh"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("found no executor scripts (err %v)", err)
+	}
+	scripts := map[string]string{}
+	for _, p := range paths {
+		src, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scripts[filepath.Base(p)] = string(src)
+	}
+	return scripts
+}
+
+// fetchDefinition returns the one line of script that defines fetch().
+func fetchDefinition(t *testing.T, script string) string {
+	t.Helper()
+	for line := range strings.Lines(script) {
+		if strings.HasPrefix(line, "fetch() ") {
+			return strings.TrimSpace(line)
+		}
+	}
+	return ""
+}
+
+// TestExecutorFetch_EveryDownloadIsBounded: a download from a server that
+// accepts the connection and then stalls would otherwise hold the Job
+// until its deadline (30 minutes for an upgrade), with nothing to say why.
+// Every download goes through fetch(), which gives up on a stall and
+// retries what curl counts as transient.
+func TestExecutorFetch_EveryDownloadIsBounded(t *testing.T) {
+	var want string
+	for name, script := range executorScripts(t) {
+		def := fetchDefinition(t, script)
+		if def == "" {
+			t.Errorf("%s defines no fetch()", name)
+			continue
+		}
+		if want == "" {
+			want = def
+		} else if def != want {
+			t.Errorf("%s defines fetch() differently:\n%s\nwant\n%s", name, def, want)
+		}
+		for line := range strings.Lines(script) {
+			code, _, _ := strings.Cut(line, "#")
+			if strings.Contains(code, "curl ") && !strings.HasPrefix(line, "fetch() ") {
+				t.Errorf("%s calls curl directly, not through fetch(): %s", name, strings.TrimSpace(line))
+			}
+		}
+	}
+	for _, flag := range []string{"--connect-timeout 20", "--speed-limit 1024", "--speed-time 60", "--retry 3", "-f"} {
+		if !strings.Contains(want, flag) {
+			t.Errorf("fetch() lacks %s: %s", flag, want)
+		}
+	}
+	if strings.Contains(want, "--max-time") || strings.Contains(want, " -m ") {
+		t.Errorf("fetch() limits the whole transfer, which a large file on a slow link can exceed: %s", want)
+	}
+}
+
+// TestExecutorFetch_PreflightOutlastsAStalledDownload: a preflight pod
+// killed at its deadline reports nothing about why, so its deadline must
+// leave room for a stalled download to give up by itself first.
+func TestExecutorFetch_PreflightOutlastsAStalledDownload(t *testing.T) {
+	def := fetchDefinition(t, executorScripts(t)["preflight.sh"])
+	flag := func(name string) int {
+		t.Helper()
+		_, rest, ok := strings.Cut(def, name+" ")
+		if !ok {
+			t.Fatalf("fetch() has no %s: %s", name, def)
+		}
+		n, err := strconv.Atoi(strings.Fields(rest)[0])
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return n
+	}
+	attempts := flag("--retry") + 1
+	worst := time.Duration(attempts*flag("--speed-time")+(attempts-1)*flag("--retry-delay")) * time.Second
+	if worst != fetchWorstCase {
+		t.Errorf("fetch() as defined can take %s to give up, but fetchWorstCase is %s", worst, fetchWorstCase)
+	}
+	job := buildPreflightJob("w1", "v1.31.0", "node", "")
+	deadline := time.Duration(*job.Spec.Template.Spec.ActiveDeadlineSeconds) * time.Second
+	if deadline < worst+2*time.Minute {
+		t.Errorf("preflight pod deadline %s leaves under 2 minutes after a download that gives up at %s", deadline, worst)
+	}
+}
+
+// TestExecutorFetch_Behaviour runs fetch() as the scripts define it, with
+// its waits shortened, against servers that misbehave in each way it must
+// handle.
+func TestExecutorFetch_Behaviour(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl not available")
+	}
+	def := fetchDefinition(t, executorScripts(t)["upgrade.sh"])
+	quick := strings.NewReplacer("--speed-time 60", "--speed-time 2", "--retry-delay 5", "--retry-delay 1",
+		"--connect-timeout 20", "--connect-timeout 2").Replace(def)
+
+	cases := []struct {
+		name string
+		// handler serves attempt n, counted from 1; block until done to
+		// stall.
+		handler      func(w http.ResponseWriter, n int32, done <-chan struct{})
+		wantOK       bool
+		wantAttempts int32
+	}{
+		{
+			name: "stalls partway through the body",
+			handler: func(w http.ResponseWriter, _ int32, done <-chan struct{}) {
+				w.Header().Set("Content-Length", "1000000")
+				_, _ = w.Write([]byte("partial"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-done
+			},
+			wantAttempts: 4,
+		},
+		{
+			name:         "never answers",
+			handler:      func(_ http.ResponseWriter, _ int32, done <-chan struct{}) { <-done },
+			wantAttempts: 4,
+		},
+		{
+			name: "unavailable twice, then serves",
+			handler: func(w http.ResponseWriter, n int32, _ <-chan struct{}) {
+				if n <= 2 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte("artifact"))
+			},
+			wantOK:       true,
+			wantAttempts: 3,
+		},
+		{
+			name:         "not found is not retried",
+			handler:      func(w http.ResponseWriter, _ int32, _ <-chan struct{}) { w.WriteHeader(http.StatusNotFound) },
+			wantAttempts: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var attempts atomic.Int32
+			done := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				tc.handler(w, attempts.Add(1), mergeDone(done, r.Context().Done()))
+			}))
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() { close(done) })
+
+			out := filepath.Join(t.TempDir(), "artifact")
+			// Bounded, so a fetch() that no longer gives up fails here
+			// rather than hanging the suite. curl runs as a child of sh, so
+			// the whole process group is killed: killing sh alone leaves
+			// curl holding the output pipe open.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "sh", "-c", quick+"\nfetch -o \"$1\" \"$2\"", "sh", out, srv.URL)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+			cmd.WaitDelay = 5 * time.Second
+			start := time.Now()
+			output, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("fetch err = %v, want success %v\n%s", err, tc.wantOK, output)
+			}
+			if got := attempts.Load(); got != tc.wantAttempts {
+				t.Errorf("attempts = %d, want %d", got, tc.wantAttempts)
+			}
+			if elapsed := time.Since(start); elapsed > 30*time.Second {
+				t.Errorf("fetch took %s, want it to give up on a stall within seconds", elapsed)
+			}
+			if tc.wantOK {
+				if got, _ := os.ReadFile(out); string(got) != "artifact" {
+					t.Errorf("downloaded %q, want %q", got, "artifact")
+				}
+			}
+		})
+	}
+}
+
+// mergeDone returns a channel closed when either a or b is.
+func mergeDone(a, b <-chan struct{}) <-chan struct{} {
+	merged := make(chan struct{})
+	go func() {
+		select {
+		case <-a:
+		case <-b:
+		}
+		close(merged)
+	}()
+	return merged
 }

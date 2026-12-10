@@ -18,6 +18,13 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 exec nsenter --target 1 --mount --net --pid -- /bin/sh -c '
 set -eu
 
+# Every download gives up on a connection after 20 seconds and on a
+# transfer that stays under 1 KB/s for a minute, and is retried 3 times,
+# so a stalled server fails the step with the reason from curl instead of
+# holding the Job until its deadline. The whole transfer has no limit, so
+# a large file on a slow link still finishes.
+fetch() { curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 --retry-connrefused "$@"; }
+
 case "$(uname -m)" in
   x86_64)  ARCH=amd64 ;;
   aarch64) ARCH=arm64 ;;
@@ -36,7 +43,7 @@ WORKDIR="$(mktemp -d "${STATE_DIR}/etcdctl.XXXXXX")"
 trap "rm -rf ${WORKDIR}; rmdir ${STATE_DIR} 2>/dev/null || true" EXIT
 
 echo "fetching etcdctl ${ETCD_VERSION} for linux/${ARCH}"
-curl -fsSL -o "${WORKDIR}/etcd.tar.gz" "${BASE_URL}/${ETCD_VERSION}/${TARBALL}"
+fetch -o "${WORKDIR}/etcd.tar.gz" "${BASE_URL}/${ETCD_VERSION}/${TARBALL}"
 
 EXPECTED_SHA="${ETCDCTL_SHA256}"
 if [ -z "${EXPECTED_SHA}" ]; then
@@ -45,7 +52,7 @@ if [ -z "${EXPECTED_SHA}" ]; then
     exit 1
   fi
   echo "WARNING: etcdctl ${ETCD_VERSION} is not pinned; falling back to the SHA256SUMS served alongside the release" >&2
-  curl -fsSL -o "${WORKDIR}/etcd.sha256sums" "${BASE_URL}/${ETCD_VERSION}/SHA256SUMS"
+  fetch -o "${WORKDIR}/etcd.sha256sums" "${BASE_URL}/${ETCD_VERSION}/SHA256SUMS"
   EXPECTED_SHA="$(grep " ${TARBALL}\$" "${WORKDIR}/etcd.sha256sums" | awk "{print \$1}")"
   rm -f "${WORKDIR}/etcd.sha256sums"
 fi

@@ -47,6 +47,13 @@ export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
 exec nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/sh -c '
 set -eu
 
+# Every download gives up on a connection after 20 seconds and on a
+# transfer that stays under 1 KB/s for a minute, and is retried 3 times,
+# so a stalled server fails the step with the reason from curl instead of
+# holding the Job until its deadline. The whole transfer has no limit, so
+# a large file on a slow link still finishes.
+fetch() { curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 --retry-connrefused "$@"; }
+
 case "$(uname -m)" in
   x86_64)  ARCH=amd64 ;;
   aarch64) ARCH=arm64 ;;
@@ -72,7 +79,7 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
     echo "kubeadm ${TARGET_VERSION} already installed (matches pinned checksum); skipping fetch"
   else
     echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
-    curl -fsSL -o /tmp/kubeadm.new "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
+    fetch -o /tmp/kubeadm.new "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
 
     EXPECTED_KUBEADM_SHA="${KUBEADM_SHA256}"
     if [ -z "${EXPECTED_KUBEADM_SHA}" ]; then
@@ -81,7 +88,7 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
         exit 1
       fi
       echo "WARNING: kubeadm ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
-      EXPECTED_KUBEADM_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
+      EXPECTED_KUBEADM_SHA="$(fetch "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
     fi
     echo "${EXPECTED_KUBEADM_SHA}  /tmp/kubeadm.new" | sha256sum -c -
     install -m 0755 /tmp/kubeadm.new "${KUBEADM_BIN}"
@@ -131,7 +138,7 @@ if [ "${CURRENT_KUBELET#v}" = "${KUBE_VERSION}" ]; then
 elif [ "${KUBELET_PKG}" = "none" ]; then
   echo "kubelet at ${KUBELET_BIN} belongs to no package; replacing the binary"
   NEW_KUBELET="${KUBELET_BIN}.kuo-new"
-  curl -fsSL -o "${NEW_KUBELET}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet"
+  fetch -o "${NEW_KUBELET}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet"
   EXPECTED_KUBELET_SHA="${KUBELET_SHA256}"
   if [ -z "${EXPECTED_KUBELET_SHA}" ]; then
     if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
@@ -140,7 +147,7 @@ elif [ "${KUBELET_PKG}" = "none" ]; then
       exit 1
     fi
     echo "WARNING: kubelet ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
-    EXPECTED_KUBELET_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet.sha256")"
+    EXPECTED_KUBELET_SHA="$(fetch "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet.sha256")"
   fi
   if ! echo "${EXPECTED_KUBELET_SHA}  ${NEW_KUBELET}" | sha256sum -c -; then
     rm -f "${NEW_KUBELET}"
@@ -166,7 +173,7 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
   MINOR_CHANNEL="v$(printf "%s" "${KUBE_VERSION}" | cut -d. -f1,2)"
   DEB_REPO_DEFAULT="https://pkgs.k8s.io/core:/stable:/{minor}/deb"
   DEB_BASE_URL="$(printf "%s" "${KUBE_DEB_REPO_BASE_URL:-${DEB_REPO_DEFAULT}}" | sed "s|{minor}|${MINOR_CHANNEL}|g")"
-  PKG_INDEX="$(curl -fsSL "${DEB_BASE_URL}/Packages")"
+  PKG_INDEX="$(fetch "${DEB_BASE_URL}/Packages")"
   RESULT="$(printf "%s" "${PKG_INDEX}" | awk -v arch="${ARCH}" -v ver="${KUBE_VERSION}-" "
     BEGIN { RS=\"\"; FS=\"\n\" }
     {
@@ -198,7 +205,7 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
     echo "WARNING: kubelet ${KUBE_VERSION} package is not pinned; falling back to the checksum from the package index" >&2
     EXPECTED_KUBELET_DEB_SHA="${INDEX_DEB_SHA256}"
   fi
-  curl -fsSL -o /tmp/kubelet.new.deb "${DEB_BASE_URL}/${DEB_PATH}"
+  fetch -o /tmp/kubelet.new.deb "${DEB_BASE_URL}/${DEB_PATH}"
   echo "${EXPECTED_KUBELET_DEB_SHA}  /tmp/kubelet.new.deb" | sha256sum -c -
 
   # dpkg -i does not resolve dependencies the way apt-get normally would -
@@ -262,7 +269,7 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
     # Expanded now on purpose: the directory does not change.
     # shellcheck disable=SC2064
     trap "rm -rf ${ARCHIVE_DIR}" EXIT
-    curl -fsSL -o "${ARCHIVE_DIR}/InRelease" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/InRelease"
+    fetch -o "${ARCHIVE_DIR}/InRelease" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/InRelease"
     gpgv --keyring "${OS_KEYRING}" --output "${ARCHIVE_DIR}/Release" "${ARCHIVE_DIR}/InRelease"
     INDEX_PATH="main/binary-${ARCH}/Packages.gz"
     INDEX_SHA256="$(awk -v path="${INDEX_PATH}" "
@@ -273,7 +280,7 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
       echo "the signed Release of ${OS_ARCHIVE_BASE_URL} lists no ${INDEX_PATH}" >&2
       exit 1
     fi
-    curl -fsSL -o "${ARCHIVE_DIR}/Packages.gz" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/${INDEX_PATH}"
+    fetch -o "${ARCHIVE_DIR}/Packages.gz" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/${INDEX_PATH}"
     echo "${INDEX_SHA256}  ${ARCHIVE_DIR}/Packages.gz" | sha256sum -c -
     zcat "${ARCHIVE_DIR}/Packages.gz" > "${ARCHIVE_DIR}/Packages"
 
@@ -317,7 +324,7 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
     DEP_DEBS=""
     for dep in ${NEEDED}; do
       DEP_DEB="${ARCHIVE_DIR}/${dep}.deb"
-      curl -fsSL -o "${DEP_DEB}" "${OS_ARCHIVE_BASE_URL}/$(index_field "${dep}" Filename)"
+      fetch -o "${DEP_DEB}" "${OS_ARCHIVE_BASE_URL}/$(index_field "${dep}" Filename)"
       echo "$(index_field "${dep}" SHA256)  ${DEP_DEB}" | sha256sum -c -
       DEP_DEBS="${DEP_DEBS} ${DEP_DEB}"
     done

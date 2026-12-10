@@ -120,10 +120,12 @@ func (r *KubernetesUpgradeReconciler) notReadyNodeOfUpgrade(ctx context.Context,
 const (
 	preflightConditionType = "Preflight"
 	preflightPollInterval  = 10 * time.Second
-	// preflightTimeout bounds the wait for every group's preflight. The
-	// kubeadm Jobs have their own deadlines, so reaching this means checks
-	// that could not even start, such as a Job pod that never schedules.
-	preflightTimeout = 10 * time.Minute
+	// preflightTimeout bounds the wait for every group's preflight. It is
+	// longer than a kubeadm preflight Job can run (two pods of 10 minutes),
+	// so a Job that fails reports its own reason first, and reaching this
+	// means checks that could not even start, such as a Job pod that never
+	// schedules.
+	preflightTimeout = 25 * time.Minute
 )
 
 // preflightGroups runs each discovered group's adapter preflight (see

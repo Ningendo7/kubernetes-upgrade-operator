@@ -21,6 +21,13 @@ if ! tail -n 1 "${BLOCK}" | grep -q "dpkg -i /tmp/kubelet.new.deb"; then
 fi
 # Installing kubelet itself is not part of what is tested.
 sed -i '$d' "${BLOCK}"
+# The block downloads with the function upgrade.sh defines for that.
+FETCH="$(grep '^fetch() ' /upgrade.sh)"
+if [ -z "${FETCH}" ]; then
+  echo "could not find fetch() in upgrade.sh; update $0" >&2
+  exit 1
+fi
+{ echo "${FETCH}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
 
 apt-get -qq update >/dev/null && apt-get -qq install -y curl >/dev/null
 ARCH="$(dpkg --print-architecture)"

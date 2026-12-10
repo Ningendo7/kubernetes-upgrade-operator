@@ -28,6 +28,13 @@ export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
 exec nsenter --target 1 --mount --uts --ipc --net --pid -- /bin/sh -c '
 set -eu
 
+# Every download gives up on a connection after 20 seconds and on a
+# transfer that stays under 1 KB/s for a minute, and is retried 3 times,
+# so a stalled server fails the step with the reason from curl instead of
+# holding the Job until its deadline. The whole transfer has no limit, so
+# a large file on a slow link still finishes.
+fetch() { curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 --retry-connrefused "$@"; }
+
 case "$(uname -m)" in
   x86_64)  ARCH=amd64 ;;
   aarch64) ARCH=arm64 ;;
@@ -47,7 +54,7 @@ trap "rm -rf ${WORKDIR}; rmdir ${STATE_DIR} 2>/dev/null || true" EXIT
 KUBEADM="${WORKDIR}/kubeadm"
 
 echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
-curl -fsSL -o "${KUBEADM}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
+fetch -o "${KUBEADM}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
 EXPECTED_KUBEADM_SHA="${KUBEADM_SHA256}"
 if [ -z "${EXPECTED_KUBEADM_SHA}" ]; then
   if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
@@ -55,7 +62,7 @@ if [ -z "${EXPECTED_KUBEADM_SHA}" ]; then
     exit 1
   fi
   echo "WARNING: kubeadm ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
-  EXPECTED_KUBEADM_SHA="$(curl -fsSL "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
+  EXPECTED_KUBEADM_SHA="$(fetch "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
 fi
 echo "${EXPECTED_KUBEADM_SHA}  ${KUBEADM}" | sha256sum -c -
 chmod 0755 "${KUBEADM}"
