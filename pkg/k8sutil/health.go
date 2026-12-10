@@ -23,7 +23,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -379,37 +378,6 @@ func CheckControlPlaneHealth(ctx context.Context, c client.Client) (ControlPlane
 		quorum,
 	)
 	return health, nil
-}
-
-// GetRunningEtcdVersion returns the etcd version actually running in the
-// cluster (e.g. "v3.5.24"), read from a live etcd static pod's own image
-// tag rather than assumed - so a real etcdctl fetch can be pinned to a
-// version known to match, rather than guessing one that might not
-// interoperate with whatever this specific cluster is actually running.
-func GetRunningEtcdVersion(ctx context.Context, c client.Client) (string, error) {
-	var pods corev1.PodList
-	if err := c.List(ctx, &pods,
-		client.InNamespace("kube-system"),
-		client.MatchingLabels{"component": "etcd"},
-	); err != nil {
-		return "", fmt.Errorf("listing etcd pods: %w", err)
-	}
-	if len(pods.Items) == 0 {
-		return "", fmt.Errorf("no etcd pods found in kube-system")
-	}
-	if len(pods.Items[0].Spec.Containers) == 0 {
-		return "", fmt.Errorf("etcd pod %q has no containers", pods.Items[0].Name)
-	}
-
-	image := pods.Items[0].Spec.Containers[0].Image
-	_, tag, ok := strings.Cut(image, ":")
-	if !ok {
-		return "", fmt.Errorf("etcd pod image %q has no tag", image)
-	}
-	// Kubernetes' own etcd image tags carry a build revision suffix (e.g.
-	// "3.5.24-0") that is not part of etcd's own release versioning.
-	version, _, _ := strings.Cut(tag, "-")
-	return "v" + version, nil
 }
 
 // CheckNodeSystemPods reports whether the pods that make a node useful

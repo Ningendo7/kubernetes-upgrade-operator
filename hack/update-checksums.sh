@@ -4,9 +4,9 @@
 # table the executor Jobs verify fetched binaries against, instead of
 # trusting a checksum served alongside the binary from the same source.
 #
-# Run this by hand when adding support for a new Kubernetes (or etcd)
-# version, review the diff, and commit it. The trust model is: a human
-# runs this, cross-checks the output against the official release notes /
+# Run this by hand when adding support for a new Kubernetes version,
+# review the diff, and commit it. The trust model is: a human runs this,
+# cross-checks the output against the official release notes /
 # signatures, and the committed file is what a reviewer signs off on -
 # NOT whatever a CDN happens to serve at upgrade time, unattended, forever.
 #
@@ -28,24 +28,10 @@ KUBE_VERSIONS=(
   v1.35.11
   v1.36.7
 )
-# Every etcd version that a pinned Kubernetes version installs must be
-# listed too, or the control-plane etcd health check fails closed on the
-# next upgrade. Find it with that version's own kubeadm binary:
-#   kubeadm config images list --kubernetes-version <ver> | grep etcd
-ETCD_VERSIONS=(
-  v3.5.12
-  v3.5.15
-  v3.5.16
-  v3.5.24
-  v3.6.5
-  v3.6.6
-  v3.6.8
-)
 ARCHES=(amd64 arm64)
 
 KUBE_RELEASE_BASE="${KUBE_RELEASE_BASE:-https://dl.k8s.io/release}"
 KUBE_DEB_REPO_BASE="${KUBE_DEB_REPO_BASE:-https://pkgs.k8s.io/core:/stable:/v%s/deb}"
-ETCD_RELEASE_BASE="${ETCD_RELEASE_BASE:-https://github.com/etcd-io/etcd/releases/download}"
 
 OUT="$(cd "$(dirname "$0")/.." && pwd)/pkg/checksums/checksums.yaml"
 # -------------------------------------------------------------------------
@@ -84,14 +70,6 @@ kubelet_deb_sha() { # version arch  (version without leading v)
   rm -f "$tmp"
 }
 
-etcdctl_tarball_sha() { # version arch
-  local tmp
-  tmp="$(mktemp)"
-  curl -fsSL "${ETCD_RELEASE_BASE}/$1/SHA256SUMS" >"$tmp"
-  awk -v want="etcd-$1-linux-$2.tar.gz" '$2 == want { print $1; exit }' "$tmp"
-  rm -f "$tmp"
-}
-
 emit() { printf '%s\n' "$1" >>"$OUT"; }
 
 : >"$OUT"
@@ -112,16 +90,6 @@ for v in "${KUBE_VERSIONS[@]}"; do
     emit "      kubeadm: ${ka}"
     emit "      kubelet: ${kb}"
     emit "      kubelet_deb: ${kd}"
-  done
-done
-emit "etcd:"
-for v in "${ETCD_VERSIONS[@]}"; do
-  emit "  ${v}:"
-  for arch in "${ARCHES[@]}"; do
-    et="$(etcdctl_tarball_sha "$v" "$arch")"
-    [ -z "$et" ] && echo "WARN: missing etcdctl checksum for ${v}/${arch}" >&2
-    emit "    ${arch}:"
-    emit "      etcdctl_tarball: ${et}"
   done
 done
 

@@ -107,7 +107,6 @@ var ArtifactSourceSettings = []string{
 	"KUBE_DEB_REPO_BASE_URL",      // kubelet .deb; {minor} becomes e.g. v1.36
 	"OS_PACKAGE_ARCHIVE_BASE_URL", // distro archive for kubelet's dependencies
 	"OS_PACKAGE_ARCHIVE_KEYRING",  // host path of the keyring that signs that archive
-	"ETCD_RELEASE_BASE_URL",       // etcdctl; default https://github.com/etcd-io/etcd/releases/download
 }
 
 var artifactSources = map[string]string{}

@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,54 +30,216 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func TestBuildEtcdctlHealthCheckJob_HardenedAndNarrower(t *testing.T) {
-	job := buildEtcdctlHealthCheckJob("cp-1", "v3.5.24", "")
+// testEtcdPod is the etcd static pod kubeadm runs on node, with the image
+// tag given and kubeadm's certs volume.
+func testEtcdPod(node, tag string) *corev1.Pod {
+	return &corev1.Pod{
+		Name:      "etcd-" + node,
+		Namespace: "kube-system",
+		Labels:    map[string]string{"component": "etcd", "tier": "control-plane"},
+		Spec: corev1.PodSpec{
+			NodeName: node,
+			Containers: []corev1.Container{{
+				Name:  "etcd",
+				Image: "registry.k8s.io/etcd:" + tag,
+			}},
+			Volumes: []corev1.Volume{
+				{Name: "etcd-certs",
+					HostPath: &corev1.HostPathVolumeSource{Path: "/etc/kubernetes/pki/etcd"}},
+				{Name: "etcd-data",
+					HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/etcd"}},
+			},
+		},
+	}
+}
+
+// newEtcdTestClient seeds an etcd pod on each node, as on a kubeadm
+// cluster with stacked etcd.
+func newEtcdTestClient(nodes ...string) client.Client {
+	objs := make([]client.Object, 0, len(nodes))
+	for _, n := range nodes {
+		objs = append(objs, testEtcdPod(n, "3.6.5-0"))
+	}
+	return newAdapterTestClient(objs...)
+}
+
+// TestBuildEtcdctlHealthCheckJob_RunsTheNodesOwnEtcdImageUnprivileged: the
+// check runs etcdctl from the image of the etcd pod on its node, which is
+// already there, so it never pulls or downloads anything. It needs no host
+// namespace but the network, no capability, and only the three files it
+// reads, not the directory beside them that holds etcd's CA key.
+func TestBuildEtcdctlHealthCheckJob_RunsTheNodesOwnEtcdImageUnprivileged(t *testing.T) {
+	etcdPod := testEtcdPod("cp-1", "3.6.5-0")
+	etcdPod.Spec.Volumes[0].HostPath.Path = "/srv/kubernetes/pki/etcd"
+	job := buildEtcdctlHealthCheckJob("cp-1", etcdPod)
 	pod := job.Spec.Template.Spec
 	container := pod.Containers[0]
 
-	if !pod.HostPID {
-		t.Errorf("expected HostPID true (required for nsenter --target 1)")
-	}
 	if pod.NodeName != "cp-1" {
-		t.Errorf("expected NodeName cp-1, got %q", pod.NodeName)
+		t.Errorf("NodeName = %q, want cp-1", pod.NodeName)
 	}
-	if container.Command[0] != "/usr/local/bin/etcd-healthcheck.sh" {
-		t.Errorf("expected the etcd-healthcheck.sh entrypoint override, got %v", container.Command)
+	if container.Image != "registry.k8s.io/etcd:3.6.5-0" || container.ImagePullPolicy != corev1.PullNever {
+		t.Errorf("image %q pulled %q, want the node's etcd image, never pulled", container.Image, container.ImagePullPolicy)
+	}
+	if fmt.Sprint(container.Command) != "[/usr/local/bin/etcdctl]" {
+		t.Errorf("command = %v, want etcdctl", container.Command)
+	}
+	args := strings.Join(container.Args, " ")
+	if !strings.Contains(args, "--endpoints=https://127.0.0.1:2379") || strings.Contains(args, "--cluster") ||
+		!strings.HasSuffix(args, "endpoint health") {
+		t.Errorf("args = %q, want only the local member's endpoint health", args)
+	}
+	if !pod.HostNetwork || pod.HostPID || pod.HostIPC {
+		t.Errorf("hostNetwork=%v hostPID=%v hostIPC=%v, want the host's network only",
+			pod.HostNetwork, pod.HostPID, pod.HostIPC)
+	}
+	if len(job.Spec.Template.Annotations) != 0 {
+		t.Errorf("annotations = %v, want none (no AppArmor exemption)", job.Spec.Template.Annotations)
 	}
 
 	sc := container.SecurityContext
-	if sc == nil {
-		t.Fatalf("expected a SecurityContext")
+	if sc == nil || sc.Capabilities == nil {
+		t.Fatalf("SecurityContext = %+v, want one that drops capabilities", sc)
 	}
-	// SYS_CHROOT is required too: nsenter --mount fails to reassociate
-	// the mount namespace without it, even with SYS_ADMIN present. Only the namespace set is
-	// narrower than the upgrade job (mount/net/pid, no uts/ipc), not
-	// the capability set.
-	if !containsCapability(sc.Capabilities.Add, "SYS_ADMIN") ||
-		!containsCapability(sc.Capabilities.Add, "SYS_CHROOT") ||
-		!containsCapability(sc.Capabilities.Add, "SYS_PTRACE") {
-		t.Errorf("expected SYS_ADMIN, SYS_CHROOT, and SYS_PTRACE, got %+v", sc.Capabilities.Add)
+	if len(sc.Capabilities.Add) != 0 || fmt.Sprint(sc.Capabilities.Drop) != "[ALL]" {
+		t.Errorf("capabilities = %+v, want all dropped and none added", sc.Capabilities)
+	}
+	if sc.RunAsUser == nil || *sc.RunAsUser != 0 || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation ||
+		sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem || sc.Privileged != nil {
+		t.Errorf("security context = %+v, want root (the key's owner), no escalation, read-only root", sc)
 	}
 
-	const wantAppArmorAnnotation = "container.apparmor.security.beta.kubernetes.io/etcdctl-check"
-	if got := job.Spec.Template.Annotations[wantAppArmorAnnotation]; got != "unconfined" {
-		t.Errorf("expected pod template annotation %q to be unconfined, got %q", wantAppArmorAnnotation, got)
+	hostFiles := map[string]string{}
+	for _, v := range pod.Volumes {
+		if v.HostPath == nil || v.HostPath.Type == nil || *v.HostPath.Type != corev1.HostPathFile {
+			t.Fatalf("volume %+v is not a single host file", v)
+		}
+		hostFiles[v.Name] = v.HostPath.Path
 	}
+	mounted := make([]string, 0, len(container.VolumeMounts))
+	for _, m := range container.VolumeMounts {
+		if !m.ReadOnly {
+			t.Errorf("mount %s is writable", m.MountPath)
+		}
+		mounted = append(mounted, hostFiles[m.Name]+"->"+m.MountPath)
+	}
+	want := "[/srv/kubernetes/pki/etcd/ca.crt->/etc/kubernetes/pki/etcd/ca.crt " +
+		"/srv/kubernetes/pki/etcd/healthcheck-client.crt->/etc/kubernetes/pki/etcd/healthcheck-client.crt " +
+		"/srv/kubernetes/pki/etcd/healthcheck-client.key->/etc/kubernetes/pki/etcd/healthcheck-client.key]"
+	if fmt.Sprint(mounted) != want {
+		t.Errorf("mounts = %v, want %s", mounted, want)
+	}
+}
 
-	var etcdVersionSet bool
-	for _, env := range container.Env {
-		if env.Name == "ETCD_VERSION" && env.Value == "v3.5.24" {
-			etcdVersionSet = true
+// TestCheckEtcdQuorumViaEtcdctl_EachNodeUsesItsOwnEtcdImage: mid-upgrade
+// the members run different etcd versions, and each node has only its
+// own etcd image.
+func TestCheckEtcdQuorumViaEtcdctl_EachNodeUsesItsOwnEtcdImage(t *testing.T) {
+	ctx := context.Background()
+	c := newAdapterTestClient(testEtcdPod("cp-1", "3.6.5-0"), testEtcdPod("cp-2", "3.5.24-0"))
+	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2")}
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+		t.Fatal(err)
+	}
+	for node, want := range map[string]string{
+		"cp-1": "registry.k8s.io/etcd:3.6.5-0",
+		"cp-2": "registry.k8s.io/etcd:3.5.24-0",
+	} {
+		var job batchv1.Job
+		key := client.ObjectKey{Namespace: ExecutorNamespace, Name: etcdctlCheckJobName(node)}
+		if err := c.Get(ctx, key, &job); err != nil {
+			t.Fatal(err)
+		}
+		if got := job.Spec.Template.Spec.Containers[0].Image; got != want {
+			t.Errorf("check on %s runs %s, want %s", node, got, want)
 		}
 	}
-	if !etcdVersionSet {
-		t.Errorf("expected ETCD_VERSION=v3.5.24 env var, got %+v", container.Env)
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_WaitsForAMissingEtcdPod: the kubelet
+// replaces a static pod's mirror pod when its manifest changes, so a node
+// can briefly have none. That is waited out and named, not counted as an
+// unhealthy member.
+func TestCheckEtcdQuorumViaEtcdctl_WaitsForAMissingEtcdPod(t *testing.T) {
+	ctx := context.Background()
+	c := newEtcdTestClient("cp-1")
+	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2")}
+
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+	if err != nil || done {
+		t.Fatalf("done=%v err=%v, want waiting", done, err)
+	}
+	if !strings.Contains(status.Reason, "cp-2") {
+		t.Errorf("reason %q does not name the node without an etcd pod", status.Reason)
+	}
+	if jobExists(t, c, "cp-2") {
+		t.Error("a check was started on a node with no etcd pod")
+	}
+
+	if err := c.Create(ctx, testEtcdPod("cp-2", "3.6.5-0")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !jobExists(t, c, "cp-2") {
+		t.Error("no check started on cp-2 once its etcd pod was back")
+	}
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_SaysWhyAMemberFailed: the verdict carries
+// etcdctl's own reason, or why its container never started, since the
+// Jobs and their logs are deleted once the verdict is in.
+func TestCheckEtcdQuorumViaEtcdctl_SaysWhyAMemberFailed(t *testing.T) {
+	ctx := context.Background()
+	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
+	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+		t.Fatal(err)
+	}
+	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
+	markJob(t, c, "cp-2", batchv1.JobFailed, time.Now())
+	markJob(t, c, "cp-3", batchv1.JobFailed, time.Now())
+	checkPod := func(node string, state corev1.ContainerState) *corev1.Pod {
+		return &corev1.Pod{
+			Name: etcdctlCheckJobName(node) + "-x", Namespace: ExecutorNamespace,
+			Labels: map[string]string{"job-name": etcdctlCheckJobName(node)},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: etcdctlCheckContainer, State: state}}},
+		}
+	}
+	for _, p := range []*corev1.Pod{
+		checkPod("cp-2", corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 1,
+			Message: "https://127.0.0.1:2379 is unhealthy: failed to commit proposal: context deadline exceeded\n" +
+				"Error: unhealthy cluster\n",
+		}}),
+		checkPod("cp-3", corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+			Reason:  "ErrImageNeverPull",
+			Message: `Container image "registry.k8s.io/etcd:3.6.5-0" is not present with pull policy of Never`,
+		}}),
+	} {
+		if err := c.Create(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+	if err != nil || !done || status.Healthy {
+		t.Fatalf("done=%v status=%+v err=%v, want an unhealthy verdict", done, status, err)
+	}
+	for _, want := range []string{
+		"cp-2: https://127.0.0.1:2379 is unhealthy: failed to commit proposal",
+		"cp-3: ErrImageNeverPull: Container image",
+	} {
+		if !strings.Contains(status.Reason, want) {
+			t.Errorf("reason %q does not contain %q", status.Reason, want)
+		}
 	}
 }
 
 func TestCheckEtcdQuorumViaEtcdctl_NoNodesTriviallyHealthy(t *testing.T) {
 	c := newAdapterTestClient()
-	done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nil, "v3.5.24", "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nil, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -86,10 +249,10 @@ func TestCheckEtcdQuorumViaEtcdctl_NoNodesTriviallyHealthy(t *testing.T) {
 }
 
 func TestCheckEtcdQuorumViaEtcdctl_CreatesJobsAndWaits(t *testing.T) {
-	c := newAdapterTestClient()
+	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	done, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "v3.5.24", "uid-cp")
+	done, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "uid-cp")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -154,7 +317,7 @@ func TestCheckEtcdQuorumViaEtcdctl_MajorityArithmetic(t *testing.T) {
 				}
 			}
 
-			done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "v3.5.24", "")
+			done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -213,16 +376,16 @@ func jobExists(t *testing.T, c client.Client, node string) bool {
 // chase its own tail forever and block the upgrade.
 func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 	ctx := context.Background()
-	c := newAdapterTestClient()
+	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil || done {
 		t.Fatalf("pass 1: done=%v err=%v, want jobs created and not done", done, err)
 	}
 
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-3", batchv1.JobComplete, time.Now())
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil || done {
 		t.Fatalf("pass 2: done=%v err=%v, want not done while cp-2 runs", done, err)
 	}
 	for _, n := range []string{"cp-1", "cp-3"} {
@@ -232,7 +395,7 @@ func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 	}
 
 	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
 	if err != nil || !done || !status.Healthy || status.HealthyMembers != 3 {
 		t.Fatalf("pass 3: done=%v status=%+v err=%v, want a healthy 3/3 verdict", done, status, err)
 	}
@@ -255,13 +418,13 @@ func TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newAdapterTestClient()
-			leftover := buildEtcdctlHealthCheckJob("cp-1", "v3.5.24", "")
+			leftover := buildEtcdctlHealthCheckJob("cp-1", testEtcdPod("cp-1", "3.6.5-0"))
 			leftover.Annotations = annotations
 			if err := c.Create(ctx, leftover); err != nil {
 				t.Fatal(err)
 			}
 			markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
-			if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
+			if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil || done {
 				t.Fatalf("done=%v err=%v, want the stale result discarded", done, err)
 			}
 			if jobExists(t, c, "cp-1") {
@@ -281,12 +444,12 @@ func TestCheckEtcdQuorumViaEtcdctl_ClockSkew(t *testing.T) {
 	nodes := []corev1.Node{testNode("cp-1")}
 
 	t.Run("controller clock behind: a fresh result counts", func(t *testing.T) {
-		c := newAdapterTestClient()
-		if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil {
+		c := newEtcdTestClient("cp-1")
+		if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
 			t.Fatal(err)
 		}
 		markJob(t, c, "cp-1", batchv1.JobComplete, time.Now().Add(-10*time.Minute))
-		done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", "")
+		done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
 		if err != nil || !done || !status.Healthy {
 			t.Fatalf("done=%v status=%+v err=%v, want the fresh result counted", done, status, err)
 		}
@@ -298,16 +461,16 @@ func TestCheckEtcdQuorumViaEtcdctl_ClockSkew(t *testing.T) {
 // healthy member down while another is already unhealthy.
 func TestCheckEtcdQuorumViaEtcdctl_NamesHealthyMembers(t *testing.T) {
 	ctx := context.Background()
-	c := newAdapterTestClient()
+	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
 		t.Fatal(err)
 	}
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-3", batchv1.JobFailed, time.Now())
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
 	if err != nil || !done {
 		t.Fatalf("done=%v err=%v, want a verdict", done, err)
 	}

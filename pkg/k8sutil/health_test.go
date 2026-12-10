@@ -241,63 +241,6 @@ func TestCheckEtcdHealthzEndpoints_NoEndpointsIsTriviallyHealthy(t *testing.T) {
 	}
 }
 
-func TestGetRunningEtcdVersion(t *testing.T) {
-	tests := []struct {
-		name    string
-		pods    []client.Object
-		want    string
-		wantErr bool
-	}{
-		{
-			name: "strips the Kubernetes build revision suffix and adds v prefix",
-			pods: []client.Object{&corev1.Pod{
-				Name:      "etcd-master",
-				Namespace: "kube-system",
-				Labels:    map[string]string{"component": "etcd"},
-				Spec:      corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.k8s.io/etcd:3.5.24-0"}}},
-			}},
-			want: "v3.5.24",
-		},
-		{
-			name:    "no etcd pods found",
-			pods:    nil,
-			wantErr: true,
-		},
-		{
-			name: "image with no tag at all",
-			pods: []client.Object{&corev1.Pod{
-				Name:      "etcd-master",
-				Namespace: "kube-system",
-				Labels:    map[string]string{"component": "etcd"},
-				Spec:      corev1.PodSpec{Containers: []corev1.Container{{Image: "registry.k8s.io/etcd"}}},
-			}},
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			_ = corev1.AddToScheme(scheme)
-			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.pods...).Build()
-
-			got, err := GetRunningEtcdVersion(context.Background(), c)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got nil (result=%q)", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
 // apiServerStub serves /readyz and /version the way one control-plane
 // node's API server would.
 func apiServerStub(t *testing.T, ready bool, gitVersion string) string {

@@ -64,7 +64,7 @@ This project is under active development. Current progress:
 - [x] Leader election survives the control-plane restarts the operator itself causes: the lease is renewed over its own HTTP/1.1 connection, so a renewal stuck on a restarting API server is retried on another (see [docs/architecture.md](docs/architecture.md))
 - [x] envtest integration coverage for both controllers, including a full multi-hop upgrade cycle
 - [x] Kubeadm executor image source (`images/kubeadm-executor/`) — hardened per [SECURITY.md](SECURITY.md)
-- [x] A pinned, version-checksummed table for the kubeadm, kubelet and etcdctl fetches (`pkg/checksums`, see [SECURITY.md](SECURITY.md))
+- [x] A pinned, version-checksummed table for the kubeadm and kubelet fetches (`pkg/checksums`, see [SECURITY.md](SECURITY.md))
 - [x] The executor image built and published (`docker.io/ningendo7/k8s-upgrade-operator-executor`) — currently a mutable `:test` tag, not yet pinned by digest (see below)
 - [ ] `ExecutorImage`/the manager image pinned to a digest rather than a mutable tag (currently `:test`, acceptable for the active testing phase this project is still in, not for a real deployment)
 - [x] End-to-end testing against real multi-control-plane kubeadm clusters (InPlace worker upgrades, control-plane upgrades with real etcd quorum via both the apiserver-proxy and real-`etcdctl` checks, multi-minor-hop upgrades, patch-only upgrades, and failure injection: etcd member loss, operator crashes, node reboots and permanent node loss mid-upgrade; preflight refusals and unpinned targets stopped before any node changed; two upgrades at once, with the active one deleted mid-preflight)

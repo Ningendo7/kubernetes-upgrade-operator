@@ -21,14 +21,8 @@ type KubeSet struct {
 	KubeletDeb string `json:"kubelet_deb"`
 }
 
-// EtcdSet is the pinned SHA-256 checksum for one (etcd version, arch).
-type EtcdSet struct {
-	EtcdctlTarball string `json:"etcdctl_tarball"`
-}
-
 type table struct {
 	Versions map[string]map[string]KubeSet `json:"versions"`
-	Etcd     map[string]map[string]EtcdSet `json:"etcd"`
 }
 
 var parsed table
@@ -57,19 +51,6 @@ func LookupKube(version, arch string) (KubeSet, error) {
 	}
 	if set.Kubeadm == "" || set.Kubelet == "" || set.KubeletDeb == "" {
 		return KubeSet{}, fmt.Errorf("pinned checksums for Kubernetes %s/%s are incomplete", version, arch)
-	}
-	return set, nil
-}
-
-// LookupEtcd is the etcd equivalent of LookupKube.
-func LookupEtcd(version, arch string) (EtcdSet, error) {
-	byArch, ok := parsed.Etcd[version]
-	if !ok {
-		return EtcdSet{}, fmt.Errorf("no pinned checksum for etcd %s", version)
-	}
-	set, ok := byArch[arch]
-	if !ok || set.EtcdctlTarball == "" {
-		return EtcdSet{}, fmt.Errorf("no pinned checksum for etcd %s on %s", version, arch)
 	}
 	return set, nil
 }

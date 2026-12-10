@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"path"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -28,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/checksums"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
 )
@@ -41,18 +42,29 @@ func etcdctlCheckJobName(nodeName string) string {
 	return fmt.Sprintf("kuo-etcdctl-%x", h.Sum32())
 }
 
-// buildEtcdctlHealthCheckJob constructs the privileged, node-pinned Job
-// that runs a real etcdctl health check against nodeName's own local etcd
-// member. Reuses the same executor image, namespace, and ServiceAccount
-// as the upgrade Job (see executor.go). This check needs no CRI/apt
-// access at all, only the hosts etcd client certs and network, but
-// nsenter --mount itself needs SYS_CHROOT in addition to SYS_ADMIN - its
-// mount-namespace reassociation invokes a chroot-adjacent syscall to keep
-// the calling process's working directory sane (without it nsenter fails
-// with "reassociate to namespace ns/mnt failed: Operation not permitted",
-// even with SYS_ADMIN present) - so this only
-// narrows the namespace set (mount/net/pid, no uts/ipc), not capabilities.
-func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batchv1.Job {
+// The etcd client files the check reads, mounted one by one so the
+// container never sees the rest of the directory, which holds etcd's CA
+// key and its server and peer keys.
+const (
+	etcdCertsMount        = "/etc/kubernetes/pki/etcd"
+	defaultEtcdCertsDir   = "/etc/kubernetes/pki/etcd"
+	kubeadmEtcdCertVolume = "etcd-certs"
+	etcdctlPath           = "/usr/local/bin/etcdctl"
+)
+
+var etcdctlCheckFiles = []string{"ca.crt", "healthcheck-client.crt", "healthcheck-client.key"}
+
+// buildEtcdctlHealthCheckJob constructs the node-pinned Job that runs
+// etcdctl against nodeName's own local etcd member, from the image of the
+// etcd static pod running there. That image is on the node already and
+// ships etcdctl at the version of the member it checks, so the check
+// downloads nothing and works without a registry or the internet: the
+// image is never pulled, and a node without it fails the check rather
+// than fetching it. The pod uses the host's network to reach etcd's
+// client port on 127.0.0.1, and reads only the healthcheck client's cert
+// and key and the etcd CA cert. It runs as root, the owner of the key,
+// with every capability dropped.
+func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.Job {
 	backoffLimit := int32(1)
 	// CheckEtcdQuorumViaEtcdctl deletes these itself once every node's
 	// result is in. The TTL only cleans up after an abandoned check, and
@@ -63,6 +75,25 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 	allowPrivilegeEscalation := false
 	readOnlyRootFS := true
 	automountToken := false
+	root := int64(0)
+	runAsNonRoot := false
+
+	certsDir := etcdCertsDir(etcdPod)
+	fileType := corev1.HostPathFile
+	volumes := make([]corev1.Volume, 0, len(etcdctlCheckFiles))
+	mounts := make([]corev1.VolumeMount, 0, len(etcdctlCheckFiles))
+	for i, name := range etcdctlCheckFiles {
+		volume := fmt.Sprintf("etcd-client-%d", i)
+		volumes = append(volumes, corev1.Volume{
+			Name: volume,
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: path.Join(certsDir, name), Type: &fileType,
+			},
+		})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: volume, MountPath: path.Join(etcdCertsMount, name), ReadOnly: true,
+		})
+	}
 
 	return &batchv1.Job{
 		Name:      etcdctlCheckJobName(nodeName),
@@ -78,53 +109,49 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 					Labels: map[string]string{
 						nodeNameLabel: sanitizeLabelValue(nodeName),
 					},
-					Annotations: map[string]string{
-						// Same reasoning as the upgrade Job: containerd's
-						// default AppArmor profile denies ptrace
-						// regardless of Linux capabilities, and nsenter
-						// needs to open /proc/1/ns/* before it can
-						// re-enter the hosts namespaces at all.
-						"container.apparmor.security.beta.kubernetes.io/" + etcdctlCheckContainer: "unconfined",
-					},
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName:           executorServiceAccount,
 					AutomountServiceAccountToken: &automountToken,
 					RestartPolicy:                corev1.RestartPolicyNever,
 					NodeName:                     nodeName,
-					HostPID:                      true,
+					HostNetwork:                  true,
 					ActiveDeadlineSeconds:        &activeDeadline,
 					Tolerations: []corev1.Toleration{
 						{
 							Operator: corev1.TolerationOpExists,
 						},
 					},
+					Volumes: volumes,
 					Containers: []corev1.Container{
 						{
-							Name:    etcdctlCheckContainer,
-							Image:   ExecutorImage,
-							Command: []string{"/usr/local/bin/etcd-healthcheck.sh"},
-							Env: append([]corev1.EnvVar{
-								{
-									Name:  "ETCD_VERSION",
-									Value: etcdVersion,
-								},
-								{
-									Name:  "ETCDCTL_SHA256",
-									Value: etcdctlSHA,
-								},
-								{
-									Name:  allowUnpinnedEnv,
-									Value: boolEnv(AllowUnpinnedChecksums),
-								},
-							}, artifactSourceEnv()...),
+							Name:            etcdctlCheckContainer,
+							Image:           etcdImage(etcdPod),
+							ImagePullPolicy: corev1.PullNever,
+							Command:         []string{etcdctlPath},
+							// Only this node's own member, never --cluster:
+							// one node's view of the others would make the
+							// whole verdict only as reliable as that node.
+							// The caller checks each control-plane node's
+							// member this way and counts the majority itself.
+							Args: []string{
+								"--endpoints=https://127.0.0.1:2379",
+								"--cacert=" + path.Join(etcdCertsMount, "ca.crt"),
+								"--cert=" + path.Join(etcdCertsMount, "healthcheck-client.crt"),
+								"--key=" + path.Join(etcdCertsMount, "healthcheck-client.key"),
+								"endpoint", "health",
+							},
+							VolumeMounts:             mounts,
+							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 							SecurityContext: &corev1.SecurityContext{
+								RunAsUser:    &root,
+								RunAsNonRoot: &runAsNonRoot,
 								Capabilities: &corev1.Capabilities{
-									Add:  []corev1.Capability{"SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"},
 									Drop: []corev1.Capability{"ALL"},
 								},
 								AllowPrivilegeEscalation: &allowPrivilegeEscalation,
 								ReadOnlyRootFilesystem:   &readOnlyRootFS,
+								SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 							},
 						},
 					},
@@ -134,18 +161,45 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 	}
 }
 
-// pinnedEtcdctlSHA resolves the pinned etcdctl tarball checksum for the
-// running etcd version on the given node's architecture. Same fail-closed
-// contract as pinnedSumsFor.
-func pinnedEtcdctlSHA(etcdVersion string, node corev1.Node) (string, error) {
-	set, err := checksums.LookupEtcd(etcdVersion, node.Status.NodeInfo.Architecture)
-	if err != nil {
-		if AllowUnpinnedChecksums {
-			return "", nil
+// etcdImage is the image of the etcd container of a kubeadm etcd pod.
+func etcdImage(pod *corev1.Pod) string {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == "etcd" {
+			return c.Image
 		}
-		return "", fmt.Errorf("refusing to run the etcd health check on node %q: %w", node.Name, err)
 	}
-	return set.EtcdctlTarball, nil
+	return pod.Spec.Containers[0].Image
+}
+
+// etcdCertsDir is the host directory holding a kubeadm etcd pod's certs,
+// read from the pod so a cluster with its own certificatesDir works too.
+func etcdCertsDir(pod *corev1.Pod) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == kubeadmEtcdCertVolume && v.HostPath != nil {
+			return v.HostPath.Path
+		}
+	}
+	return defaultEtcdCertsDir
+}
+
+// etcdPodsByNode maps each node to the kubeadm etcd static pod running on
+// it.
+func etcdPodsByNode(ctx context.Context, c client.Client) (map[string]*corev1.Pod, error) {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods,
+		client.InNamespace("kube-system"),
+		client.MatchingLabels{"component": "etcd"},
+	); err != nil {
+		return nil, fmt.Errorf("listing etcd pods: %w", err)
+	}
+	byNode := make(map[string]*corev1.Pod, len(pods.Items))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName != "" && len(pod.Spec.Containers) > 0 && pod.DeletionTimestamp == nil {
+			byNode[pod.Spec.NodeName] = pod
+		}
+	}
+	return byNode, nil
 }
 
 // CheckEtcdQuorumViaEtcdctl runs a real etcdctl health check against
@@ -162,7 +216,7 @@ func CheckEtcdQuorumViaEtcdctl(
 	ctx context.Context,
 	c client.Client,
 	cpNodes []corev1.Node,
-	etcdVersion, owner string,
+	owner string,
 ) (done bool, status k8sutil.EtcdQuorumStatus, err error) {
 	if len(cpNodes) == 0 {
 		return true, k8sutil.EtcdQuorumStatus{Healthy: true, Reason: "no control-plane nodes to check"}, nil
@@ -181,17 +235,29 @@ func CheckEtcdQuorumViaEtcdctl(
 		job  batchv1.Job
 	}
 	var finished []result
+	var etcdPods map[string]*corev1.Pod
+	var noEtcdPod []string
 	for _, node := range cpNodes {
 		var job batchv1.Job
 		key := client.ObjectKey{Namespace: ExecutorNamespace, Name: etcdctlCheckJobName(node.Name)}
 		getErr := c.Get(ctx, key, &job)
 		switch {
 		case apierrors.IsNotFound(getErr):
-			etcdctlSHA, shaErr := pinnedEtcdctlSHA(etcdVersion, node)
-			if shaErr != nil {
-				return false, k8sutil.EtcdQuorumStatus{}, shaErr
+			if etcdPods == nil {
+				if etcdPods, err = etcdPodsByNode(ctx, c); err != nil {
+					return false, k8sutil.EtcdQuorumStatus{}, err
+				}
 			}
-			newJob := buildEtcdctlHealthCheckJob(node.Name, etcdVersion, etcdctlSHA)
+			etcdPod, ok := etcdPods[node.Name]
+			if !ok {
+				// The kubelet replaces a static pod's mirror pod when its
+				// manifest changes, as it does while that node's etcd is
+				// upgraded, so this is waited out like a running check.
+				noEtcdPod = append(noEtcdPod, node.Name)
+				pending++
+				continue
+			}
+			newJob := buildEtcdctlHealthCheckJob(node.Name, etcdPod)
 			newJob.Annotations = map[string]string{createdAtAnnotation: now.UTC().Format(time.RFC3339)}
 			if owner != "" {
 				newJob.Labels[groupUIDLabel] = owner
@@ -228,18 +294,26 @@ func CheckEtcdQuorumViaEtcdctl(
 	}
 
 	if pending > 0 {
-		return false, k8sutil.EtcdQuorumStatus{}, nil
+		if len(noEtcdPod) > 0 {
+			status.Reason = fmt.Sprintf("waiting for an etcd pod in kube-system on control-plane nodes %v", noEtcdPod)
+		}
+		return false, status, nil
 	}
 
 	// Verdict reached: record each result once and clear the Jobs so the
 	// next check starts from fresh ones.
-	var healthyNodes []string
+	var healthyNodes, failures []string
 	for i := range finished {
 		if jobConditionState(&finished[i].job) == jobComplete {
 			healthyNodes = append(healthyNodes, finished[i].node)
 			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "succeeded").Inc()
 		} else {
 			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "failed").Inc()
+			if detail := jobFailureDetail(ctx, c, &finished[i].job); detail != "" {
+				failures = append(failures, finished[i].node+": "+detail)
+			} else {
+				failures = append(failures, finished[i].node)
+			}
 		}
 		_ = c.Delete(ctx, &finished[i].job, client.PropagationPolicy(metav1.DeletePropagationBackground))
 	}
@@ -252,10 +326,11 @@ func CheckEtcdQuorumViaEtcdctl(
 		return true, status, nil
 	}
 	status.Reason = fmt.Sprintf(
-		"only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d",
+		"only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d; failed: %s",
 		healthy,
 		total,
 		quorum,
+		strings.Join(failures, "; "),
 	)
 	return true, status, nil
 }

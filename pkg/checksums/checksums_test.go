@@ -54,22 +54,6 @@ func TestLookupKube_UnknownArchFailsClosed(t *testing.T) {
 	}
 }
 
-func TestLookupEtcd_KnownVersion(t *testing.T) {
-	set, err := LookupEtcd("v3.5.24", "amd64")
-	if err != nil {
-		t.Fatalf("LookupEtcd: %v", err)
-	}
-	if !sha256Hex.MatchString(set.EtcdctlTarball) {
-		t.Errorf("etcdctl_tarball checksum %q is not a 64-char hex sha256", set.EtcdctlTarball)
-	}
-}
-
-func TestLookupEtcd_UnknownVersionFailsClosed(t *testing.T) {
-	if _, err := LookupEtcd("v9.9.9", "amd64"); err == nil {
-		t.Fatal("expected an error for an unpinned etcd version, got nil")
-	}
-}
-
 // TestEmbeddedTableIsWellFormed catches a regenerated table that parsed
 // but left entries empty (e.g. update-checksums.sh printed a WARN and the
 // value silently became "").
@@ -94,21 +78,6 @@ func TestEmbeddedTableIsWellFormed(t *testing.T) {
 					version,
 					arch,
 					set.KubeletDeb,
-				)
-			}
-		}
-	}
-	if len(parsed.Etcd) == 0 {
-		t.Fatal("embedded table has no etcd versions")
-	}
-	for version, byArch := range parsed.Etcd {
-		for arch, set := range byArch {
-			if !sha256Hex.MatchString(set.EtcdctlTarball) {
-				t.Errorf(
-					"etcd %s/%s: etcdctl_tarball checksum %q is not a valid sha256",
-					version,
-					arch,
-					set.EtcdctlTarball,
 				)
 			}
 		}

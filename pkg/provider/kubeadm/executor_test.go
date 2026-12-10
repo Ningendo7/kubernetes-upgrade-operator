@@ -105,7 +105,7 @@ func TestExecutorJobs_LabelsValidForAnyNodeName(t *testing.T) {
 	jobs := map[string]*batchv1.Job{
 		"upgrade":   buildUpgradeJob(longNodeName, "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
 		"preflight": buildPreflightJob(longNodeName, "v1.30.0", "node", ""),
-		"etcd":      buildEtcdctlHealthCheckJob(longNodeName, "v3.5.24", ""),
+		"etcd":      buildEtcdctlHealthCheckJob(longNodeName, testEtcdPod(longNodeName, "3.6.5-0")),
 	}
 	for name, job := range jobs {
 		t.Run(name, func(t *testing.T) {
@@ -241,7 +241,6 @@ func TestArtifactSources_ReachEveryExecutorJob(t *testing.T) {
 		return map[string]*batchv1.Job{
 			"upgrade":   buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
 			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", ""),
-			"etcdctl":   buildEtcdctlHealthCheckJob("cp-1", "3.5.15", ""),
 		}
 	}
 
@@ -379,10 +378,6 @@ func TestBuildUpgradeJob_ContainerdSocketGID(t *testing.T) {
 			t.Errorf("expected SupplementalGroups [1000], got %+v", sc)
 		}
 	})
-}
-
-func containsCapability(caps []corev1.Capability, want corev1.Capability) bool {
-	return slices.Contains(caps, want)
 }
 
 func TestBuildUpgradeJob_ApplyVsNodeCommandSelection(t *testing.T) {

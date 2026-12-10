@@ -636,7 +636,7 @@ func TestAdapter_Abandon(t *testing.T) {
 	preflight := buildPreflightJob("live", "v1.32.13", "node", "")
 	preflight.Labels[groupUIDLabel] = "mine"
 	jobs["preflight on a live node"] = preflight
-	etcdCheck := buildEtcdctlHealthCheckJob("live", "v3.5.24", "")
+	etcdCheck := buildEtcdctlHealthCheckJob("live", testEtcdPod("live", "3.5.24-0"))
 	etcdCheck.Labels[groupUIDLabel] = "mine"
 	jobs["etcd health check on a live node"] = etcdCheck
 	// A node name may be longer than a label value, so its Jobs' labels
@@ -690,6 +690,12 @@ func TestExplainingLine(t *testing.T) {
 		{
 			in:   "[ERROR Port-6443]: Port 6443 is in use\n[ERROR Swap]: running with swap on is not supported\n",
 			want: "[ERROR Port-6443]: Port 6443 is in use; [ERROR Swap]: running with swap on is not supported",
+		},
+		{
+			in: `{"level":"warn","msg":"retrying of unary invoker failed"}` + "\n" +
+				"https://127.0.0.1:2379 is unhealthy: failed to commit proposal: context deadline exceeded\n" +
+				"Error: unhealthy cluster\n",
+			want: "https://127.0.0.1:2379 is unhealthy: failed to commit proposal: context deadline exceeded",
 		},
 		{in: "", want: ""},
 		{in: strings.Repeat("x", 400), want: strings.Repeat("x", 300) + "..."},

@@ -132,15 +132,14 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 			return false, "apiserver etcd checks: " + reason, nil
 		}
 
-		etcdVersion, err := k8sutil.GetRunningEtcdVersion(ctx, uc.Client)
-		if err != nil {
-			return false, "", fmt.Errorf("determining running etcd version for etcdctl health check: %w", err)
-		}
-		done, etcdctlQuorum, err := CheckEtcdQuorumViaEtcdctl(ctx, uc.Client, cpNodes, etcdVersion, groupUID(uc.Group))
+		done, etcdctlQuorum, err := CheckEtcdQuorumViaEtcdctl(ctx, uc.Client, cpNodes, groupUID(uc.Group))
 		if err != nil {
 			return false, "", err
 		}
 		if !done {
+			if etcdctlQuorum.Reason != "" {
+				return false, etcdctlQuorum.Reason, nil
+			}
 			return false, "waiting for etcdctl health check to complete", nil
 		}
 		obs.EtcdQuorumHealthy.WithLabelValues("etcdctl").Set(boolToFloat(etcdctlQuorum.Healthy))
@@ -740,7 +739,9 @@ func containerLost(pod *corev1.Pod) bool {
 // termination message. Without it the group's status says only that the
 // Job hit its backoff limit, and the actual cause (a kubeadm preflight
 // refusal, a checksum mismatch) is only in pod logs that may already be
-// gone. Best-effort: an empty string means nothing useful was found.
+// gone. A pod whose container never started, as when its image is not on
+// the node, is described by why it is waiting instead. Best-effort: an
+// empty string means nothing useful was found.
 func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) string {
 	var pods corev1.PodList
 	if err := c.List(ctx, &pods,
@@ -748,8 +749,12 @@ func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) st
 		return ""
 	}
 	var latest *corev1.ContainerStateTerminated
+	waiting := ""
 	for i := range pods.Items {
 		for _, cs := range pods.Items[i].Status.ContainerStatuses {
+			if w := cs.State.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" {
+				waiting = strings.TrimSuffix(w.Reason+": "+w.Message, ": ")
+			}
 			t := cs.State.Terminated
 			if t == nil || t.ExitCode == 0 || t.Message == "" {
 				continue
@@ -760,14 +765,15 @@ func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) st
 		}
 	}
 	if latest == nil {
-		return ""
+		return waiting
 	}
 	return explainingLine(latest.Message)
 }
 
 // explainingLine picks the line of a failed Job's output that says why it
 // failed: kubeadm's [ERROR ...] preflight lines, joined, when there are
-// any; otherwise its FATAL line; otherwise the last line, which is where
+// any; otherwise its FATAL line, or etcdctl's line naming an unhealthy
+// member; otherwise the last line, which is where
 // the executor script and most tools report why they stopped. kubeadm
 // follows the real error with hints about ignoring preflight errors or
 // getting a stack trace, so the last line alone would hide it.
@@ -780,7 +786,9 @@ func explainingLine(output string) string {
 		case line == "" || isKubeadmHint(line):
 		case strings.HasPrefix(line, "[ERROR"):
 			errs = append(errs, line)
-		case strings.Contains(line, "FATAL"):
+		// etcdctl names the member and why it is unhealthy on one line, and
+		// ends with a bare "Error: unhealthy cluster".
+		case strings.Contains(line, "FATAL") || strings.Contains(line, " is unhealthy: "):
 			fatal = line
 		default:
 			last = line

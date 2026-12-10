@@ -13,11 +13,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY upgrade.sh /usr/local/bin/upgrade.sh
-COPY etcd-healthcheck.sh /usr/local/bin/etcd-healthcheck.sh
 COPY preflight.sh /usr/local/bin/preflight.sh
-RUN chmod 0755 /usr/local/bin/upgrade.sh /usr/local/bin/etcd-healthcheck.sh /usr/local/bin/preflight.sh
-
-# tar is already present in debian:12-slim (a dpkg dependency), needed
-# here to extract etcdctl from its release tarball - no new package.
+RUN chmod 0755 /usr/local/bin/upgrade.sh /usr/local/bin/preflight.sh
 
 ENTRYPOINT ["/usr/local/bin/upgrade.sh"]
