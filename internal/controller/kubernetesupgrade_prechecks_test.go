@@ -264,6 +264,61 @@ func TestPrechecks_WaitsForEveryGroupsPreflight(t *testing.T) {
 	}
 }
 
+// TestPrechecks_WaitsVisiblyForNotReadyNodesOfTheUpgrade: Prechecks waits
+// for the nodes it will upgrade to be Ready, and says so in status. A node
+// the upgrade leaves alone, such as one long dead outside its scope, must
+// not hold it in Prechecks with nothing but a log line to say why.
+func TestPrechecks_WaitsVisiblyForNotReadyNodesOfTheUpgrade(t *testing.T) {
+	adapter := &preflightingAdapter{done: true}
+	r, _ := newPreflightTestReconciler(t, adapter)
+	ctx := context.Background()
+	outside := &corev1.Node{Name: "dead-outside-scope", Status: corev1.NodeStatus{
+		Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionUnknown}},
+	}}
+	if err := r.Create(ctx, outside); err != nil {
+		t.Fatal(err)
+	}
+	setReady := func(name string, status corev1.ConditionStatus) {
+		t.Helper()
+		var n corev1.Node
+		if err := r.Get(ctx, client.ObjectKey{Name: name}, &n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status, Reason: "KubeletNotReady"}}
+		if err := r.Status().Update(ctx, &n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	setReady("w-1", corev1.ConditionFalse)
+	reconcilePrechecksOnce(t, r)
+	ku := reconcilePrechecksOnce(t, r)
+	cond := meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType)
+	if ku.Status.Phase != upgradev1alpha1.PhasePrechecks || cond == nil || cond.Status != metav1.ConditionTrue ||
+		!strings.Contains(ku.Status.Message, "w-1") {
+		t.Fatalf("phase=%s waiting=%+v message=%q; want Prechecks, Waiting=True and a message naming w-1",
+			ku.Status.Phase, cond, ku.Status.Message)
+	}
+	if strings.Contains(ku.Status.Message, outside.Name) {
+		t.Errorf("message %q names a node the upgrade leaves alone", ku.Status.Message)
+	}
+	if len(adapter.asked) != 0 {
+		t.Errorf("preflight ran while a node of the upgrade was NotReady")
+	}
+
+	setReady("w-1", corev1.ConditionTrue)
+	for range 2 {
+		ku = reconcilePrechecksOnce(t, r)
+	}
+	if ku.Status.Phase != upgradev1alpha1.PhaseControlPlaneUpgrade {
+		t.Fatalf("phase=%s message=%q; want the upgrade to go ahead with only a node outside it NotReady",
+			ku.Status.Phase, ku.Status.Message)
+	}
+	if meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType) != nil {
+		t.Errorf("Waiting marker left after the node became Ready: %+v", ku.Status.Conditions)
+	}
+}
+
 // TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode: the upgrade
 // fails with the adapter's reason and its children stay held.
 func TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode(t *testing.T) {

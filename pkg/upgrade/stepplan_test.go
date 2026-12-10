@@ -54,6 +54,24 @@ func TestComputeStepPlan(t *testing.T) {
 				{FromVersion: "v1.29.4", ToVersion: "v1.30.0"},
 			},
 		},
+		// The step's version is what checksums are looked up by and what
+		// release URLs are built from, which all spell it with a "v".
+		{
+			name:    "target without a leading v, patch only",
+			current: "v1.29.4",
+			target:  "1.29.9",
+			want: []upgradev1alpha1.UpgradeStep{
+				{FromVersion: "v1.29.4", ToVersion: "v1.29.9"},
+			},
+		},
+		{
+			name:    "target without a leading v, one minor",
+			current: "v1.29.4",
+			target:  "1.30.0-rc.1",
+			want: []upgradev1alpha1.UpgradeStep{
+				{FromVersion: "v1.29.4", ToVersion: "v1.30.0-rc.1"},
+			},
+		},
 		{
 			// 1.28 has no pinned release, so its waypoint falls back to
 			// .0; 1.29 does, so its waypoint is the newest pinned patch.

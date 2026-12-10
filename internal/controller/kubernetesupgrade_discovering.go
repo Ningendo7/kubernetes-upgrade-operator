@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
 
@@ -28,12 +29,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
@@ -57,15 +60,18 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}
+	if msg := cannotStart(ku, groups); msg != "" {
+		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+		ku.Status.Message = msg
+		return ctrl.Result{}, r.updateStatus(ctx, ku)
+	}
 
 	if ku.Status.StartingVersion == "" || len(ku.Status.StepPlan) == 0 {
 		// The step plan must be computed from the fleets actual oldest
 		// version, not the apiservers own - a group that started behind
 		// the rest of the cluster is exactly the case that must not be
-		// missed here (see OldestVersionAcrossGroups). If no group can
-		// report a version at all (e.g. scope matches no real nodes),
-		// fall back to the apiservers version so a scoped-to-nothing
-		// KubernetesUpgrade stays a safe, harmless no-op.
+		// missed here (see OldestVersionAcrossGroups). If no node reports
+		// a version yet, fall back to the apiservers.
 		startingVersion, err := upgrade.OldestVersionAcrossGroups(nodes.Items, groups)
 		if err != nil {
 			serverVersion, svErr := r.DiscoveryClient.ServerVersion()
@@ -98,6 +104,16 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	}
 
 	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
+
+	msg, err := workersPastControlPlane(nodes.Items, groups, ku.Spec.GroupOverrides, hopTarget)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if msg != "" {
+		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+		ku.Status.Message = msg
+		return ctrl.Result{}, r.updateStatus(ctx, ku)
+	}
 
 	discovered := make([]upgradev1alpha1.DiscoveredGroupStatus, 0, len(groups))
 	genericReplaceActive := false
@@ -171,6 +187,117 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 
 	log.Info("discovery complete", "groups", len(discovered))
 	return ctrl.Result{}, nil
+}
+
+// cannotStart returns why ku cannot be acted on at all, or "": a spec its
+// schema could not refuse when it was written (see invalidSpec), or
+// nothing to upgrade (see nothingToUpgrade).
+func cannotStart(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.DiscoveredGroup) string {
+	if msg := invalidSpec(ku); msg != "" {
+		return msg
+	}
+	return nothingToUpgrade(ku, groups)
+}
+
+// nothingToUpgrade returns why ku has no node group to upgrade, or "".
+// Every phase would pass trivially and the upgrade end Complete, "upgraded
+// to" a version no node runs, so a mistyped selector or override would
+// look like a finished upgrade.
+func nothingToUpgrade(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.DiscoveredGroup) string {
+	if len(groups) == 0 {
+		if ku.Spec.Scope != nil && ku.Spec.Scope.NodeSelector != nil {
+			return "spec.scope.nodeSelector matches no nodes, so there is nothing to upgrade"
+		}
+		return "the cluster has no nodes to upgrade"
+	}
+	for _, g := range groups {
+		if o := findOverride(ku.Spec.GroupOverrides, g.Name); o == nil || o.Skip == nil || !*o.Skip {
+			return ""
+		}
+	}
+	return "every node group is skipped by spec.groupOverrides, so there is nothing to upgrade"
+}
+
+// invalidSpec returns why ku's spec cannot be acted on, for what its
+// schema cannot check when it is written (see
+// upgrade.ValidateMaxUnavailable), or "".
+func invalidSpec(ku *upgradev1alpha1.KubernetesUpgrade) string {
+	if ku.Spec.Defaults != nil {
+		if err := upgrade.ValidateMaxUnavailable(ku.Spec.Defaults.MaxUnavailable); err != nil {
+			return "spec.defaults: " + err.Error()
+		}
+	}
+	for _, o := range ku.Spec.GroupOverrides {
+		if err := upgrade.ValidateMaxUnavailable(o.MaxUnavailable); err != nil {
+			return fmt.Sprintf("spec.groupOverrides[%s]: %v", o.GroupName, err)
+		}
+	}
+	return ""
+}
+
+// workersPastControlPlane returns why this pass must not go ahead when it
+// would take a worker group to a newer minor version than a control-plane
+// node the upgrade leaves out, by scope or a skip override, or "". A
+// kubelet must never be newer than the API server it talks to, and an
+// upgrade without the control plane cannot bring it along. With the
+// control plane included, it goes first and workers wait for it (see the
+// NodeGroupUpgrade's waitForControlPlane). A managed control plane has no
+// Node objects, and its provider refuses a node group newer than the
+// cluster.
+func workersPastControlPlane(nodes []corev1.Node, groups []upgrade.DiscoveredGroup,
+	overrides []upgradev1alpha1.NodeGroupOverride, hopTarget string) (string, error) {
+	var workers []upgrade.DiscoveredGroup
+	for _, g := range groups {
+		if o := findOverride(overrides, g.Name); o != nil && o.Skip != nil && *o.Skip {
+			continue
+		}
+		if g.Role == upgradev1alpha1.RoleControlPlane {
+			return "", nil
+		}
+		workers = append(workers, g)
+	}
+	if len(workers) == 0 {
+		return "", nil
+	}
+
+	var oldest *corev1.Node
+	var oldestMinor uint64
+	for i := range nodes {
+		n := &nodes[i]
+		_, cp := n.Labels[k8sutil.ControlPlaneLabelKey]
+		_, legacy := n.Labels[k8sutil.LegacyControlPlaneLabelKey]
+		if !cp && !legacy || n.Status.NodeInfo.KubeletVersion == "" {
+			continue
+		}
+		v, err := k8sutil.ParseVersion(n.Status.NodeInfo.KubeletVersion)
+		if err != nil {
+			return "", fmt.Errorf("parsing version of control-plane node %q: %w", n.Name, err)
+		}
+		if oldest == nil || v.Minor() < oldestMinor {
+			oldest, oldestMinor = n, v.Minor()
+		}
+	}
+	if oldest == nil {
+		return "", nil
+	}
+
+	for _, g := range workers {
+		target, err := groupTarget(nodes, g, hopTarget)
+		if err != nil {
+			return "", err
+		}
+		tv, err := k8sutil.ParseVersion(target)
+		if err != nil {
+			return "", fmt.Errorf("parsing target of group %q: %w", g.Name, err)
+		}
+		if tv.Minor() > oldestMinor {
+			return fmt.Sprintf("worker group %q would be upgraded to %s, past control-plane node %s (%s), "+
+				"which this upgrade leaves out by its scope or a skip override; a kubelet must not be newer than "+
+				"the control plane, so upgrade the control plane first or include it",
+				g.Name, target, oldest.Name, oldest.Status.NodeInfo.KubeletVersion), nil
+		}
+	}
+	return "", nil
 }
 
 // groupTarget is the version a group is taken to this pass. hopTarget
@@ -509,12 +636,30 @@ func (r *KubernetesUpgradeReconciler) pruneOrphanedChildren(
 	return nil
 }
 
-// childName produces a valid (lowercase) Kubernetes object name. This is a
-// best-effort pass, not a full RFC1123 sanitizer - a pathological group
-// name could still produce an invalid name, which will surface as a clear
-// API error rather than silently misbehaving.
+// childName names a group's NodeGroupUpgrade. Group names come from node
+// labels, which allow characters an object name does not (an EKS node group
+// may be named "batch_pool"). A name that lowercasing alone makes valid is
+// kept as it always was, so an upgrade in progress still finds its
+// children; any other has those characters replaced and ends in a hash of
+// the original, so two groups that differ only in them stay apart.
 func childName(parentName, groupName string) string {
-	return strings.ToLower(fmt.Sprintf("%s-%s", parentName, groupName))
+	name := strings.ToLower(parentName + "-" + groupName)
+	if len(validation.IsDNS1123Subdomain(name)) == 0 {
+		return name
+	}
+	clean := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return '-'
+	}, name)
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(parentName + "-" + groupName))
+	suffix := fmt.Sprintf("-%08x", h.Sum32())
+	if limit := validation.DNS1123SubdomainMaxLength - len(suffix); len(clean) > limit {
+		clean = clean[:limit]
+	}
+	return clean + suffix
 }
 
 // truncateLabelValue guards against a group name exceeding the

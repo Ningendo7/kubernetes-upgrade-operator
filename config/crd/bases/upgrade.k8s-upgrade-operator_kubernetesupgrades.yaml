@@ -70,8 +70,9 @@ spec:
                     - type: string
                     description: |-
                       maxUnavailable is how many nodes of a worker group may be upgraded at
-                      once, as a count or a percentage of the group. Ignored when batchSize
-                      is set. Control-plane groups always upgrade one node at a time.
+                      once, as a count or a percentage of the group, rounded down but never
+                      below one node. Ignored when batchSize is set. Control-plane groups
+                      always upgrade one node at a time.
                     x-kubernetes-int-or-string: true
                   nodeReadyTimeoutSeconds:
                     description: |-
@@ -222,12 +223,14 @@ spec:
                   targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
                   It cannot be changed: the upgrade plan is fixed when the upgrade starts, so an
                   edit would be silently ignored. Create a new KubernetesUpgrade instead.
-                  Versions the cluster cannot reach from where it is (a downgrade without
-                  safety.allowDowngrade, or too many minor versions ahead) fail the upgrade
-                  before any node is touched, with the reason in status.message.
+                  The leading "v" is optional; a prerelease such as "v1.31.0-rc.1" is
+                  allowed, build metadata is not, since no release is published under it.
+                  Versions the cluster cannot reach from where it is (a downgrade, or too
+                  many minor versions ahead) fail the upgrade before any node is touched,
+                  with the reason in status.message.
                 maxLength: 64
                 minLength: 1
-                pattern: ^v?\d+\.\d+\.\d+.*$
+                pattern: ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
                 type: string
                 x-kubernetes-validations:
                 - message: targetVersion is immutable; create a new KubernetesUpgrade
@@ -456,6 +459,10 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'name must be no more than 63 characters: it is the value of a
+            label on the upgrade''s NodeGroupUpgrades'
+          rule: size(self.metadata.name) <= 63
     served: true
     storage: true
     subresources:

@@ -93,7 +93,8 @@ type NodeGroupUpgradeSpec struct {
 	// +optional
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// maxUnavailable is how many nodes may be upgraded at once, as a count
-	// or a percentage of the group. Ignored when batchSize is set.
+	// or a percentage of the group, rounded down but never below one node.
+	// Ignored when batchSize is set.
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// drain controls how each node is drained before its kubelet is upgraded.

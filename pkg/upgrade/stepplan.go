@@ -18,6 +18,7 @@ package upgrade
 
 import (
 	"fmt"
+	"strings"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/checksums"
@@ -39,6 +40,9 @@ const MaxMinorHops = 5
 // would walk every group, drain nodes, change none of them, and still end
 // with the upgrade reported complete.
 func ComputeStepPlan(current, target string) ([]upgradev1alpha1.UpgradeStep, error) {
+	// Checksums are pinned, and releases published, under "v1.31.0"; a
+	// target written "1.31.0" would find neither.
+	target = "v" + strings.TrimPrefix(strings.TrimSpace(target), "v")
 	cmp, err := k8sutil.CompareVersions(current, target)
 	if err != nil {
 		return nil, err

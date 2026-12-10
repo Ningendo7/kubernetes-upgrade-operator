@@ -333,7 +333,10 @@ var _ = Describe("Manager", Ordered, func() {
 
 			current, err := k8sutil.ParseVersion(versionInfo.GitVersion)
 			Expect(err).NotTo(HaveOccurred())
-			targetVersion := fmt.Sprintf("v%d.%d.0", int64(current.Major()), int64(current.Minor())+1)
+			// A patch release, not the next minor: the scope leaves the kind
+			// control plane out, and workers must never be taken to a newer
+			// minor than a control plane the upgrade does not include.
+			targetVersion := fmt.Sprintf("v%d.%d.%d", current.Major(), current.Minor(), current.Patch()+1)
 
 			By("creating synthetic Nodes scoped out of the real kind node")
 			eksNodeManifest := fmt.Sprintf(`
@@ -446,6 +449,15 @@ spec:
 				g.Expect(err).NotTo(HaveOccurred())
 				g.Expect(output).To(BeElementOf("Discovering", "Prechecks"))
 			}, 15*time.Second, 3*time.Second).Should(Succeed())
+
+			By("confirming the upgrade says which node it waits for")
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName, "-n", "default",
+					"-o", `jsonpath={.status.conditions[?(@.type=="Waiting")].message}`)
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(ContainSubstring("e2e-fake-"))
+			}, time.Minute, 3*time.Second).Should(Succeed())
 		})
 
 		It("should reject an invalid or changed target version at the API", func() {

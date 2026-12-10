@@ -17,11 +17,44 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
+
+// TestChildName_AlwaysAValidName: group names come from node labels, which
+// allow characters an object name does not (an EKS node group may be named
+// "batch_pool"), and the API server refuses to create a child named after
+// one.
+func TestChildName_AlwaysAValidName(t *testing.T) {
+	for _, tc := range []struct{ parent, group string }{
+		{"ku", "batch_pool"},
+		{"ku", "Batch_Pool"},
+		{"ku", "pool."},
+		{strings.Repeat("k", 63), strings.Repeat("g", 63)},
+		{strings.Repeat("k", 63), strings.Repeat("g_", 31) + "g"},
+	} {
+		name := childName(tc.parent, tc.group)
+		if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+			t.Errorf("childName(%q, %q) = %q: %v", tc.parent, tc.group, name, errs)
+		}
+	}
+	// Names that were already valid keep the name they always had, so an
+	// upgrade in progress still finds its children.
+	if got := childName("ku", "kubeadm-workers"); got != "ku-kubeadm-workers" {
+		t.Errorf("childName changed a valid name: %q", got)
+	}
+	if got := childName("ku", "Workers"); got != "ku-workers" {
+		t.Errorf("childName changed a name that lowercasing makes valid: %q", got)
+	}
+	if childName("ku", "batch_pool") == childName("ku", "batch-pool") {
+		t.Errorf("two different groups got the same child name %q", childName("ku", "batch-pool"))
+	}
+}
 
 func TestBuildDesiredChild_HeuristicGroupFailsClosed(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{

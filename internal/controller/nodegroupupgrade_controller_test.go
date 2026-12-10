@@ -25,6 +25,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -100,6 +102,42 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: nodeName}, &finalNode)).To(Succeed())
 			Expect(finalNode.Spec.Unschedulable).To(BeFalse())
 			Expect(finalNode.Annotations).NotTo(HaveKey(k8sutil.CordonedByAnnotation))
+		})
+	})
+
+	// Picking a batch would otherwise fail on every pass, with nothing in
+	// the group's status to say why.
+	Context("When a group's maxUnavailable is malformed", func() {
+		It("fails the group with the reason before touching any node", func() {
+			ctx := context.Background()
+			node := &corev1.Node{Name: "envtest-bad-max-unavailable"}
+			Expect(k8sClient.Create(ctx, node)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+
+			bad := intstr.FromString("half")
+			group := &upgradev1alpha1.NodeGroupUpgrade{
+				Name: "bad-max-unavailable", Namespace: "default",
+				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+					TargetVersion:  "v1.30.0",
+					Role:           upgradev1alpha1.RoleWorker,
+					Provider:       upgradev1alpha1.ProviderKubeadm,
+					Strategy:       upgradev1alpha1.StrategyInPlace,
+					Nodes:          []string{node.Name},
+					MaxUnavailable: &bad,
+				},
+			}
+			Expect(k8sClient.Create(ctx, group)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
+
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.NGFailed))
+				g.Expect(got.Status.Message).To(ContainSubstring(`maxUnavailable "half"`))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			var n corev1.Node
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), &n)).To(Succeed())
+			Expect(n.Spec.Unschedulable).To(BeFalse())
 		})
 	})
 })

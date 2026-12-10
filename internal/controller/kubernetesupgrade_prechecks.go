@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -45,15 +46,23 @@ const (
 func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
-	nodes, err := r.listNodesReadOnly(ctx)
+	notReady, reason, err := r.notReadyNodeOfUpgrade(ctx, ku)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	for i := range nodes.Items {
-		if !k8sutil.IsNodeReady(&nodes.Items[i]) {
-			log.Info("Waiting for Node to become Ready before proceeding",
-				"node", nodes.Items[i].Name, "reason", k8sutil.NodeNotReadyReason(&nodes.Items[i]))
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	if notReady != "" {
+		msg := fmt.Sprintf("waiting for node %s to become Ready before upgrading: %s", notReady, reason)
+		if setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType, "NodeNotReady", msg) {
+			log.Info("Waiting for Node to become Ready before proceeding", "node", notReady, "reason", reason)
+			if err := r.updateStatus(ctx, ku); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+	if clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType) {
+		if err := r.updateStatus(ctx, ku); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -73,6 +82,39 @@ func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+// notReadyNodeOfUpgrade returns the first node this upgrade will act on
+// that is not Ready, and why, or "". Only the nodes of its groups count: a
+// node it leaves alone, outside its scope or in a skipped group, could
+// otherwise hold it here for as long as that node stays down.
+func (r *KubernetesUpgradeReconciler) notReadyNodeOfUpgrade(ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade) (name, reason string, err error) {
+	var names []string
+	for _, g := range ku.Status.DiscoveredGroups {
+		var child upgradev1alpha1.NodeGroupUpgrade
+		if err := r.Get(ctx, client.ObjectKey{Namespace: ku.Namespace, Name: g.ChildRefName}, &child); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return "", "", fmt.Errorf("getting NodeGroupUpgrade %q: %w", g.ChildRefName, err)
+		}
+		names = append(names, child.Spec.Nodes...)
+	}
+	slices.Sort(names)
+	for _, n := range slices.Compact(names) {
+		node, err := k8sutil.GetNode(ctx, r.Client, n)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return "", "", err
+		}
+		if !k8sutil.IsNodeReady(node) {
+			return n, k8sutil.NodeNotReadyReason(node), nil
+		}
+	}
+	return "", "", nil
 }
 
 const (

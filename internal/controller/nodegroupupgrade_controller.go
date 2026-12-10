@@ -44,6 +44,7 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 // nodeGroupUpgradeFinalizer gives Reconcile a chance to uncordon the nodes
@@ -369,6 +370,15 @@ func setNGPausedCondition(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
 }
 
 func (r *NodeGroupUpgradeReconciler) reconcilePending(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (ctrl.Result, error) {
+	// Picking a batch would otherwise fail on every pass, with nothing in
+	// the group's status to say why.
+	if ng.Spec.BatchSize == nil || *ng.Spec.BatchSize <= 0 {
+		if err := upgrade.ValidateMaxUnavailable(ng.Spec.MaxUnavailable); err != nil {
+			ng.Status.Phase = upgradev1alpha1.NGFailed
+			ng.Status.Message = "spec: " + err.Error()
+			return ctrl.Result{}, r.updateStatus(ctx, ng)
+		}
+	}
 	// Nodes already at the target are marked finished here, before any
 	// batch is picked: otherwise they are cordoned and drained, evicting
 	// their workloads, only to be skipped once the upgrade step comes.

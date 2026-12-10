@@ -27,6 +27,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
@@ -211,6 +212,11 @@ const (
 	// one's result. It is also what tells the controller which group to
 	// reconcile when a Job finishes.
 	groupUIDLabel = provider.GroupUIDLabel
+
+	// preflightContainer and etcdctlCheckContainer name the containers of
+	// the Jobs that only check a node and change nothing on it.
+	preflightContainer    = "kubeadm-preflight"
+	etcdctlCheckContainer = "etcdctl-check"
 )
 
 // jobNameFor deterministically names the executor Job for a given node,
@@ -329,7 +335,7 @@ func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA string) *batchv
 		name:          preflightJobName(nodeName, targetVersion),
 		nodeName:      nodeName,
 		targetVersion: targetVersion,
-		container:     "kubeadm-preflight",
+		container:     preflightContainer,
 		command:       []string{"/usr/local/bin/preflight.sh"},
 		// One retry absorbs a flaky download; a second failure is the
 		// node's answer.
@@ -372,7 +378,7 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 		Name:      spec.name,
 		Namespace: ExecutorNamespace,
 		Labels: map[string]string{
-			nodeNameLabel:  spec.nodeName,
+			nodeNameLabel:  sanitizeLabelValue(spec.nodeName),
 			targetVerLabel: sanitizeLabelValue(spec.targetVersion),
 		},
 		Spec: batchv1.JobSpec{
@@ -381,7 +387,7 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
-						nodeNameLabel: spec.nodeName,
+						nodeNameLabel: sanitizeLabelValue(spec.nodeName),
 					},
 					Annotations: map[string]string{
 						// containerd's default AppArmor profile
@@ -464,9 +470,23 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 
 // sanitizeLabelValue guards against a version string exceeding the
 // 63-character Kubernetes label-value limit.
+// jobNode returns the node an executor Job runs on. Its node label holds
+// only a shortened form of a long node name (see sanitizeLabelValue), so
+// the pod template's nodeName is the one place with the full name.
+func jobNode(job *batchv1.Job) string {
+	return job.Spec.Template.Spec.NodeName
+}
+
+// sanitizeLabelValue fits v into a label value, which may be at most 63
+// characters and must end in a letter or digit. A longer value keeps its
+// start and ends in a hash of the whole, so two values that share a long
+// prefix still get different labels.
 func sanitizeLabelValue(v string) string {
-	if len(v) > 63 {
-		return v[:63]
+	if len(v) <= validation.LabelValueMaxLength {
+		return v
 	}
-	return v
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(v))
+	suffix := fmt.Sprintf("-%08x", h.Sum32())
+	return v[:validation.LabelValueMaxLength-len(suffix)] + suffix
 }

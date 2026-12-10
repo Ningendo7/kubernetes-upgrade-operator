@@ -30,10 +30,12 @@ type KubernetesUpgradeSpec struct {
 	// targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
 	// It cannot be changed: the upgrade plan is fixed when the upgrade starts, so an
 	// edit would be silently ignored. Create a new KubernetesUpgrade instead.
-	// Versions the cluster cannot reach from where it is (a downgrade without
-	// safety.allowDowngrade, or too many minor versions ahead) fail the upgrade
-	// before any node is touched, with the reason in status.message.
-	// +kubebuilder:validation:Pattern=`^v?\d+\.\d+\.\d+.*$`
+	// The leading "v" is optional; a prerelease such as "v1.31.0-rc.1" is
+	// allowed, build metadata is not, since no release is published under it.
+	// Versions the cluster cannot reach from where it is (a downgrade, or too
+	// many minor versions ahead) fail the upgrade before any node is touched,
+	// with the reason in status.message.
+	// +kubebuilder:validation:Pattern=`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="targetVersion is immutable; create a new KubernetesUpgrade to change it"
@@ -77,8 +79,9 @@ type UpgradeScope struct {
 // UpgradeDefaults are cluster-wide fallbacks for discovered node groups.
 type UpgradeDefaults struct {
 	// maxUnavailable is how many nodes of a worker group may be upgraded at
-	// once, as a count or a percentage of the group. Ignored when batchSize
-	// is set. Control-plane groups always upgrade one node at a time.
+	// once, as a count or a percentage of the group, rounded down but never
+	// below one node. Ignored when batchSize is set. Control-plane groups
+	// always upgrade one node at a time.
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// batchSize is how many nodes of a worker group are upgraded at once.
@@ -287,6 +290,7 @@ type DiscoveredGroupStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be no more than 63 characters: it is the value of a label on the upgrade's NodeGroupUpgrades"
 
 // KubernetesUpgrade is the Schema for the kubernetesupgrades API
 type KubernetesUpgrade struct {

@@ -52,6 +52,16 @@ func TestResolveConcurrency(t *testing.T) {
 			maxUnavailable: ptrIntOrString(intstr.FromString("5%")),
 			want:           1,
 		},
+		{name: "maxUnavailable 0 is floored to 1", total: 10, maxUnavailable: ptrIntOrString(intstr.FromInt(0)), want: 1},
+		{name: "maxUnavailable 100%", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("100%")), want: 10},
+		// GetScaledValueFromIntOrPercent alone takes these, as a negative
+		// number of nodes or more nodes than the group has.
+		{name: "negative percentage", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("-5%")), wantErr: true},
+		{name: "over 100%", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("150%")), wantErr: true},
+		{name: "negative count", total: 10, maxUnavailable: ptrIntOrString(intstr.FromInt(-1)), wantErr: true},
+		{name: "number as a string", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("50")), wantErr: true},
+		{name: "not a number", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("abc")), wantErr: true},
+		{name: "empty string", total: 10, maxUnavailable: ptrIntOrString(intstr.FromString("")), wantErr: true},
 	}
 
 	for _, tt := range tests {

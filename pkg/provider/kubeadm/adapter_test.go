@@ -481,61 +481,79 @@ func strandedFixture(podStart, readyAt time.Time) (*corev1.Pod, *corev1.Node) {
 	return pod, &node
 }
 
+// TestStrandedByNodeRestart: a pod is stranded once it has been seen
+// unstarted since its node came back for strandedPodGrace, timed by the
+// operator's clock, so a node clock minutes off either way neither releases
+// a pod the moment it is seen nor holds one stranded for many minutes.
 func TestStrandedByNodeRestart(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
-		name   string
-		mutate func(*corev1.Pod, *corev1.Node)
-		want   bool
+		name string
+		// podStart and readyAt are by the node's clock.
+		podStart, readyAt time.Time
+		mutate            func(*corev1.Pod, *corev1.Node)
+		// wantAtFirst is the verdict when first seen, want the one after
+		// strandedPodGrace of seeing the same.
+		wantAtFirst, want bool
 	}{
-		{"node came back 3m ago, pod never restarted", func(*corev1.Pod, *corev1.Node) {}, true},
-		{"node came back only 30s ago", func(_ *corev1.Pod, n *corev1.Node) {
-			n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-30 * time.Second))
-		}, false},
-		{"node has been Ready since before the pod started", func(p *corev1.Pod, _ *corev1.Node) {
+		{name: "node came back, pod never restarted", want: true},
+		{name: "node clock 30 minutes behind",
+			podStart: now.Add(-36 * time.Minute), readyAt: now.Add(-33 * time.Minute), want: true},
+		{name: "node clock 10 minutes ahead",
+			podStart: now.Add(4 * time.Minute), readyAt: now.Add(7 * time.Minute), want: true},
+		{name: "node has been Ready since before the pod started", mutate: func(p *corev1.Pod, _ *corev1.Node) {
 			start := metav1.NewTime(now.Add(-time.Minute))
 			p.Status.StartTime = &start
-		}, false},
-		{"node is not Ready", func(_ *corev1.Pod, n *corev1.Node) {
+		}},
+		{name: "node is not Ready", mutate: func(_ *corev1.Pod, n *corev1.Node) {
 			n.Status.Conditions[0].Status = corev1.ConditionFalse
-		}, false},
-		{"container is running", func(p *corev1.Pod, _ *corev1.Node) {
+		}},
+		{name: "container is running", mutate: func(p *corev1.Pod, _ *corev1.Node) {
 			p.Status.Phase = corev1.PodRunning
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
-		}, false},
-		{"pod already being deleted", func(p *corev1.Pod, _ *corev1.Node) {
+		}},
+		{name: "pod already being deleted", mutate: func(p *corev1.Pod, _ *corev1.Node) {
 			ts := metav1.NewTime(now)
 			p.DeletionTimestamp = &ts
-		}, false},
-		{"pod never started", func(p *corev1.Pod, _ *corev1.Node) { p.Status.StartTime = nil }, false},
-		{"reboot so quick the node stayed Ready: container lost", func(p *corev1.Pod, n *corev1.Node) {
+		}},
+		{name: "pod never started", mutate: func(p *corev1.Pod, _ *corev1.Node) { p.Status.StartTime = nil }},
+		{name: "reboot so quick the node stayed Ready: container lost", mutate: func(p *corev1.Pod, n *corev1.Node) {
 			n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Hour))
 			p.Status.Phase = corev1.PodRunning
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 				ExitCode: 137, Reason: "ContainerStatusUnknown",
 				Message: "The container could not be located when the pod was terminated",
 			}}
-		}, true},
-		{"container lost but the pod already failed", func(p *corev1.Pod, _ *corev1.Node) {
+		}, wantAtFirst: true, want: true},
+		{name: "container lost but the pod already failed", mutate: func(p *corev1.Pod, _ *corev1.Node) {
 			p.Status.Phase = corev1.PodFailed
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 				ExitCode: 137, Reason: "ContainerStatusUnknown",
 			}}
-		}, false},
-		{"container exited normally", func(p *corev1.Pod, n *corev1.Node) {
+		}},
+		{name: "container exited normally", mutate: func(p *corev1.Pod, n *corev1.Node) {
 			n.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now.Add(-time.Hour))
 			p.Status.Phase = corev1.PodRunning
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 				ExitCode: 0, Reason: "Completed",
 			}}
-		}, false},
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			pod, node := strandedFixture(now.Add(-6*time.Minute), now.Add(-3*time.Minute))
-			tc.mutate(pod, node)
-			if got := strandedByNodeRestart(pod, node, now); got != tc.want {
-				t.Errorf("strandedByNodeRestart = %v, want %v", got, tc.want)
+			if tc.podStart.IsZero() {
+				tc.podStart, tc.readyAt = now.Add(-6*time.Minute), now.Add(-3*time.Minute)
+			}
+			pod, node := strandedFixture(tc.podStart, tc.readyAt)
+			if tc.mutate != nil {
+				tc.mutate(pod, node)
+			}
+			a := &Adapter{}
+			if got := a.strandedByNodeRestart(pod, node, now); got != tc.wantAtFirst {
+				t.Errorf("when first seen: strandedByNodeRestart = %v, want %v", got, tc.wantAtFirst)
+			}
+			if got := a.strandedByNodeRestart(pod, node, now.Add(strandedPodGrace+time.Second)); got != tc.want {
+				t.Errorf("after the grace period: strandedByNodeRestart = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -551,7 +569,16 @@ func TestAdapter_PollBatch_ReleasesPodStrandedByNodeRestart(t *testing.T) {
 	c := newAdapterTestClient(job, pod)
 	uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.31.14"}
 
-	results, err := (&Adapter{}).PollBatch(context.Background(), uc, []corev1.Node{*node})
+	clock := now
+	a := &Adapter{clock: func() time.Time { return clock }}
+	if _, err := a.PollBatch(context.Background(), uc, []corev1.Node{*node}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(pod), &corev1.Pod{}); err != nil {
+		t.Fatalf("pod deleted when first seen stranded (err %v), want it given strandedPodGrace", err)
+	}
+	clock = now.Add(strandedPodGrace + time.Second)
+	results, err := a.PollBatch(context.Background(), uc, []corev1.Node{*node})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,13 +623,20 @@ func TestAdapter_Abandon(t *testing.T) {
 	etcdCheck := buildEtcdctlHealthCheckJob("live", "v3.5.24", "")
 	etcdCheck.Labels[groupUIDLabel] = "mine"
 	jobs["etcd health check on a live node"] = etcdCheck
-	wantKept := map[string]bool{"on a live node": true, "of another group": true}
+	// A node name may be longer than a label value, so its Jobs' labels
+	// cannot carry it whole.
+	jobs["on a live node with a long name"] = job(longNodeName, "mine", "")
+	longPreflight := buildPreflightJob(longNodeName, "v1.32.13", "node", "")
+	longPreflight.Labels[groupUIDLabel] = "mine"
+	jobs["preflight on a live node with a long name"] = longPreflight
+	wantKept := map[string]bool{"on a live node": true, "of another group": true, "on a live node with a long name": true}
 
-	objs := make([]client.Object, 0, 3+len(jobs))
+	objs := make([]client.Object, 0, 4+len(jobs))
 	objs = append(objs,
 		node("done", corev1.ConditionTrue),
 		node("dead", corev1.ConditionUnknown),
 		node("live", corev1.ConditionTrue),
+		node(longNodeName, corev1.ConditionTrue),
 	)
 	for _, j := range jobs {
 		objs = append(objs, j)
@@ -977,10 +1011,14 @@ func TestAdapter_Preflight_RefusesUnpinnedTarget(t *testing.T) {
 // TestImagePullFailure: an executor pod that has not been able to pull its
 // image for longer than imagePullGrace fails its node with the kubelet's
 // reason; a shorter failure is left for the kubelet to retry.
+// TestImagePullFailure: a pod fails its node once it has been seen unable
+// to pull its image for imagePullGrace, timed by the operator's clock. The
+// pod's start time is the node's clock: a node minutes behind would fail
+// it on its first failed pull, one minutes ahead only long after.
 func TestImagePullFailure(t *testing.T) {
 	now := time.Now()
-	pod := func(started time.Duration, reason string) corev1.Pod {
-		start := metav1.NewTime(now.Add(-started))
+	pod := func(startedAgo time.Duration, reason string) corev1.Pod {
+		start := metav1.NewTime(now.Add(-startedAgo))
 		return corev1.Pod{Status: corev1.PodStatus{
 			StartTime: &start,
 			ContainerStatuses: []corev1.ContainerStatus{{
@@ -994,16 +1032,22 @@ func TestImagePullFailure(t *testing.T) {
 	cases := []struct {
 		name string
 		pod  corev1.Pod
-		want bool
+		// seenFor is how long the operator has seen the pod in this state.
+		seenFor time.Duration
+		want    bool
 	}{
-		{"backing off for 6m", pod(6*time.Minute, "ImagePullBackOff"), true},
-		{"failed pull for 6m", pod(6*time.Minute, "ErrImagePull"), true},
-		{"backing off for 1m", pod(time.Minute, "ImagePullBackOff"), false},
-		{"still creating after 6m", pod(6*time.Minute, "ContainerCreating"), false},
+		{"backing off, seen for 6m", pod(6*time.Minute, "ImagePullBackOff"), 6 * time.Minute, true},
+		{"failed pull, seen for 6m", pod(6*time.Minute, "ErrImagePull"), 6 * time.Minute, true},
+		{"backing off, seen for 1m", pod(time.Minute, "ImagePullBackOff"), time.Minute, false},
+		{"still creating, seen for 6m", pod(6*time.Minute, "ContainerCreating"), 6 * time.Minute, false},
+		{"node clock 30m behind, first seen now", pod(30*time.Minute, "ImagePullBackOff"), 0, false},
+		{"node clock 10m ahead, seen for 6m", pod(-10*time.Minute, "ImagePullBackOff"), 6 * time.Minute, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := imagePullFailure([]corev1.Pod{tc.pod}, now)
+			a := &Adapter{}
+			a.imagePullFailure([]corev1.Pod{tc.pod}, now.Add(-tc.seenFor))
+			got := a.imagePullFailure([]corev1.Pod{tc.pod}, now)
 			if (got != "") != tc.want {
 				t.Errorf("imagePullFailure = %q, want failure %v", got, tc.want)
 			}
@@ -1013,4 +1057,17 @@ func TestImagePullFailure(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a pull that recovers and fails again starts its grace period again", func(t *testing.T) {
+		a := &Adapter{}
+		failing := pod(time.Hour, "ImagePullBackOff")
+		a.imagePullFailure([]corev1.Pod{failing}, now.Add(-6*time.Minute))
+		recovered := failing
+		recovered.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}
+		a.imagePullFailure([]corev1.Pod{recovered}, now.Add(-time.Minute))
+		if got := a.imagePullFailure([]corev1.Pod{failing}, now); got != "" {
+			t.Errorf("imagePullFailure = %q, want the grace period restarted", got)
+		}
+	})
 }

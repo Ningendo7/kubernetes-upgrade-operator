@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -83,6 +84,31 @@ func TestCheckControlPlaneHealth(t *testing.T) {
 				t.Errorf("Healthy = %v, want %v (reason: %s)", health.Healthy, tt.wantHealthy, health.Reason)
 			}
 		})
+	}
+}
+
+// TestListControlPlaneNodes_AnyLabelValue: discovery counts a node as
+// control plane whenever it carries the label, whatever its value, so the
+// etcd checks and the worker hold must see the same nodes.
+func TestListControlPlaneNodes_AnyLabelValue(t *testing.T) {
+	c := newHealthTestClient(
+		&corev1.Node{Name: "empty", Labels: map[string]string{ControlPlaneLabelKey: ""}},
+		&corev1.Node{Name: "true", Labels: map[string]string{ControlPlaneLabelKey: "true"}},
+		&corev1.Node{Name: "legacy", Labels: map[string]string{LegacyControlPlaneLabelKey: "true"}},
+		&corev1.Node{Name: "both", Labels: map[string]string{ControlPlaneLabelKey: "", LegacyControlPlaneLabelKey: ""}},
+		&corev1.Node{Name: "worker", Labels: map[string]string{"node-role.kubernetes.io/worker": ""}},
+	)
+	nodes, err := ListControlPlaneNodes(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		got = append(got, n.Name)
+	}
+	slices.Sort(got)
+	if want := []string{"both", "empty", "legacy", "true"}; !slices.Equal(got, want) {
+		t.Errorf("ListControlPlaneNodes = %v, want %v", got, want)
 	}
 }
 

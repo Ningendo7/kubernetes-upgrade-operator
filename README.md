@@ -54,7 +54,7 @@ This project is under active development. Current progress:
 - [x] `pkg/provider/kubeadm` and `pkg/provider/generic` real implementations
 - [x] `pkg/provider/{awseks,awsasg,linodelke}` stub implementations
 - [x] `KubernetesUpgrade` and `NodeGroupUpgrade` controllers (full state machines, wired into `cmd/main.go`)
-- [x] Target validation without an admission webhook: `targetVersion` format and immutability are enforced by the CRD schema (CEL), and unreachable targets (any downgrade, or more than 5 minor versions ahead) fail the upgrade before any node is touched, so no cert-manager or webhook availability is needed
+- [x] Validation without an admission webhook: `targetVersion` format (a release or prerelease version, with or without a leading `v`) and immutability, and the 63-character name limit, are enforced by the CRD schema (CEL). Unreachable targets (any downgrade, or more than 5 minor versions ahead), a malformed `maxUnavailable`, a scope or overrides that leave nothing to upgrade, and workers that would pass a control plane the upgrade leaves out all fail the upgrade before any node is touched, so no cert-manager or webhook availability is needed
 - [x] Preflight before any node is touched: on kubeadm, the target `kubeadm`'s own preflight checks run as a dry run on every node below the target, and a node that would refuse the upgrade fails it with the node and kubeadm's reason while every node is still at the old version (see [docs/architecture.md](docs/architecture.md))
 - [x] Events for every stored status transition on both resources, so a clean upgrade is traceable with `kubectl events`, not only a failed one
 - [x] Nodes already at a group's target are never cordoned or drained

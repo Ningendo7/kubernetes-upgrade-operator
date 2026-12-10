@@ -304,12 +304,15 @@ func nodeInternalIP(node *corev1.Node) string {
 }
 
 // ListControlPlaneNodes returns all nodes labeled as control-plane, under
-// either the current or legacy label key, deduplicated.
+// either the current or legacy label key and with any value, deduplicated.
+// Discovery counts a node as control plane by the key alone, so this must
+// too, or a node labeled "true" is upgraded as control plane but missing
+// from its health checks.
 func ListControlPlaneNodes(ctx context.Context, c client.Client) ([]corev1.Node, error) {
 	seen := map[string]corev1.Node{}
 	for _, key := range []string{ControlPlaneLabelKey, LegacyControlPlaneLabelKey} {
 		var nodes corev1.NodeList
-		if err := c.List(ctx, &nodes, client.MatchingLabels{key: ""}); err != nil {
+		if err := c.List(ctx, &nodes, client.HasLabels{key}); err != nil {
 			return nil, fmt.Errorf("listing nodes labeled %q: %w", key, err)
 		}
 		for _, n := range nodes.Items {

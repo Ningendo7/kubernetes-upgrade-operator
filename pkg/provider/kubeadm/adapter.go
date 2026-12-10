@@ -20,7 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -45,7 +47,39 @@ func boolToFloat(b bool) float64 {
 
 // Adapter implements provider.Adapter for on-prem/bare-metal kubeadm
 // clusters, upgrading nodes in place via a privileged per-node Job.
-type Adapter struct{}
+type Adapter struct {
+	// seen times, by the operator's own clock, conditions whose start the
+	// API records only by a node's clock (see sightings).
+	seen sightings
+	// clock is time.Now unless a test sets it.
+	clock func() time.Time
+}
+
+func (a *Adapter) now() time.Time {
+	if a.clock != nil {
+		return a.clock()
+	}
+	return time.Now()
+}
+
+// sightings remembers when the operator first saw a condition, by its own
+// clock, until it clears. A pod's start time and a node's Ready transition
+// are stamped by the node's kubelet, whose clock can be minutes away from
+// the operator's: a grace period measured from them can end the moment it
+// begins, or run on long after it should have ended. A restart forgets
+// what was seen, which only starts the grace period again.
+type sightings struct{ m sync.Map }
+
+// seenFor records that key's condition holds at now, and returns how long
+// it has held without a break.
+func (s *sightings) seenFor(key string, now time.Time) time.Duration {
+	first, _ := s.m.LoadOrStore(key, now)
+	t, _ := first.(time.Time)
+	return now.Sub(t)
+}
+
+// clear records that key's condition no longer holds.
+func (s *sightings) clear(key string) { s.m.Delete(key) }
 
 func (a *Adapter) Type() upgradev1alpha1.ProviderType { return upgradev1alpha1.ProviderKubeadm }
 
@@ -243,7 +277,7 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 		if detail == "" {
 			detail = fmt.Sprintf("preflight job %s failed", job.Name)
 		}
-		failures = append(failures, fmt.Sprintf("node %s: %s", job.Labels[nodeNameLabel], detail))
+		failures = append(failures, fmt.Sprintf("node %s: %s", jobNode(job), detail))
 	}
 	return true, strings.Join(failures, "; "), nil
 }
@@ -301,7 +335,7 @@ func (a *Adapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, ba
 			job.Labels[groupUIDLabel] = owner
 		}
 		if err := createOrClaimJob(ctx, uc, job); err != nil {
-			errs = append(errs, fmt.Errorf("creating upgrade job for node %q: %w", job.Labels[nodeNameLabel], err))
+			errs = append(errs, fmt.Errorf("creating upgrade job for node %q: %w", node.Name, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -381,11 +415,9 @@ func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error
 		// Preflight and etcd health check Jobs change nothing on their
 		// node, so stopping one halfway is safe. Left running, it keeps
 		// downloading and checking for an upgrade that no longer exists.
-		readOnly := job.Name == preflightJobName(job.Labels[nodeNameLabel], job.Labels[targetVerLabel]) ||
-			job.Name == etcdctlCheckJobName(job.Labels[nodeNameLabel])
-		if !readOnly && jobConditionState(job) == jobRunning {
+		if !readOnlyJob(job) && jobConditionState(job) == jobRunning {
 			var node corev1.Node
-			err := uc.Client.Get(ctx, client.ObjectKey{Name: job.Labels[nodeNameLabel]}, &node)
+			err := uc.Client.Get(ctx, client.ObjectKey{Name: jobNode(job)}, &node)
 			if err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("getting node of job %s: %w", job.Name, err)
 			}
@@ -401,6 +433,15 @@ func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error
 		uc.Log.Info("Deleted executor Job of the deleted group", "job", job.Name)
 	}
 	return nil
+}
+
+// readOnlyJob reports whether job is a preflight or etcd health check Job,
+// told apart by its container: their names are hashes, and their labels
+// hold only a shortened form of a long node name.
+func readOnlyJob(job *batchv1.Job) bool {
+	return slices.ContainsFunc(job.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
+		return c.Name == preflightContainer || c.Name == etcdctlCheckContainer
+	})
 }
 
 func groupUID(group *upgradev1alpha1.NodeGroupUpgrade) string {
@@ -488,9 +529,9 @@ func (a *Adapter) PollBatch(
 		}
 		result := jobResult(node.Name, &job)
 		if result.Phase == provider.NodePhaseInProgress {
-			now := time.Now()
-			pods := releaseStrandedPods(ctx, uc, &job, &node, now)
-			if msg := imagePullFailure(pods, now); msg != "" {
+			now := a.now()
+			pods := a.releaseStrandedPods(ctx, uc, &job, &node, now)
+			if msg := a.imagePullFailure(pods, now); msg != "" {
 				result = provider.NodeResult{
 					NodeName: node.Name,
 					Phase:    provider.NodePhaseFailed,
@@ -574,9 +615,9 @@ func nodeStartedAt(group *upgradev1alpha1.NodeGroupUpgrade, nodeName string) *me
 	return nil
 }
 
-// strandedPodGrace is how long a Job pod may stay unstarted after its node
-// became Ready again before it counts as stranded. A healthy pod on a Ready
-// node with its image already present starts within seconds.
+// strandedPodGrace is how long a Job pod may be seen unstarted after its
+// node became Ready again before it counts as stranded. A healthy pod on a
+// Ready node with its image already present starts within seconds.
 const strandedPodGrace = 2 * time.Minute
 
 // releaseStrandedPods deletes Job pods stranded by a node restart, so the
@@ -588,7 +629,7 @@ const strandedPodGrace = 2 * time.Minute
 // the node fails, although rerunning the idempotent upgrade would have
 // succeeded. Best-effort: errors leave the Job to its deadline. Returns
 // the Job's pods as listed, for further checks.
-func releaseStrandedPods(
+func (a *Adapter) releaseStrandedPods(
 	ctx context.Context,
 	uc provider.UpgradeContext,
 	job *batchv1.Job,
@@ -602,7 +643,7 @@ func releaseStrandedPods(
 	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if !strandedByNodeRestart(pod, node, now) {
+		if !a.strandedByNodeRestart(pod, node, now) {
 			continue
 		}
 		uc.Log.Info("Deleting upgrade pod stranded by a node restart so the Job retries it",
@@ -612,50 +653,74 @@ func releaseStrandedPods(
 	return pods.Items
 }
 
-// imagePullGrace is how long an executor pod may fail to pull its image
-// before its node fails. The kubelet keeps retrying a failed pull, so a
+// imagePullGrace is how long an executor pod may be seen failing to pull
+// its image before its node fails. The kubelet keeps retrying a failed pull, so a
 // registry blip clears up within it; past it the image is most likely
 // missing, misnamed or unreachable, which would otherwise fail the node
 // only once every pod of the Job has run out its activeDeadlineSeconds
 // (see upgradeJobDeadline), over an hour later and without saying why.
 const imagePullGrace = 5 * time.Minute
 
-// imagePullFailure describes the first of pods that has been unable to
-// pull its image for longer than imagePullGrace, or returns "".
-func imagePullFailure(pods []corev1.Pod, now time.Time) string {
-	for _, pod := range pods {
-		if pod.DeletionTimestamp != nil || pod.Status.StartTime == nil ||
-			now.Sub(pod.Status.StartTime.Time) < imagePullGrace {
+// imagePullFailure describes the first of pods that has been seen unable
+// to pull its image for longer than imagePullGrace, or returns "".
+func (a *Adapter) imagePullFailure(pods []corev1.Pod, now time.Time) string {
+	for i := range pods {
+		pod := &pods[i]
+		key := "image-pull/" + string(pod.UID)
+		cs := pullFailing(pod)
+		if pod.DeletionTimestamp != nil || cs == nil {
+			a.seen.clear(key)
 			continue
 		}
-		for _, cs := range pod.Status.ContainerStatuses {
-			w := cs.State.Waiting
-			if w == nil {
-				continue
-			}
+		if a.seen.seenFor(key, now) < imagePullGrace {
+			continue
+		}
+		return fmt.Sprintf("executor image %s could not be pulled for over %s (%s: %s)",
+			cs.Image, imagePullGrace, cs.State.Waiting.Reason, cs.State.Waiting.Message)
+	}
+	return ""
+}
+
+// pullFailing returns the status of a container of pod that is waiting on
+// a failed image pull, or nil.
+func pullFailing(pod *corev1.Pod) *corev1.ContainerStatus {
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if w := cs.State.Waiting; w != nil {
 			switch w.Reason {
 			case "ErrImagePull", "ImagePullBackOff", "InvalidImageName":
-				return fmt.Sprintf("executor image %s could not be pulled for over %s (%s: %s)",
-					cs.Image, imagePullGrace, w.Reason, w.Message)
+				return cs
 			}
 		}
 	}
-	return ""
+	return nil
 }
 
 // strandedByNodeRestart reports whether pod can no longer run because its
 // node restarted under it: either the kubelet has recorded its container as
 // lost (see containerLost), or the pod started before node last became
-// Ready, still has no running or finished container, and has stayed that
-// way for strandedPodGrace since the node came back. A reboot quick enough
-// that the node never went NotReady leaves only the first sign.
-func strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now time.Time) bool {
+// Ready, still has no running or finished container, and has been seen
+// that way for strandedPodGrace. A reboot quick enough that the node never
+// went NotReady leaves only the first sign.
+func (a *Adapter) strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now time.Time) bool {
 	if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 		return false
 	}
 	if containerLost(pod) {
 		return true
 	}
+	key := "stranded/" + string(pod.UID)
+	if !unstartedSinceNodeReturned(pod, node) {
+		a.seen.clear(key)
+		return false
+	}
+	return a.seen.seenFor(key, now) > strandedPodGrace
+}
+
+// unstartedSinceNodeReturned reports whether pod is Pending with no running
+// or finished container, and started before node last became Ready. Both
+// times compared are the node kubelet's own.
+func unstartedSinceNodeReturned(pod *corev1.Pod, node *corev1.Node) bool {
 	if pod.Status.Phase != corev1.PodPending || pod.Status.StartTime == nil {
 		return false
 	}
@@ -670,10 +735,7 @@ func strandedByNodeRestart(pod *corev1.Pod, node *corev1.Node, now time.Time) bo
 			readySince = cond.LastTransitionTime.Time
 		}
 	}
-	if readySince.IsZero() || !readySince.After(pod.Status.StartTime.Time) {
-		return false
-	}
-	return now.Sub(readySince) > strandedPodGrace
+	return !readySince.IsZero() && readySince.After(pod.Status.StartTime.Time)
 }
 
 // containerLost reports whether the kubelet has recorded pod's container as

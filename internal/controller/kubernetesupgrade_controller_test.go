@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -561,14 +562,11 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 		}
 
-		expectFailedWith := func(name, target, wantMessage string, safety *upgradev1alpha1.SafetyPolicy) {
-			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: name, Namespace: namespace,
-				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: target, Safety: safety},
-			}
+		expectSpecFailedWith := func(name string, spec upgradev1alpha1.KubernetesUpgradeSpec, wantMessage string) {
+			ku := &upgradev1alpha1.KubernetesUpgrade{Name: name, Namespace: namespace, Spec: spec}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
-				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ku))).To(Succeed())
 			})
 			Eventually(func(g Gomega) {
 				var got upgradev1alpha1.KubernetesUpgrade
@@ -582,6 +580,15 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			Expect(k8sClient.List(ctx, &children, client.InNamespace(namespace),
 				client.MatchingLabels{parentLabelKey: ku.Name})).To(Succeed())
 			Expect(children.Items).To(BeEmpty())
+
+			// A failed upgrade holds back the next one until it is deleted.
+			Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
+			}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
+		}
+		expectFailedWith := func(name, target, wantMessage string, safety *upgradev1alpha1.SafetyPolicy) {
+			expectSpecFailedWith(name, upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: target, Safety: safety}, wantMessage)
 		}
 
 		It("fails a downgrade before touching any node", func() {
@@ -604,6 +611,129 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			createNodeAtServerVersion("far-ahead-node")
 			major, minor, _ := serverMinor()
 			expectFailedWith("far-ahead-test", fmt.Sprintf("v%d.%d.0", major, minor+6), "minor versions ahead", nil)
+		})
+
+		// The target version ends up in download URLs and in Job labels, and
+		// the parent's name in its children's labels; a value the operator
+		// cannot use must be refused when it is written, not found later as
+		// a reconcile error no one sees.
+		It("refuses input it could never act on when it is written", func() {
+			create := func(name string, mutate func(*upgradev1alpha1.KubernetesUpgrade)) error {
+				ku := &upgradev1alpha1.KubernetesUpgrade{
+					Name: name, Namespace: namespace,
+					Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.36.7", Paused: true},
+				}
+				mutate(ku)
+				err := k8sClient.Create(ctx, ku)
+				if err == nil {
+					Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+				}
+				return err
+			}
+			for _, v := range []string{"v1.36.7", "1.36.7", "v1.36.0-rc.1", "v1.36.0-alpha.2"} {
+				Expect(create("version-ok", func(ku *upgradev1alpha1.KubernetesUpgrade) {
+					ku.Spec.TargetVersion = v
+				})).To(Succeed(), "targetVersion %q", v)
+			}
+			for _, v := range []string{"v1.36.7 ", "v1.36.7/../../x", "v1.36.7foo", "v01.36.7", "v1.36.7+build.1", "v1.36.7-", "v1.36"} {
+				Expect(create("version-bad", func(ku *upgradev1alpha1.KubernetesUpgrade) {
+					ku.Spec.TargetVersion = v
+				})).To(MatchError(ContainSubstring("targetVersion")), "targetVersion %q", v)
+			}
+
+			Expect(create(strings.Repeat("k", 63), func(*upgradev1alpha1.KubernetesUpgrade) {})).To(Succeed())
+			Expect(create(strings.Repeat("k", 64), func(*upgradev1alpha1.KubernetesUpgrade) {})).
+				To(MatchError(ContainSubstring("63 characters")))
+		})
+
+		// A kubelet must never be a newer minor than the API server it talks
+		// to. An upgrade that leaves the control plane out cannot bring it
+		// along, so it must not take workers past it either.
+		It("fails when workers would pass a control plane the upgrade leaves out", func() {
+			v := clusterVersions()
+			createTestNode("skew-cp", true, v.old, "")
+			createTestNode("skew-worker", false, v.old, "")
+			workersOnly := &upgradev1alpha1.UpgradeScope{NodeSelector: &metav1.LabelSelector{
+				MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: k8sutil.ControlPlaneLabelKey, Operator: metav1.LabelSelectorOpDoesNotExist},
+				},
+			}}
+			expectSpecFailedWith("skew-scope-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion: v.target, Scope: workersOnly,
+			}, "control-plane node skew-cp")
+			skip := true
+			expectSpecFailedWith("skew-skip-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion:  v.target,
+				GroupOverrides: []upgradev1alpha1.NodeGroupOverride{{GroupName: upgrade.ControlPlaneGroupName, Skip: &skip}},
+			}, "control-plane node skew-cp")
+		})
+
+		It("upgrades workers alone once the control plane is already at the target", func() {
+			v := clusterVersions()
+			createTestNode("ahead-cp", true, v.target, "")
+			createTestNode("ahead-worker", false, v.old, "")
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "workers-alone-test", Namespace: namespace,
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: v.target,
+					Scope: &upgradev1alpha1.UpgradeScope{NodeSelector: &metav1.LabelSelector{
+						MatchExpressions: []metav1.LabelSelectorRequirement{
+							{Key: k8sutil.ControlPlaneLabelKey, Operator: metav1.LabelSelectorOpDoesNotExist},
+						},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(context.Background(), ku))).To(Succeed())
+			})
+			sim := newUpgradeSim(ku.Name)
+			Eventually(func(g Gomega) upgradev1alpha1.KubernetesUpgradePhase {
+				sim.observe(g)
+				sim.step(g)
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).NotTo(Equal(upgradev1alpha1.PhaseFailed), "upgrade failed: %s", got.Status.Message)
+				return got.Status.Phase
+			}, 60*time.Second, 250*time.Millisecond).Should(Equal(upgradev1alpha1.PhaseComplete))
+			Expect(kubeletVersion("ahead-worker")).To(Equal(v.target))
+		})
+
+		// With nothing to upgrade, every phase passes trivially and the
+		// upgrade would end Complete, "upgraded to" a version no node runs:
+		// a mistyped selector would look like a finished upgrade.
+		It("fails when its scope or overrides leave no node to upgrade", func() {
+			v := clusterVersions()
+			createTestNode("empty-scope-worker", false, v.old, "")
+			expectSpecFailedWith("empty-scope-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion: v.target,
+				Scope: &upgradev1alpha1.UpgradeScope{NodeSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"pool": "no-such-pool"},
+				}},
+			}, "spec.scope.nodeSelector matches no nodes")
+			skip := true
+			expectSpecFailedWith("all-skipped-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion:  v.target,
+				GroupOverrides: []upgradev1alpha1.NodeGroupOverride{{GroupName: "workers", Skip: &skip}},
+			}, "every node group is skipped")
+		})
+
+		// A malformed maxUnavailable would otherwise fail every attempt to
+		// pick a batch, with nothing in any status to say why.
+		It("fails a malformed maxUnavailable before planning anything", func() {
+			createNodeAtServerVersion("max-unavailable-node")
+			major, minor, _ := serverMinor()
+			target := fmt.Sprintf("v%d.%d.0", major, minor+1)
+			bad := intstr.FromString("50")
+			expectSpecFailedWith("bad-default-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion: target,
+				Defaults:      &upgradev1alpha1.UpgradeDefaults{MaxUnavailable: &bad},
+			}, `spec.defaults: maxUnavailable "50" must be a count of 0 or more, or a percentage`)
+			over := intstr.FromString("150%")
+			expectSpecFailedWith("bad-override-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion:  target,
+				GroupOverrides: []upgradev1alpha1.NodeGroupOverride{{GroupName: "workers", MaxUnavailable: &over}},
+			}, `spec.groupOverrides[workers]: maxUnavailable "150%"`)
 		})
 
 		It("rejects changing targetVersion after creation", func() {

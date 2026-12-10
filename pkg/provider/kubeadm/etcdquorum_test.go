@@ -140,6 +140,7 @@ func TestCheckEtcdQuorumViaEtcdctl_MajorityArithmetic(t *testing.T) {
 				nodes = append(nodes, corev1.Node{Name: o.name})
 				job := &batchv1.Job{
 					Name: etcdctlCheckJobName(o.name), Namespace: ExecutorNamespace,
+					Annotations: map[string]string{createdAtAnnotation: time.Now().UTC().Format(time.RFC3339)},
 				}
 				if o.complete {
 					job.Status.Conditions = []batchv1.JobCondition{
@@ -243,22 +244,53 @@ func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 }
 
 // TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun: a finished Job left
-// over from an abandoned check must not count toward a new verdict.
+// over from an abandoned check must not count toward a new verdict, nor
+// one with no creation stamp, as a Job from an older operator has.
 func TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun(t *testing.T) {
 	ctx := context.Background()
-	c := newAdapterTestClient()
+	nodes := []corev1.Node{testNode("cp-1")}
+	for name, annotations := range map[string]map[string]string{
+		"abandoned": {createdAtAnnotation: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)},
+		"unstamped": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newAdapterTestClient()
+			leftover := buildEtcdctlHealthCheckJob("cp-1", "v3.5.24", "")
+			leftover.Annotations = annotations
+			if err := c.Create(ctx, leftover); err != nil {
+				t.Fatal(err)
+			}
+			markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
+			if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
+				t.Fatalf("done=%v err=%v, want the stale result discarded", done, err)
+			}
+			if jobExists(t, c, "cp-1") {
+				t.Error("expected the stale job to be deleted so a fresh one runs")
+			}
+		})
+	}
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_ClockSkew: a Job's conditions are stamped
+// by the Job controller's clock, which can be minutes behind the
+// operator's. Judged by them, a fresh result looks stale and is rerun on
+// every pass, so the check never finishes. (A clock ahead would make a
+// stale result look fresh: see the abandoned case of StaleResultIsRerun.)
+func TestCheckEtcdQuorumViaEtcdctl_ClockSkew(t *testing.T) {
+	ctx := context.Background()
 	nodes := []corev1.Node{testNode("cp-1")}
 
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil {
-		t.Fatal(err)
-	}
-	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now().Add(-time.Hour))
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil || done {
-		t.Fatalf("done=%v err=%v, want the stale result discarded", done, err)
-	}
-	if jobExists(t, c, "cp-1") {
-		t.Error("expected the stale job to be deleted so a fresh one runs")
-	}
+	t.Run("controller clock behind: a fresh result counts", func(t *testing.T) {
+		c := newAdapterTestClient()
+		if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", ""); err != nil {
+			t.Fatal(err)
+		}
+		markJob(t, c, "cp-1", batchv1.JobComplete, time.Now().Add(-10*time.Minute))
+		done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "v3.5.24", "")
+		if err != nil || !done || !status.Healthy {
+			t.Fatalf("done=%v status=%+v err=%v, want the fresh result counted", done, status, err)
+		}
+	})
 }
 
 // TestCheckEtcdQuorumViaEtcdctl_NamesHealthyMembers: the verdict says which

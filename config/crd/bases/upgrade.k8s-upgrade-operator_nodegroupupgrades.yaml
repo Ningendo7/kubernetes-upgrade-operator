@@ -103,7 +103,8 @@ spec:
                 - type: string
                 description: |-
                   maxUnavailable is how many nodes may be upgraded at once, as a count
-                  or a percentage of the group. Ignored when batchSize is set.
+                  or a percentage of the group, rounded down but never below one node.
+                  Ignored when batchSize is set.
                 x-kubernetes-int-or-string: true
               nodeReadyTimeoutSeconds:
                 default: 600

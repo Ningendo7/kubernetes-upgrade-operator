@@ -68,7 +68,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 		Name:      etcdctlCheckJobName(nodeName),
 		Namespace: ExecutorNamespace,
 		Labels: map[string]string{
-			nodeNameLabel: nodeName,
+			nodeNameLabel: sanitizeLabelValue(nodeName),
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
@@ -76,7 +76,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
-						nodeNameLabel: nodeName,
+						nodeNameLabel: sanitizeLabelValue(nodeName),
 					},
 					Annotations: map[string]string{
 						// Same reasoning as the upgrade Job: containerd's
@@ -84,7 +84,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 						// regardless of Linux capabilities, and nsenter
 						// needs to open /proc/1/ns/* before it can
 						// re-enter the hosts namespaces at all.
-						"container.apparmor.security.beta.kubernetes.io/etcdctl-check": "unconfined",
+						"container.apparmor.security.beta.kubernetes.io/" + etcdctlCheckContainer: "unconfined",
 					},
 				},
 				Spec: corev1.PodSpec{
@@ -101,7 +101,7 @@ func buildEtcdctlHealthCheckJob(nodeName, etcdVersion, etcdctlSHA string) *batch
 					},
 					Containers: []corev1.Container{
 						{
-							Name:    "etcdctl-check",
+							Name:    etcdctlCheckContainer,
 							Image:   ExecutorImage,
 							Command: []string{"/usr/local/bin/etcd-healthcheck.sh"},
 							Env: append([]corev1.EnvVar{
@@ -192,6 +192,7 @@ func CheckEtcdQuorumViaEtcdctl(
 				return false, k8sutil.EtcdQuorumStatus{}, shaErr
 			}
 			newJob := buildEtcdctlHealthCheckJob(node.Name, etcdVersion, etcdctlSHA)
+			newJob.Annotations = map[string]string{createdAtAnnotation: now.UTC().Format(time.RFC3339)}
 			if owner != "" {
 				newJob.Labels[groupUIDLabel] = owner
 			}
@@ -218,7 +219,7 @@ func CheckEtcdQuorumViaEtcdctl(
 		}
 		// A result left over from an earlier, abandoned check says
 		// nothing about etcd now; run that node again.
-		if finishedBefore(&job, now.Add(-etcdctlResultMaxAge)) {
+		if createdBefore(&job, now.Add(-etcdctlResultMaxAge)) {
 			_ = c.Delete(ctx, &job, client.PropagationPolicy(metav1.DeletePropagationBackground))
 			pending++
 			continue
@@ -259,21 +260,25 @@ func CheckEtcdQuorumViaEtcdctl(
 	return true, status, nil
 }
 
-// etcdctlResultMaxAge bounds how old a finished check may be and still
-// count. Comfortably longer than one Job can run (activeDeadlineSeconds
-// 60 plus scheduling), so the nodes of one check always fit inside it.
+// etcdctlResultMaxAge bounds how long ago a check may have been started
+// and still count. Comfortably longer than one Job can run
+// (activeDeadlineSeconds 60 plus scheduling), so the nodes of one check
+// always fit inside it.
 const etcdctlResultMaxAge = 3 * time.Minute
 
-// finishedBefore reports whether job reached its terminal condition before
-// cutoff. A condition without a timestamp counts as recent.
-func finishedBefore(job *batchv1.Job, cutoff time.Time) bool {
-	for _, cond := range job.Status.Conditions {
-		if cond.Status != corev1.ConditionTrue || (cond.Type != batchv1.JobComplete && cond.Type != batchv1.JobFailed) {
-			continue
-		}
-		return !cond.LastTransitionTime.IsZero() && cond.LastTransitionTime.Time.Before(cutoff)
-	}
-	return false
+// createdAtAnnotation records when the operator created an etcd health
+// check Job, by its own clock.
+const createdAtAnnotation = "upgrade.k8s-upgrade-operator/created-at"
+
+// createdBefore reports whether the operator created job before cutoff,
+// both by the operator's own clock. The Job's conditions are stamped by the
+// Job controller's clock, which can be minutes away from it: judged by
+// those, a fresh result can look stale on every pass, so the check never
+// finishes, or a stale one fresh. A Job without the stamp counts as stale,
+// so it is run again.
+func createdBefore(job *batchv1.Job, cutoff time.Time) bool {
+	created, err := time.Parse(time.RFC3339, job.Annotations[createdAtAnnotation])
+	return err != nil || created.Before(cutoff)
 }
 
 type jobState int

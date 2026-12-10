@@ -26,6 +26,9 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
@@ -75,6 +78,46 @@ func TestExecutorJobs_HardenedHostAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assertHardenedExecutorPod(t, tc.job, tc.container)
 		})
+	}
+}
+
+// longNodeName is a valid node name (a DNS subdomain, up to 253
+// characters) longer than a label value may be (63). Its 63rd character is
+// a dot, so cutting it there leaves a value that ends in one, which a label
+// value must not.
+var longNodeName = strings.Repeat("n", 62) + ".compute." + strings.Repeat("z", 40) + ".internal"
+
+// TestExecutorJobs_LabelsValidForAnyNodeName: the API server refuses a Job
+// whose labels are not valid label values, so a node with a long name could
+// never be preflighted, upgraded or health-checked.
+func TestExecutorJobs_LabelsValidForAnyNodeName(t *testing.T) {
+	if errs := validation.IsDNS1123Subdomain(longNodeName); len(errs) > 0 {
+		t.Fatalf("test node name is not a valid node name: %v", errs)
+	}
+	jobs := map[string]*batchv1.Job{
+		"upgrade":   buildUpgradeJob(longNodeName, "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
+		"preflight": buildPreflightJob(longNodeName, "v1.30.0", "node", ""),
+		"etcd":      buildEtcdctlHealthCheckJob(longNodeName, "v3.5.24", ""),
+	}
+	for name, job := range jobs {
+		t.Run(name, func(t *testing.T) {
+			for _, labels := range []map[string]string{job.Labels, job.Spec.Template.Labels} {
+				if errs := metav1validation.ValidateLabels(labels, field.NewPath("labels")); len(errs) > 0 {
+					t.Errorf("invalid labels: %v", errs.ToAggregate())
+				}
+			}
+			if errs := validation.IsDNS1123Label(job.Name); len(errs) > 0 {
+				t.Errorf("invalid Job name %q: %v", job.Name, errs)
+			}
+			if got := jobNode(job); got != longNodeName {
+				t.Errorf("jobNode = %q, want the full node name", got)
+			}
+		})
+	}
+	otherName := strings.Repeat("n", 62) + ".compute.other"
+	other := buildUpgradeJob(otherName, "v1.30.0", "", stepsFor("", false), pinnedChecksums{})
+	if other.Labels[nodeNameLabel] == jobs["upgrade"].Labels[nodeNameLabel] {
+		t.Errorf("two nodes sharing a long prefix got the same node label %q", other.Labels[nodeNameLabel])
 	}
 }
 

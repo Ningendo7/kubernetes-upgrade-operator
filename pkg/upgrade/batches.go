@@ -18,9 +18,29 @@ package upgrade
 
 import (
 	"fmt"
+	"regexp"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
+
+// maxUnavailablePercent is the only string form maxUnavailable takes.
+var maxUnavailablePercent = regexp.MustCompile(`^(100|[1-9]?[0-9])%$`)
+
+// ValidateMaxUnavailable reports a maxUnavailable that is neither a count
+// of 0 or more nor a percentage from 0% to 100%. The API cannot refuse one
+// when it is written: an int-or-string field takes no pattern, and a CEL
+// rule on it is over the API server's cost budget.
+func ValidateMaxUnavailable(v *intstr.IntOrString) error {
+	switch {
+	case v == nil:
+		return nil
+	case v.Type == intstr.Int && v.IntVal >= 0:
+		return nil
+	case v.Type == intstr.String && maxUnavailablePercent.MatchString(v.StrVal):
+		return nil
+	}
+	return fmt.Errorf("maxUnavailable %q must be a count of 0 or more, or a percentage from 0%% to 100%%", v.String())
+}
 
 // ResolveConcurrency computes how many nodes in a group of size total may
 // be acted on concurrently, given optional batchSize/maxUnavailable
@@ -37,6 +57,9 @@ func ResolveConcurrency(total int, batchSize *int32, maxUnavailable *intstr.IntO
 	case batchSize != nil && *batchSize > 0:
 		limit = int(*batchSize)
 	case maxUnavailable != nil:
+		if err := ValidateMaxUnavailable(maxUnavailable); err != nil {
+			return 0, err
+		}
 		v, err := intstr.GetScaledValueFromIntOrPercent(maxUnavailable, total, false)
 		if err != nil {
 			return 0, fmt.Errorf("resolving maxUnavailable: %w", err)
