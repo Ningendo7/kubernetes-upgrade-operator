@@ -26,6 +26,11 @@ export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
 # listed and pulled (see below), and how long pulling them may take.
 export CLUSTER_CONFIGURATION="${CLUSTER_CONFIGURATION:-}"
 export IMAGE_PULL_BUDGET_SECONDS="${IMAGE_PULL_BUDGET_SECONDS:-360}"
+# How long, on a control-plane node, a certificate the upgrade renews and
+# one it does not (a CA, or one an external CA issued) must still last; see
+# the certificate check below.
+export CERT_RENEWED_MARGIN_SECONDS="${CERT_RENEWED_MARGIN_SECONDS:-86400}"
+export CERT_KEPT_MARGIN_SECONDS="${CERT_KEPT_MARGIN_SECONDS:-2592000}"
 
 # Runs against the host's own namespaces, as the upgrade does, so the
 # checks see the same host the upgrade will. The body is single-quoted so
@@ -111,6 +116,83 @@ if ! "${KUBEADM}" "$@" >"${OUT}" 2>&1; then
 fi
 echo "kubeadm ${TARGET_VERSION} preflight (${PREFLIGHT_MODE}) passed on $(hostname)"
 
+# The rest checks a control-plane node only, the one kind given the
+# cluster ClusterConfiguration, which the target kubeadm reads below at the
+# target version.
+[ -n "${CLUSTER_CONFIGURATION}" ] || exit 0
+
+printf "%s\n" "${CLUSTER_CONFIGURATION}" |
+  sed "s/^kubernetesVersion: .*/kubernetesVersion: ${TARGET_VERSION}/" > "${WORKDIR}/cluster.yaml"
+
+# Certificates. kubeadm renews the certificates it issued on a node when it
+# upgrades that node, but never a CA, nor a certificate an external CA
+# issued. The target kubeadm lists them all with the seconds each has left,
+# from the certificatesDir of the cluster configuration.
+#  - One that has expired fails the check. kubeadm upgrade reaches the API
+#    server with admin.conf before it renews anything, and a component
+#    whose certificate has expired is failing already.
+#  - One the upgrade renews must last CERT_RENEWED_MARGIN_SECONDS (a day),
+#    so it cannot run out before the upgrade reaches its node.
+#  - A CA, or a certificate an external CA issued, must last
+#    CERT_KEPT_MARGIN_SECONDS (30 days). kubeadm renews certificates for a
+#    year even when their CA ends sooner, so they would all stop with it.
+# A certificate a node does not have, such as those of an external etcd,
+# is left out. kubeadm before v1.30 cannot print this list in a form read
+# here, so it is not checked for those targets. Ignoring the
+# CertificateExpiration check turns a failure into a warning.
+case ",$(printf "%s" "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" | tr "[:upper:]" "[:lower:]")," in
+  *,certificateexpiration,*) CERTS_IGNORED=true ;;
+  *) CERTS_IGNORED=false ;;
+esac
+CERTS_PROBLEM=""
+if "${KUBEADM}" certs check-expiration --config "${WORKDIR}/cluster.yaml" -o go-template="\
+{{range .certificates}}{{.name}} {{.missing}} {{.externallyManaged}} {{.residualTime}} {{.expirationDate}} renewed
+{{end}}{{range .certificateAuthorities}}{{.name}} {{.missing}} {{.externallyManaged}} {{.residualTime}} {{.expirationDate}} ca
+{{end}}" >"${WORKDIR}/certs" 2>"${WORKDIR}/certs.err"; then
+  EXPIRING=""
+  REMEDY=""
+  while read -r name missing external left expires kind; do
+    [ "${missing}" = "false" ] || continue
+    if [ "${kind}" = "ca" ]; then
+      margin="${CERT_KEPT_MARGIN_SECONDS}"
+      fix="rotate the CA by hand (see Manual Rotation of CA Certificates)"
+    elif [ "${external}" = "true" ]; then
+      margin="${CERT_KEPT_MARGIN_SECONDS}"
+      fix="have the external CA issue new certificates"
+    else
+      margin="${CERT_RENEWED_MARGIN_SECONDS}"
+      fix="renew certificates with kubeadm certs renew all and restart the control-plane static pods"
+    fi
+    [ "${left}" -lt "${margin}" ] || continue
+    if [ "${left}" -le 0 ]; then
+      EXPIRING="${EXPIRING:+${EXPIRING}, }${name} expired ${expires}"
+    else
+      EXPIRING="${EXPIRING:+${EXPIRING}, }${name} expires ${expires}"
+    fi
+    case "; ${REMEDY}; " in
+      *"; ${fix}; "*) ;;
+      *) REMEDY="${REMEDY:+${REMEDY}; }${fix}" ;;
+    esac
+  done < "${WORKDIR}/certs"
+  # The fix comes first, so a long list is what a shortened message loses.
+  [ -z "${EXPIRING}" ] || CERTS_PROBLEM="Before upgrading, ${REMEDY}: ${EXPIRING}"
+elif grep -q "unknown shorthand flag" "${WORKDIR}/certs.err"; then
+  echo "kubeadm ${TARGET_VERSION} cannot list certificate expiry in a form this check reads; not checked"
+else
+  # kubeadm ends its errors with a line on how to see the stack trace.
+  CERTS_PROBLEM="could not list the certificates and when they expire: $(grep -v -e "^ *$" -e "stack trace" "${WORKDIR}/certs.err" | tail -1 | sed "s/^error: //")"
+fi
+if [ -n "${CERTS_PROBLEM}" ]; then
+  if [ "${CERTS_IGNORED}" = "true" ]; then
+    echo "[WARNING CertificateExpiration]: ${CERTS_PROBLEM}"
+  else
+    echo "[ERROR CertificateExpiration]: ${CERTS_PROBLEM}" >&2
+    exit 1
+  fi
+else
+  echo "certificates on $(hostname) last long enough for the upgrade"
+fi
+
 # The upgrade pulls the target control-plane images on each control-plane
 # node only when it reaches that node, after earlier ones already run the
 # target. A node that cannot pull them, from a full disk or its own
@@ -124,10 +206,6 @@ echo "kubeadm ${TARGET_VERSION} preflight (${PREFLIGHT_MODE}) passed on $(hostna
 # kubeadm does by default, so images loaded by hand without a registry
 # pass. This adds images and changes nothing else on the node. Ignoring the
 # ImagePull check turns a failure into a warning, as it does for kubeadm.
-[ -n "${CLUSTER_CONFIGURATION}" ] || exit 0
-
-printf "%s\n" "${CLUSTER_CONFIGURATION}" |
-  sed "s/^kubernetesVersion: .*/kubernetesVersion: ${TARGET_VERSION}/" > "${WORKDIR}/cluster.yaml"
 if ! IMAGES="$("${KUBEADM}" config images list --config "${WORKDIR}/cluster.yaml" 2>"${WORKDIR}/list.err")"; then
   echo "could not list the control-plane images of ${TARGET_VERSION}:" >&2
   tail -n 5 "${WORKDIR}/list.err" >&2

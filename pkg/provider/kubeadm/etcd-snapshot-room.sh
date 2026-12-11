@@ -37,6 +37,7 @@ done
 # Newest first. This upgrade's snapshots are all kept, so it keeps the one
 # from before its first hop for as long as it runs.
 others=0
+# shellcheck disable=SC2012 # find cannot sort by time; the operator names every file here, from [a-z0-9.-]
 ls -t | while IFS= read -r f; do
 	case "$f" in
 	"$UPGRADE_PREFIX"*) continue ;;

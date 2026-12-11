@@ -978,6 +978,7 @@ func TestExecutorPreflight_PullsControlPlaneImages(t *testing.T) {
 			// Lists the images of whatever version the config it is given has.
 			write("kubeadm", fmt.Sprintf(`#!/bin/sh
 echo "kubeadm $*" >> %[1]q
+[ "$1 $2" != "certs check-expiration" ] || exit 0
 [ "$1 $2 $3 $4" = "config images list --config" ] || exit 2
 v="$(sed -n "s/^kubernetesVersion: //p" "$5")"
 for c in kube-apiserver kube-controller-manager kube-scheduler; do echo "mirror.example.com/k8s/$c:$v"; done
@@ -1046,6 +1047,112 @@ esac
 			}
 			if tc.ignore != "" && !strings.Contains(string(out), "[WARNING ImagePull]: failed to pull image "+etcd) {
 				t.Errorf("an ignored pull failure is not reported as a warning; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestExecutorPreflight_ChecksCertificateExpiry runs the certificate check
+// of preflight.sh against a stand-in kubeadm that lists what the test
+// gives it, in the form the check asks for. A certificate that has expired
+// fails, as does one the upgrade renews that would run out within a day,
+// or a CA or an externally issued certificate within 30 days, since the
+// upgrade does not renew those. Each failure says how to fix it.
+func TestExecutorPreflight_ChecksCertificateExpiry(t *testing.T) {
+	script := executorScripts(t)["preflight.sh"]
+	start := strings.Index(script, "\n# Certificates. kubeadm renews")
+	end := strings.Index(script, "\n# The upgrade pulls the target control-plane images")
+	if start < 0 || end < start {
+		t.Fatal("preflight.sh has no certificate section")
+	}
+	section := script[start:end]
+
+	const (
+		day      = 86400
+		fine     = "admin.conf false false 31535998 2027-12-11T22:54:04Z renewed\n"
+		fineCAs  = "ca false false 315359998 2036-12-08T22:54:04Z ca\netcd-ca false false 315359998 2036-12-08T22:54:04Z ca\n"
+		external = "etcd-peer true false 0 0001-01-01T00:00:00Z renewed\netcd-ca true false 0 0001-01-01T00:00:00Z ca\n"
+	)
+	cases := []struct {
+		name, listed, stderr, ignore string
+		wantOK                       bool
+		wantLine                     string // the [ERROR] line, or a line the output must have
+	}{
+		{name: "every certificate lasts", listed: fine + fineCAs, wantOK: true,
+			wantLine: "certificates on test-node last long enough for the upgrade"},
+		{name: "an external etcd has none of its own", listed: fine + external, wantOK: true},
+		{name: "an expired certificate fails",
+			listed: "apiserver false false -219192893 2020-01-01T00:00:00Z renewed\n" + fineCAs,
+			wantLine: "[ERROR CertificateExpiration]: Before upgrading, renew certificates with kubeadm certs renew all " +
+				"and restart the control-plane static pods: apiserver expired 2020-01-01T00:00:00Z"},
+		{name: "one the upgrade renews may run out after a day",
+			listed: fmt.Sprintf("apiserver false false %d 2026-12-21T00:00:00Z renewed\n", 10*day) + fineCAs, wantOK: true},
+		{name: "but not within a day",
+			listed: "super-admin.conf false false 3600 2026-12-12T01:00:00Z renewed\n" + fineCAs,
+			wantLine: "[ERROR CertificateExpiration]: Before upgrading, renew certificates with kubeadm certs renew all " +
+				"and restart the control-plane static pods: super-admin.conf expires 2026-12-12T01:00:00Z"},
+		{name: "a CA or an externally issued certificate within 30 days fails",
+			listed: fine + fmt.Sprintf("front-proxy-client false true %d 2026-12-31T00:00:00Z renewed\n", 20*day) +
+				fmt.Sprintf("ca false false %d 2026-12-31T22:55:25Z ca\n", 20*day) +
+				fmt.Sprintf("etcd-ca false false %d 2026-12-31T22:55:25Z ca\n", 20*day),
+			wantLine: "[ERROR CertificateExpiration]: Before upgrading, have the external CA issue new certificates; " +
+				"rotate the CA by hand (see Manual Rotation of CA Certificates): front-proxy-client expires " +
+				"2026-12-31T00:00:00Z, ca expires 2026-12-31T22:55:25Z, etcd-ca expires 2026-12-31T22:55:25Z"},
+		{name: "ignored, it is a warning", ignore: "ImagePull,CertificateExpiration", wantOK: true,
+			listed: "apiserver false false -5 2026-12-11T00:00:00Z renewed\n",
+			wantLine: "[WARNING CertificateExpiration]: Before upgrading, renew certificates with kubeadm certs " +
+				"renew all and restart the control-plane static pods: apiserver expired 2026-12-11T00:00:00Z"},
+		{name: "a kubeadm that cannot list them is not checked", stderr: "unknown shorthand flag: 'o' in -o", wantOK: true,
+			wantLine: "kubeadm v1.29.15 cannot list certificate expiry in a form this check reads; not checked"},
+		{name: "a kubeadm that fails to list them fails", stderr: "error: failure loading certificate for CA: " +
+			"couldn't load the certificate file /etc/kubernetes/pki/ca.crt\n" +
+			"To see the stack trace of this error execute with --v=5 or higher",
+			wantLine: "[ERROR CertificateExpiration]: could not list the certificates and when they expire: " +
+				"failure loading certificate for CA: couldn't load the certificate file /etc/kubernetes/pki/ca.crt"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("listed", tc.listed)
+			write("stderr", tc.stderr)
+			write("kubeadm", fmt.Sprintf(`#!/bin/sh
+echo "$*" > %[1]q
+[ "$1 $2 $3 $4" = "certs check-expiration --config %[2]s/cluster.yaml" ] || exit 2
+[ "$5" = "-o" ] || exit 2
+case "$6" in go-template=*) ;; *) exit 2 ;; esac
+if [ -s %[3]q ]; then cat %[3]q >&2; exit 1; fi
+cat %[4]q
+`, filepath.Join(dir, "args"), dir, filepath.Join(dir, "stderr"), filepath.Join(dir, "listed")))
+			write("hostname", "#!/bin/sh\necho test-node\n")
+			cmd := exec.CommandContext(t.Context(), "sh", "-c",
+				"set -eu\nWORKDIR=\"$1\"\nKUBEADM=\"$1/kubeadm\"\n"+section, "sh", dir)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":/usr/bin:/bin", "TARGET_VERSION=v1.29.15",
+				"KUBEADM_IGNORE_PREFLIGHT_ERRORS="+tc.ignore,
+				"CERT_RENEWED_MARGIN_SECONDS=86400", "CERT_KEPT_MARGIN_SECONDS=2592000")
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("succeeded=%v, want %v; output:\n%s", err == nil, tc.wantOK, out)
+			}
+			if args, _ := os.ReadFile(filepath.Join(dir, "args")); !strings.Contains(string(args), "{{.residualTime}}") {
+				t.Errorf("kubeadm was not asked for each certificate's time left: %s", args)
+			}
+			if tc.wantLine == "" {
+				return
+			}
+			if !tc.wantOK {
+				if line := explainingLine(string(out)); line != tc.wantLine {
+					t.Errorf("explaining line is\n%s\nwant\n%s", line, tc.wantLine)
+				}
+				return
+			}
+			if !strings.Contains(string(out), tc.wantLine) {
+				t.Errorf("output does not say %q:\n%s", tc.wantLine, out)
 			}
 		})
 	}
