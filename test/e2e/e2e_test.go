@@ -790,9 +790,9 @@ func kubectlApply(manifest string) error {
 	return err
 }
 
-// upgradeField reads a jsonpath of the KubernetesUpgrade name in default.
-func upgradeField(g Gomega, name, path string) string {
-	out, err := kubectl("get", "kubernetesupgrade", name, "-o", "jsonpath="+path)
+// upgradeField reads a jsonpath of the KubernetesUpgrade name.
+func upgradeField(g Gomega, name, jsonpath string) string {
+	out, err := kubectl("get", "kubernetesupgrade", name, "-o", "jsonpath="+jsonpath)
 	g.Expect(err).NotTo(HaveOccurred())
 	return out
 }

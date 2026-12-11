@@ -1,0 +1,137 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+// conflictRequeueDelay backs up the watch event that normally retries a
+// reconcile after a write conflict (see requeueOnConflict).
+const conflictRequeueDelay = time.Second
+
+// requeueOnConflict turns a write conflict into a quiet requeue. Every
+// status write carries the resourceVersion it was read at, so a conflict
+// means this pass decided from a copy older than the object now is, such
+// as a cache that had not yet caught up with the previous pass's write.
+// The API server rejected the write, so nothing stale was stored; the
+// right retry is the whole reconcile on fresh data, which the newer
+// version's watch event triggers anyway. Reporting it as an error would
+// make ERROR logs and the reconcile error metric count an expected race,
+// and hide real failures among them.
+func requeueOnConflict(ctx context.Context, result ctrl.Result, err error) (ctrl.Result, error) {
+	if !apierrors.IsConflict(err) {
+		return result, err
+	}
+	logf.FromContext(ctx).V(1).Info("Requeued after a write conflict", "err", err.Error())
+	return ctrl.Result{RequeueAfter: conflictRequeueDelay}, nil
+}
+
+// passStatusKey carries, through one reconcile pass, the status the pass
+// last saw stored (see writeStatus). It lives in the pass's context rather
+// than on the reconciler so it ends with the pass and is never shared
+// between objects.
+type passStatusKey struct{}
+
+// withPassStatus starts a pass that read status.
+func withPassStatus[S any](ctx context.Context, status S) context.Context {
+	return context.WithValue(ctx, passStatusKey{}, &status)
+}
+
+// statusPtr is a pointer to a generated status type.
+type statusPtr[S any] interface {
+	*S
+	DeepCopy() *S
+}
+
+// writeStatus writes obj's status, which status points into, and reports
+// each write that is stored to onStored with the status it replaced.
+//
+// A write is skipped when status equals what this pass last saw stored: a
+// wait loop polling on a timer would otherwise send a write each pass that
+// changes nothing and can still conflict. Every write carries the
+// resourceVersion of its read, so one that succeeds replaced exactly the
+// status this pass saw, and onStored sees exactly the transitions that
+// were stored: none for a write that conflicted, once for its retry.
+// Without a pass (a test calling a phase handler directly) it just writes.
+func writeStatus[S any, P statusPtr[S]](
+	ctx context.Context,
+	c client.Client,
+	obj client.Object,
+	status P,
+	onStored func(previous S),
+) error {
+	last, inPass := ctx.Value(passStatusKey{}).(*S)
+	if inPass && equality.Semantic.DeepEqual(last, (*S)(status)) {
+		return nil
+	}
+	if err := c.Status().Update(ctx, obj); err != nil {
+		return err
+	}
+	if inPass {
+		previous := *last
+		*last = *status.DeepCopy()
+		onStored(previous)
+	}
+	return nil
+}
+
+// setStatusMarker sets a True condition for a state that holds an upgrade
+// up without changing its phase, and puts the same text in status.message
+// so it shows without reading conditions. Returns whether anything changed.
+func setStatusMarker(conditions *[]metav1.Condition, message *string, condType, reason, msg string) bool {
+	changed := meta.SetStatusCondition(conditions, metav1.Condition{
+		Type:    condType,
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: msg,
+	})
+	if *message != msg {
+		*message = msg
+		changed = true
+	}
+	return changed
+}
+
+// clearStatusMarker removes a condition set by setStatusMarker, and its
+// message unless something has written another one since.
+func clearStatusMarker(conditions *[]metav1.Condition, message *string, condType string) bool {
+	cond := meta.FindStatusCondition(*conditions, condType)
+	if cond == nil {
+		return false
+	}
+	if *message == cond.Message {
+		*message = ""
+	}
+	meta.RemoveStatusCondition(conditions, condType)
+	return true
+}
+
+// becameTrue reports whether condType is True in current but was not in
+// previous.
+func becameTrue(current, previous []metav1.Condition, condType string) bool {
+	return meta.IsStatusConditionTrue(current, condType) && !meta.IsStatusConditionTrue(previous, condType)
+}
