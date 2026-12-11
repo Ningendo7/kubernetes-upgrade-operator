@@ -2,3 +2,4 @@ resources:
   - namespace.yaml
   - service_account.yaml
   - kubeadm_config_reader.yaml
+  - executor_jobs_role.yaml

@@ -114,9 +114,14 @@ const (
 // +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
-// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:urls=/version,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+// The Lease that lets one upgrade run at a time is in the operator's own
+// namespace, so it needs no rule here: the leader-election Role in
+// config/rbac already grants Leases there. A ClusterRole rule would also
+// let the operator rewrite every other Lease, such as the nodes' heartbeats
+// and the leader election of kube-controller-manager and kube-scheduler.
 
 // Reconcile drives a KubernetesUpgrade through its state machine:
 // Pending -> Discovering -> Prechecks -> ControlPlaneUpgrade ->

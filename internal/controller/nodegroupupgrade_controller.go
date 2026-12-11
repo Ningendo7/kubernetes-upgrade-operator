@@ -121,10 +121,15 @@ func (r *NodeGroupUpgradeReconciler) now() time.Time {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=daemonsets,verbs=get;list;watch
 // +kubebuilder:rbac:urls=/healthz/etcd,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+// Jobs are granted by a Role in the executor namespace only (see
+// config/executor/executor_jobs_role.yaml), not here. A Job's pod runs as
+// any ServiceAccount of its namespace, so creating Jobs cluster-wide would
+// let the operator borrow the permissions of every ServiceAccount in the
+// cluster. The ServiceAccounts of the executor namespace have none.
 
 // Reconcile drives a NodeGroupUpgrade through its state machine:
 // Pending -> Draining -> Upgrading -> Verifying -> (loop back to Draining

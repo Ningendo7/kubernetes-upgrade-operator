@@ -17,9 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -27,15 +32,19 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,8 +53,31 @@ import (
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/kubeadm"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
+
+// configManifests returns the objects in the named files under config/.
+func configManifests(paths ...string) []*unstructured.Unstructured {
+	var objs []*unstructured.Unstructured
+	for _, path := range paths {
+		data, err := os.ReadFile(filepath.Join("..", "..", "config", path))
+		Expect(err).NotTo(HaveOccurred())
+		decoder := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+		for {
+			obj := &unstructured.Unstructured{}
+			if err := decoder.Decode(&obj.Object); errors.Is(err, io.EOF) {
+				break
+			} else {
+				Expect(err).NotTo(HaveOccurred(), path)
+			}
+			if len(obj.Object) > 0 {
+				objs = append(objs, obj)
+			}
+		}
+	}
+	return objs
+}
 
 var _ = Describe("KubernetesUpgrade Controller", func() {
 	// Creating either kind runs privileged Jobs on the nodes it covers. A
@@ -58,6 +90,75 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(namespaced).To(BeFalse(), "%T is namespaced", obj)
 		}
+	})
+
+	// The operator's account creates privileged pods and evicts any pod, so
+	// what it may not do matters as much as what it may. A Job's pod runs as
+	// any ServiceAccount of its namespace, and Leases decide whether a node
+	// is alive and which kube-controller-manager leads.
+	It("grants the operator Jobs and Leases only in its own namespaces", func() {
+		ctx := context.Background()
+		const (
+			operatorNamespace = "kubernetes-upgrade-operator-system"
+			account           = "kubernetes-upgrade-operator-controller-manager"
+		)
+		for _, ns := range []string{operatorNamespace, kubeadm.ExecutorNamespace} {
+			if err := k8sClient.Create(ctx, &corev1.Namespace{Name: ns}); !apierrors.IsAlreadyExists(err) {
+				Expect(err).NotTo(HaveOccurred())
+			}
+		}
+		create := func(obj client.Object) {
+			Expect(k8sClient.Create(ctx, obj)).To(Succeed())
+			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed()) })
+		}
+		subjects := []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: account, Namespace: operatorNamespace}}
+		// config/default binds these to the operator's account, prefixes
+		// their names and puts the Role in the operator's namespace.
+		for _, obj := range configManifests("rbac/role.yaml", "rbac/leader_election_role.yaml") {
+			obj.SetName("rbac-test-" + obj.GetName())
+			ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: obj.GetKind(), Name: obj.GetName()}
+			if obj.GetKind() == "ClusterRole" {
+				create(obj)
+				create(&rbacv1.ClusterRoleBinding{Name: obj.GetName(), Subjects: subjects, RoleRef: ref})
+				continue
+			}
+			obj.SetNamespace(operatorNamespace)
+			create(obj)
+			create(&rbacv1.RoleBinding{Name: obj.GetName(), Namespace: operatorNamespace, Subjects: subjects, RoleRef: ref})
+		}
+		// These carry their own namespaces and bindings, and are applied as
+		// they are.
+		for _, obj := range configManifests("executor/executor_jobs_role.yaml", "executor/kubeadm_config_reader.yaml") {
+			create(obj)
+		}
+
+		allowed := func(verb, group, resource, namespace, name string) bool {
+			review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+				User:   "system:serviceaccount:" + operatorNamespace + ":" + account,
+				Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + operatorNamespace, "system:authenticated"},
+				ResourceAttributes: &authorizationv1.ResourceAttributes{
+					Verb: verb, Group: group, Resource: resource, Namespace: namespace, Name: name,
+				},
+			}}
+			Expect(k8sClient.Create(ctx, review)).To(Succeed())
+			return review.Status.Allowed
+		}
+		for _, verb := range []string{"get", "list", "watch", "create", "patch", "delete"} {
+			Expect(allowed(verb, "batch", "jobs", kubeadm.ExecutorNamespace, "")).To(BeTrue(),
+				"%s jobs in the executor namespace", verb)
+		}
+		for _, ns := range []string{"kube-system", "default", ""} {
+			Expect(allowed("create", "batch", "jobs", ns, "")).To(BeFalse(), "create jobs in %q", ns)
+		}
+		for _, verb := range []string{"get", "create", "update"} {
+			Expect(allowed(verb, "coordination.k8s.io", "leases", operatorNamespace, "")).To(BeTrue(),
+				"%s leases in the operator's namespace", verb)
+		}
+		for _, ns := range []string{"kube-system", "kube-node-lease", ""} {
+			Expect(allowed("update", "coordination.k8s.io", "leases", ns, "")).To(BeFalse(), "update leases in %q", ns)
+		}
+		Expect(allowed("get", "", "configmaps", "kube-system", "kubeadm-config")).To(BeTrue())
+		Expect(allowed("get", "", "configmaps", "kube-system", "kube-proxy")).To(BeFalse())
 	})
 
 	Context("When discovering node groups across different providers", func() {
