@@ -12,7 +12,7 @@ spec:
     listKind: NodeGroupUpgradeList
     plural: nodegroupupgrades
     singular: nodegroupupgrade
-  scope: Namespaced
+  scope: Cluster
   versions:
   - name: v1alpha1
     schema:

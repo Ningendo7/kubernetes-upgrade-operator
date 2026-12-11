@@ -388,7 +388,6 @@ apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
 kind: KubernetesUpgrade
 metadata:
   name: %s
-  namespace: default
 spec:
   targetVersion: %q
   scope:
@@ -402,7 +401,7 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func() {
 				_, _ = utils.Run(exec.Command("kubectl", "delete", "kubernetesupgrade", testName,
-					"-n", "default", "--ignore-not-found"))
+					"--ignore-not-found"))
 			})
 
 			By("waiting for discovery to classify both synthetic nodes into separate groups")
@@ -414,7 +413,7 @@ spec:
 			}
 			var groups []discoveredGroup
 			verifyDiscovered := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName, "-n", "default",
+				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName,
 					"-o", "jsonpath={.status.discoveredGroups}")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -436,7 +435,7 @@ spec:
 			Expect(byName["workers"].Strategy).To(Equal("InPlace"))
 
 			By("confirming a matching NodeGroupUpgrade child exists for each group")
-			cmd = exec.Command("kubectl", "get", "nodegroupupgrade", "-n", "default",
+			cmd = exec.Command("kubectl", "get", "nodegroupupgrade",
 				"-l", fmt.Sprintf("upgrade.k8s-upgrade-operator/kubernetesupgrade=%s", testName),
 				"-o", "jsonpath={.items[*].metadata.name}")
 			childOutput, err := utils.Run(cmd)
@@ -445,7 +444,7 @@ spec:
 
 			By("confirming the upgrade never leaves Prechecks, since the synthetic nodes never report Ready")
 			Consistently(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName, "-n", "default",
+				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName,
 					"-o", "jsonpath={.status.phase}")
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -454,7 +453,7 @@ spec:
 
 			By("confirming the upgrade says which node it waits for")
 			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName, "-n", "default",
+				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName,
 					"-o", `jsonpath={.status.conditions[?(@.type=="Waiting")].message}`)
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -466,7 +465,7 @@ spec:
 			err := kubectlApply(`
 apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
 kind: KubernetesUpgrade
-metadata: {name: e2e-invalid, namespace: default}
+metadata: {name: e2e-invalid}
 spec: {targetVersion: "latest"}
 `)
 			Expect(err).To(HaveOccurred(), "a target that is not a version must be rejected")
@@ -474,13 +473,13 @@ spec: {targetVersion: "latest"}
 			Expect(kubectlApply(`
 apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
 kind: KubernetesUpgrade
-metadata: {name: e2e-immutable, namespace: default}
+metadata: {name: e2e-immutable}
 spec: {targetVersion: "v1.0.0", paused: true}
 `)).To(Succeed())
 			DeferCleanup(func() {
-				_, _ = kubectl("delete", "kubernetesupgrade", "e2e-immutable", "-n", "default", "--ignore-not-found")
+				_, _ = kubectl("delete", "kubernetesupgrade", "e2e-immutable", "--ignore-not-found")
 			})
-			_, err = kubectl("patch", "kubernetesupgrade", "e2e-immutable", "-n", "default",
+			_, err = kubectl("patch", "kubernetesupgrade", "e2e-immutable",
 				"--type=merge", "-p", `{"spec":{"targetVersion":"v1.0.1"}}`)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("targetVersion is immutable"))
@@ -558,13 +557,13 @@ spec:
 			Expect(kubectlApply(fmt.Sprintf(`
 apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
 kind: KubernetesUpgrade
-metadata: {name: %s, namespace: default}
+metadata: {name: %s}
 spec:
   targetVersion: %q
   defaults: {drainTimeoutSeconds: 20}
 `, upgradeName, target))).To(Succeed())
 			DeferCleanup(func() {
-				_, _ = kubectl("delete", "kubernetesupgrade", upgradeName, queuedName, "-n", "default",
+				_, _ = kubectl("delete", "kubernetesupgrade", upgradeName, queuedName,
 					"--ignore-not-found", "--timeout=2m")
 			})
 			stopWatch := make(chan struct{})
@@ -583,7 +582,7 @@ spec:
 			Expect(kubectlApply(fmt.Sprintf(`
 apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
 kind: KubernetesUpgrade
-metadata: {name: %s, namespace: default}
+metadata: {name: %s}
 spec: {targetVersion: %q}
 `, queuedName, target))).To(Succeed())
 			Eventually(func(g Gomega) {
@@ -676,7 +675,7 @@ spec: {targetVersion: %q}
 			By("checking the upgrade cleared its drain condition and recorded its completion")
 			Expect(upgradeField(Default, upgradeName, `{.status.conditions[?(@.type=="DrainStuck")].status}`)).
 				NotTo(Equal("True"))
-			events, err := kubectl("get", "events", "-n", "default",
+			events, err := kubectl("get", "events",
 				"--field-selector=involvedObject.name="+upgradeName, "-o", "jsonpath={.items[*].reason}")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.Fields(events)).To(ContainElements("PreflightPassed", "DrainBlocked", "UpgradeCompleted"))
@@ -766,7 +765,7 @@ func kubectlApply(manifest string) error {
 
 // upgradeField reads a jsonpath of the KubernetesUpgrade name in default.
 func upgradeField(g Gomega, name, path string) string {
-	out, err := kubectl("get", "kubernetesupgrade", name, "-n", "default", "-o", "jsonpath="+path)
+	out, err := kubectl("get", "kubernetesupgrade", name, "-o", "jsonpath="+path)
 	g.Expect(err).NotTo(HaveOccurred())
 	return out
 }

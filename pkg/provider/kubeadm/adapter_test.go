@@ -498,7 +498,7 @@ func TestAdapter_PollBatch_ReportsARolledBackKubeadm(t *testing.T) {
 // labelled as its own.
 func workerGroup(uid string) *upgradev1alpha1.NodeGroupUpgrade {
 	return &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "workers", Namespace: "default", UID: types.UID(uid),
+		Name: "workers", UID: types.UID(uid),
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
 	}
 }
@@ -887,7 +887,7 @@ func nodeAt(name, kubeletVersion string) *corev1.Node {
 
 func preflightGroup(role upgradev1alpha1.NodeGroupRole, nodes ...string) *upgradev1alpha1.NodeGroupUpgrade {
 	return &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "group", Namespace: "default", UID: types.UID("group-uid"),
+		Name: "group", UID: types.UID("group-uid"),
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: role, Nodes: nodes},
 	}
 }

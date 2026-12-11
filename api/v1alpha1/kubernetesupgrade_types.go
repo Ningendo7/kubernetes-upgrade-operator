@@ -283,6 +283,7 @@ type DiscoveredGroupStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be no more than 63 characters: it is the value of a label on the upgrade's NodeGroupUpgrades"
 
 // KubernetesUpgrade is the Schema for the kubernetesupgrades API

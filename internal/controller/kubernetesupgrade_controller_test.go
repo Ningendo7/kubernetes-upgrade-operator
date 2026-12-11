@@ -48,8 +48,19 @@ import (
 )
 
 var _ = Describe("KubernetesUpgrade Controller", func() {
+	// Creating either kind runs privileged Jobs on the nodes it covers. A
+	// namespaced kind could be granted by a role confined to one namespace,
+	// such as a tenant's namespace admin, which would make that role root on
+	// every node.
+	It("serves both kinds cluster-scoped, so only a ClusterRole can grant them", func() {
+		for _, obj := range []client.Object{&upgradev1alpha1.KubernetesUpgrade{}, &upgradev1alpha1.NodeGroupUpgrade{}} {
+			namespaced, err := k8sClient.IsObjectNamespaced(obj)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(namespaced).To(BeFalse(), "%T is namespaced", obj)
+		}
+	})
+
 	Context("When discovering node groups across different providers", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -100,7 +111,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "discovery-test", Namespace: namespace,
+				Name: "discovery-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
@@ -108,7 +119,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
 
 			By("waiting for discovery to populate status.discoveredGroups")
 			Eventually(func() int {
@@ -146,7 +157,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			By("confirming a matching NodeGroupUpgrade child exists for each group")
 			var children upgradev1alpha1.NodeGroupUpgradeList
 			Expect(k8sClient.List(ctx, &children,
-				client.InNamespace(namespace),
 				client.MatchingLabels{parentLabelKey: ku.Name},
 			)).To(Succeed())
 			Expect(children.Items).To(HaveLen(3))
@@ -154,7 +164,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	})
 
 	Context("When a target is more than one minor version ahead", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -191,7 +200,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "full-cycle-test", Namespace: namespace,
+				Name: "full-cycle-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
@@ -199,7 +208,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
 
 			// Nothing in this test simulates a real kubeadm/cloud upgrade -
 			// the envtest suite's NodeGroupUpgrade controller uses a fake
@@ -240,7 +249,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	})
 
 	Context("When one group starts multiple minors behind another", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -289,7 +297,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "skew-test", Namespace: namespace,
+				Name: "skew-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
@@ -297,9 +305,9 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
-			cpChildKey := types.NamespacedName{Name: childName(ku.Name, "control-plane"), Namespace: namespace}
-			workersChildKey := types.NamespacedName{Name: childName(ku.Name, "workers"), Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
+			cpChildKey := types.NamespacedName{Name: childName(ku.Name, "control-plane")}
+			workersChildKey := types.NamespacedName{Name: childName(ku.Name, "workers")}
 
 			seenWorkerTargets := map[string]bool{}
 
@@ -356,7 +364,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	})
 
 	Context("When the target equals the apiservers own version but a group is behind it", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -395,7 +402,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "already-at-target-test", Namespace: namespace,
+				Name: "already-at-target-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
@@ -403,8 +410,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
-			workersChildKey := types.NamespacedName{Name: childName(ku.Name, "workers"), Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
+			workersChildKey := types.NamespacedName{Name: childName(ku.Name, "workers")}
 
 			Eventually(func(g Gomega) upgradev1alpha1.KubernetesUpgradePhase {
 				var got upgradev1alpha1.KubernetesUpgrade
@@ -435,7 +442,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	})
 
 	Context("When one group is already at the final target while another needs multiple hops", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -484,7 +490,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "no-regression-test", Namespace: namespace,
+				Name: "no-regression-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: targetVersion},
 			}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
@@ -492,9 +498,9 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
-			cpChildKey := types.NamespacedName{Name: childName(ku.Name, "control-plane"), Namespace: namespace}
-			workersChildKey := types.NamespacedName{Name: childName(ku.Name, "workers"), Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
+			cpChildKey := types.NamespacedName{Name: childName(ku.Name, "control-plane")}
+			workersChildKey := types.NamespacedName{Name: childName(ku.Name, "workers")}
 
 			seenCPTargets := map[string]bool{}
 
@@ -535,7 +541,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	})
 
 	Context("When the requested target cannot or must not be reached", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -564,7 +569,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		}
 
 		expectSpecFailedWith := func(name string, spec upgradev1alpha1.KubernetesUpgradeSpec, wantMessage string) {
-			ku := &upgradev1alpha1.KubernetesUpgrade{Name: name, Namespace: namespace, Spec: spec}
+			ku := &upgradev1alpha1.KubernetesUpgrade{Name: name, Spec: spec}
 			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
 			DeferCleanup(func() {
 				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ku))).To(Succeed())
@@ -578,7 +583,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 
 			var children upgradev1alpha1.NodeGroupUpgradeList
-			Expect(k8sClient.List(ctx, &children, client.InNamespace(namespace),
+			Expect(k8sClient.List(ctx, &children,
 				client.MatchingLabels{parentLabelKey: ku.Name})).To(Succeed())
 			Expect(children.Items).To(BeEmpty())
 
@@ -612,7 +617,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		It("refuses input it could never act on when it is written", func() {
 			create := func(name string, mutate func(*upgradev1alpha1.KubernetesUpgrade)) error {
 				ku := &upgradev1alpha1.KubernetesUpgrade{
-					Name: name, Namespace: namespace,
+					Name: name,
 					Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.36.7", Paused: true},
 				}
 				mutate(ku)
@@ -665,7 +670,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			createTestNode("ahead-cp", true, v.target, "")
 			createTestNode("ahead-worker", false, v.old, "")
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "workers-alone-test", Namespace: namespace,
+				Name: "workers-alone-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: v.target,
 					Scope: &upgradev1alpha1.UpgradeScope{NodeSelector: &metav1.LabelSelector{
@@ -731,7 +736,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		It("rejects changing targetVersion after creation", func() {
 			major, minor, _ := serverMinor()
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "immutable-target-test", Namespace: namespace,
+				Name: "immutable-target-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: fmt.Sprintf("v%d.%d.0", major, minor+1),
 					Paused:        true,
@@ -765,7 +770,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	})
 
 	Context("When a Generic-provider group requests strategy=Replace", func() {
-		const namespace = "default"
 
 		ctx := context.Background()
 
@@ -824,7 +828,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			createGenericNode("generic-unack-1")
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "generic-unack-test", Namespace: namespace,
+				Name: "generic-unack-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: computeTargetVersion(),
 					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
@@ -837,14 +841,13 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
 			risk := waitForGenericReplaceRiskCondition(key)
 			Expect(risk.Status).To(Equal(metav1.ConditionFalse))
 			Expect(risk.Reason).To(Equal("NotAcknowledged"))
 
 			var children upgradev1alpha1.NodeGroupUpgradeList
 			Expect(k8sClient.List(ctx, &children,
-				client.InNamespace(namespace),
 				client.MatchingLabels{parentLabelKey: ku.Name},
 			)).To(Succeed())
 			Expect(children.Items).To(HaveLen(1))
@@ -855,7 +858,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			createGenericNode("generic-ack-1")
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "generic-ack-test", Namespace: namespace,
+				Name: "generic-ack-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: computeTargetVersion(),
 					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
@@ -872,14 +875,13 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name, Namespace: namespace}
+			key := types.NamespacedName{Name: ku.Name}
 			risk := waitForGenericReplaceRiskCondition(key)
 			Expect(risk.Status).To(Equal(metav1.ConditionTrue))
 			Expect(risk.Reason).To(Equal("AcknowledgedAndActive"))
 
 			var children upgradev1alpha1.NodeGroupUpgradeList
 			Expect(k8sClient.List(ctx, &children,
-				client.InNamespace(namespace),
 				client.MatchingLabels{parentLabelKey: ku.Name},
 			)).To(Succeed())
 			Expect(children.Items).To(HaveLen(1))
@@ -912,7 +914,7 @@ var _ = Describe("Write conflicts", func() {
 
 	It("requeues quietly instead of reporting an error", func() {
 		ku := &upgradev1alpha1.KubernetesUpgrade{
-			Name: "conflicted", Namespace: "default",
+			Name:       "conflicted",
 			Finalizers: []string{kubernetesUpgradeFinalizer},
 			Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 		}
@@ -941,7 +943,7 @@ var _ = Describe("Write conflicts", func() {
 	})
 
 	It("skips a status write that changes nothing, and reports only writes that were stored", func() {
-		ku := &upgradev1alpha1.KubernetesUpgrade{Name: "idle", Namespace: "default"}
+		ku := &upgradev1alpha1.KubernetesUpgrade{Name: "idle"}
 		passCtx := withPassStatus(ctx, *ku.Status.DeepCopy())
 		stored := 0
 		onStored := func(upgradev1alpha1.KubernetesUpgradeStatus) { stored++ }
@@ -1177,7 +1179,7 @@ func runMembershipScenario(sc membershipScenario) {
 
 	batchSize := int32(1)
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: sc.name, Namespace: "default",
+		Name: sc.name,
 		Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 			TargetVersion: v.target,
 			Defaults:      &upgradev1alpha1.UpgradeDefaults{BatchSize: &batchSize},
@@ -1404,7 +1406,7 @@ func deleteGroupWhen(waitFor, parent, group string) func(Gomega, *upgradeSim, ve
 		if !sim.awaitingUpgrade(g, waitFor) {
 			return false
 		}
-		child := &upgradev1alpha1.NodeGroupUpgrade{Name: childName(parent, group), Namespace: "default"}
+		child := &upgradev1alpha1.NodeGroupUpgrade{Name: childName(parent, group)}
 		// Recreating the group runs preflight on its nodes, which takes
 		// a while on real nodes; the group is missing all that time.
 		holdFakePreflight(3 * time.Second)

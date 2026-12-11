@@ -58,7 +58,7 @@ func newUpgradingTestReconciler(t *testing.T, ng *upgradev1alpha1.NodeGroupUpgra
 
 func TestHandleAdapterError_NotImplemented_PausesAndEmitsEvent(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup},
 	}
 	recorder := events.NewFakeRecorder(10)
@@ -87,7 +87,7 @@ func TestHandleAdapterError_NotImplemented_PausesAndEmitsEvent(t *testing.T) {
 
 func TestHandleAdapterError_NotImplemented_NilRecorderDoesNotPanic(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 	}
 	r := newUpgradingTestReconciler(t, ng, nil)
 
@@ -101,7 +101,7 @@ func TestHandleAdapterError_NotImplemented_NilRecorderDoesNotPanic(t *testing.T)
 
 func TestHandleAdapterError_GenericError_Fails(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 	}
 	r := newUpgradingTestReconciler(t, ng, nil)
 
@@ -169,7 +169,7 @@ func TestReconcileUpgrading_SkipsNodeAlreadyAtOrPastTarget(t *testing.T) {
 
 	started := metav1.Now()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			Provider:      providerType,
 			TargetVersion: "v1.31.9",
@@ -268,7 +268,7 @@ func TestReconcileUpgrading_DispatchedBatchIgnoresPrecheck(t *testing.T) {
 	}
 	started := metav1.Now()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: providerType, TargetVersion: "v1.31.14"},
 		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
 			Phase:        upgradev1alpha1.NGUpgrading,
@@ -305,7 +305,7 @@ func TestReconcileUpgrading_PrecheckGatesNewBatch(t *testing.T) {
 	}
 	started := metav1.Now()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: providerType, TargetVersion: "v1.31.14"},
 		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
 			Phase:        upgradev1alpha1.NGUpgrading,
@@ -361,7 +361,7 @@ func advanceClock(r *NodeGroupUpgradeReconciler, d time.Duration) {
 func verifyingGroup(node string) *upgradev1alpha1.NodeGroupUpgrade {
 	started := metav1.Now()
 	return &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "workers", Namespace: "default",
+		Name:       "workers",
 		Finalizers: []string{nodeGroupUpgradeFinalizer},
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			TargetVersion: "v1.31.0",
@@ -729,7 +729,7 @@ func TestPaused_StopsTheWaitClock(t *testing.T) {
 func TestBuildDesiredChild_PassesTimeouts(t *testing.T) {
 	nodeReady, cpHealth := int32(120), int32(300)
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "u", Namespace: "default",
+		Name: "u",
 		Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 			TargetVersion: "v1.31.0",
 			Defaults:      &upgradev1alpha1.UpgradeDefaults{NodeReadyTimeoutSeconds: &nodeReady},
@@ -890,7 +890,7 @@ func TestUpdateStatus_RecordsEachStoredTransitionOnce(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = upgradev1alpha1.AddToScheme(scheme)
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "workers", Namespace: "default",
+		Name: "workers",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{TargetVersion: "v1.31.14", Nodes: []string{"w1", "w2"}},
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ng).
@@ -940,8 +940,8 @@ func TestJobWatch_FinishedJobReconcilesItsGroup(t *testing.T) {
 	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	mine := &upgradev1alpha1.NodeGroupUpgrade{Name: "cp", Namespace: "default", UID: "uid-cp"}
-	other := &upgradev1alpha1.NodeGroupUpgrade{Name: "workers", Namespace: "default", UID: "uid-w"}
+	mine := &upgradev1alpha1.NodeGroupUpgrade{Name: "cp", UID: "uid-cp"}
+	other := &upgradev1alpha1.NodeGroupUpgrade{Name: "workers", UID: "uid-w"}
 	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(mine, other).
@@ -962,7 +962,7 @@ func TestJobWatch_FinishedJobReconcilesItsGroup(t *testing.T) {
 	}
 
 	got := r.groupOfJob(context.Background(), job("uid-cp"))
-	want := []ctrl.Request{{Namespace: "default", Name: "cp"}}
+	want := []ctrl.Request{{Name: "cp"}}
 	if !slices.Equal(got, want) {
 		t.Errorf("groupOfJob = %v, want %v", got, want)
 	}

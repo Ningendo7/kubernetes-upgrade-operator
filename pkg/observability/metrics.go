@@ -34,7 +34,6 @@ const providerLabel = "provider"
 
 // Label names used by more than one metric.
 const (
-	namespaceLabel = "namespace"
 	nameLabel      = "name"
 	nodeGroupLabel = "nodegroup"
 )
@@ -49,7 +48,7 @@ const (
 // cardinality risk and impossible to write a stable alert against.
 var (
 	// KubernetesUpgradePhaseInfo reflects each live KubernetesUpgrade's
-	// CURRENT phase - always 1, one series per (namespace, name, phase)
+	// CURRENT phase - always 1, one series per (name, phase)
 	// with exactly one phase alive at a time for a given object. Answers
 	// two different real questions depending on how it is queried:
 	// "count by (phase) (...)" gives a fleet-wide phase breakdown for a
@@ -64,9 +63,9 @@ var (
 	KubernetesUpgradePhaseInfo = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kuo_kubernetesupgrade_phase_info",
-			Help: "Always 1; identifies a live KubernetesUpgrade's current phase, by namespace, name, and phase.",
+			Help: "Always 1; identifies a live KubernetesUpgrade's current phase, by name and phase.",
 		},
-		[]string{namespaceLabel, nameLabel, "phase"},
+		[]string{nameLabel, "phase"},
 	)
 
 	// KubernetesUpgradePhaseStartTimestampSeconds is when the CURRENT
@@ -83,9 +82,9 @@ var (
 	KubernetesUpgradePhaseStartTimestampSeconds = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kuo_kubernetesupgrade_phase_start_timestamp_seconds",
-			Help: "Unix timestamp when a live KubernetesUpgrade entered its current phase, by namespace and name.",
+			Help: "Unix timestamp when a live KubernetesUpgrade entered its current phase, by name.",
 		},
-		[]string{namespaceLabel, nameLabel},
+		[]string{nameLabel},
 	)
 
 	// NodeGroupNodesByPhase is a live count of nodes in each phase within
@@ -101,9 +100,9 @@ var (
 		prometheus.GaugeOpts{
 			Name: "kuo_nodegroup_nodes_by_phase",
 			Help: "Current count of nodes in each phase for a NodeGroupUpgrade, " +
-				"by namespace, kubernetesupgrade, nodegroup, provider, and phase.",
+				"by kubernetesupgrade, nodegroup, provider, and phase.",
 		},
-		[]string{namespaceLabel, "kubernetesupgrade", nodeGroupLabel, providerLabel, "phase"},
+		[]string{"kubernetesupgrade", nodeGroupLabel, providerLabel, "phase"},
 	)
 
 	// AdapterOperationTotal counts every provider.Adapter interface call
@@ -191,8 +190,8 @@ var (
 	)
 
 	// DrainBlockedTotal counts pod evictions blocked by a
-	// PodDisruptionBudget during a drain, by namespace, nodegroup, and
-	// provider. Deliberately NOT wired to any alert on its own - a blocked
+	// PodDisruptionBudget during a drain, by nodegroup and provider.
+	// Deliberately NOT wired to any alert on its own - a blocked
 	// eviction is normal, expected, self-healing behavior (this operator
 	// pauses and retries rather than force-evicting, unless drain.force is
 	// set). This exists for dashboard visibility and for debugging an
@@ -200,39 +199,33 @@ var (
 	DrainBlockedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "kuo_drain_blocked_total",
-			Help: "Total pod evictions blocked by a PodDisruptionBudget during a drain, by namespace, nodegroup, and provider.",
+			Help: "Total pod evictions blocked by a PodDisruptionBudget during a drain, by nodegroup and provider.",
 		},
-		[]string{namespaceLabel, nodeGroupLabel, providerLabel},
+		[]string{nodeGroupLabel, providerLabel},
 	)
 )
 
-// SetPhase records that the KubernetesUpgrade identified by namespace/name
-// is now in phase. Clears whatever phase (if any) was previously recorded
-// for it first, so exactly one phase series stays live per object -
+// SetPhase records that the KubernetesUpgrade name is now in phase. Clears
+// whatever phase (if any) was previously recorded for it first, so exactly
+// one phase series stays live per object -
 // callers never need to track or pass the previous phase themselves. Call
 // this ONLY at the point ku.Status.Phase is actually being assigned a new
 // value, never unconditionally on every reconcile - see the doc comment on
 // KubernetesUpgradePhaseStartTimestampSeconds for why.
-func SetPhase(namespace, name, phase string) {
-	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{
-		namespaceLabel: namespace,
-		nameLabel:      name,
-	})
-	KubernetesUpgradePhaseInfo.WithLabelValues(namespace, name, phase).Set(1)
-	KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues(namespace, name).Set(float64(time.Now().Unix()))
+func SetPhase(name, phase string) {
+	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{nameLabel: name})
+	KubernetesUpgradePhaseInfo.WithLabelValues(name, phase).Set(1)
+	KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues(name).Set(float64(time.Now().Unix()))
 }
 
 // DeleteKubernetesUpgrade removes every series for the KubernetesUpgrade
-// identified by namespace/name. Call this ONLY from the actual deletion/
+// name. Call this ONLY from the actual deletion/
 // finalizer path, never on reaching Complete/Failed/Paused - a Failed
 // upgrade's alert-worthy gauge value must stay visible until a human
 // resolves it, which in practice means deleting the object.
-func DeleteKubernetesUpgrade(namespace, name string) {
-	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{
-		namespaceLabel: namespace,
-		nameLabel:      name,
-	})
-	KubernetesUpgradePhaseStartTimestampSeconds.DeleteLabelValues(namespace, name)
+func DeleteKubernetesUpgrade(name string) {
+	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{nameLabel: name})
+	KubernetesUpgradePhaseStartTimestampSeconds.DeleteLabelValues(name)
 }
 
 // SetNodeGroupNodesByPhase records the current count of nodes in each
@@ -240,20 +233,19 @@ func DeleteKubernetesUpgrade(namespace, name string) {
 // map (every phase this group's nodes can be in, including ones now at
 // zero) - a partial map would leave a phase that used to have nodes but
 // no longer does sitting at a stale nonzero value forever.
-func SetNodeGroupNodesByPhase(namespace, kubernetesUpgrade, nodeGroup, provider string, counts map[string]int32) {
+func SetNodeGroupNodesByPhase(kubernetesUpgrade, nodeGroup, provider string, counts map[string]int32) {
 	for phase, count := range counts {
-		NodeGroupNodesByPhase.WithLabelValues(namespace, kubernetesUpgrade, nodeGroup, provider, phase).
+		NodeGroupNodesByPhase.WithLabelValues(kubernetesUpgrade, nodeGroup, provider, phase).
 			Set(float64(count))
 	}
 }
 
 // DeleteNodeGroupUpgrade removes every series for the NodeGroupUpgrade
-// identified by namespace/kubernetesUpgrade/nodeGroup. Call this from the
+// identified by kubernetesUpgrade/nodeGroup. Call this from the
 // same place its lifecycle actually ends (deletion), mirroring
 // DeleteKubernetesUpgrade.
-func DeleteNodeGroupUpgrade(namespace, kubernetesUpgrade, nodeGroup string) {
+func DeleteNodeGroupUpgrade(kubernetesUpgrade, nodeGroup string) {
 	NodeGroupNodesByPhase.DeletePartialMatch(prometheus.Labels{
-		namespaceLabel:      namespace,
 		"kubernetesupgrade": kubernetesUpgrade,
 		nodeGroupLabel:      nodeGroup,
 	})

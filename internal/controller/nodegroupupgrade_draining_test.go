@@ -54,7 +54,7 @@ func newDrainingTestReconciler(objs ...client.Object) *NodeGroupUpgradeReconcile
 func ngWithStartedNode(startedAt time.Time, force bool, timeoutSeconds *int32) *upgradev1alpha1.NodeGroupUpgrade {
 	started := metav1.NewTime(startedAt)
 	return &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			Drain: upgradev1alpha1.DrainPolicy{
 				Force:          force,
@@ -189,7 +189,7 @@ func TestHandleStuckDrain_AlreadyDeletedPodIsNotAnError(t *testing.T) {
 func TestHandleStuckDrain_NoNodeProgressEntryIsNoOp(t *testing.T) {
 	r := newDrainingTestReconciler()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "ng-1", Namespace: "default",
+		Name: "ng-1",
 	}
 	if err := r.handleStuckDrain(context.Background(), ng, "missing-node", k8sutil.DrainResult{}); err != nil {
 		t.Fatalf("expected no error when there's no matching NodeProgress entry: %v", err)
@@ -307,7 +307,7 @@ func newGroupHarness(t *testing.T, adapter provider.Adapter, role upgradev1alpha
 	}
 	batchSize := int32(1)
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "control-plane", Namespace: "default",
+		Name: "control-plane",
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			TargetVersion: "v1.31.0",
 			Role:          role,
@@ -582,13 +582,13 @@ func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
 		return n
 	}
 	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
-		cordoned("ours", "default/control-plane"),
+		cordoned("ours", "control-plane"),
 		cordoned("human", ""),
-		cordoned("other-group", "default/workers"),
+		cordoned("other-group", "workers"),
 		readyNode("untouched", "v1.30.14"),
 	)
 	// A node that left spec.nodes after being cordoned is still released.
-	left := cordoned("left-the-group", "default/control-plane")
+	left := cordoned("left-the-group", "control-plane")
 	if err := r.Create(ctx, left); err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +625,7 @@ func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
 		}
 	}
 	other, _ := k8sutil.GetNode(ctx, r.Client, "other-group")
-	if other.Annotations[k8sutil.CordonedByAnnotation] != "default/workers" {
+	if other.Annotations[k8sutil.CordonedByAnnotation] != "workers" {
 		t.Errorf("another group's cordon annotation was touched: %v", other.Annotations)
 	}
 }
@@ -719,7 +719,7 @@ func TestDrainStuck_ShownOnTheUpgrade(t *testing.T) {
 	_ = corev1.AddToScheme(scheme)
 	stuck := "Draining node \"w1\" has been blocked for over 2m0s by pod demo/web-1 (budget)"
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "up", Namespace: "default",
+		Name: "up",
 		Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.0"},
 		Status: upgradev1alpha1.KubernetesUpgradeStatus{
 			Phase:    upgradev1alpha1.PhaseWorkersUpgrade,
@@ -727,7 +727,7 @@ func TestDrainStuck_ShownOnTheUpgrade(t *testing.T) {
 		},
 	}
 	child := &upgradev1alpha1.NodeGroupUpgrade{
-		Name: "up-workers", Namespace: "default",
+		Name:   "up-workers",
 		Labels: map[string]string{parentLabelKey: "up"},
 		Spec:   upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker},
 		Status: upgradev1alpha1.NodeGroupUpgradeStatus{

@@ -58,7 +58,7 @@ func TestChildName_AlwaysAValidName(t *testing.T) {
 
 func TestBuildDesiredChild_HeuristicGroupFailsClosed(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1", Namespace: "default",
+		Name: "ku-1",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:      "ng-1",
@@ -80,7 +80,7 @@ func TestBuildDesiredChild_HeuristicGroupFailsClosed(t *testing.T) {
 
 func TestBuildDesiredChild_HeuristicGroupUnpausedByExplicitStrategyOverride(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1", Namespace: "default",
+		Name: "ku-1",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:      "ng-1",
@@ -107,7 +107,7 @@ func TestBuildDesiredChild_HeuristicGroupUnpausedByExplicitStrategyOverride(t *t
 
 func TestBuildDesiredChild_UnrelatedOverrideDoesNotConfirmHeuristic(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1", Namespace: "default",
+		Name: "ku-1",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:      "ng-1",
@@ -131,7 +131,7 @@ func TestBuildDesiredChild_UnrelatedOverrideDoesNotConfirmHeuristic(t *testing.T
 
 func TestBuildDesiredChild_NonHeuristicGroupNotPaused(t *testing.T) {
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1", Namespace: "default",
+		Name: "ku-1",
 	}
 	group := upgrade.DiscoveredGroup{
 		Name:     "control-plane",

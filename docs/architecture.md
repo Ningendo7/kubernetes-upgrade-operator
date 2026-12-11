@@ -2,7 +2,7 @@
 
 Two CRDs, two controllers, one provider-adapter interface:
 
-- **`KubernetesUpgrade`** (namespaced) — the resource a user creates. Holds `spec.targetVersion` plus optional escape hatches (`scope`, `defaults`, `groupOverrides`, `safety`). Drives a top-level state machine:
+- **`KubernetesUpgrade`** (cluster-scoped) — the resource a user creates. It is cluster-scoped because creating one runs privileged Jobs on every node it covers: only a `ClusterRole` can grant it, so no namespace-level role (such as one granting `*` within a tenant's namespace) can. Holds `spec.targetVersion` plus optional escape hatches (`scope`, `defaults`, `groupOverrides`, `safety`). Drives a top-level state machine:
 
   ```
   Pending → Discovering → Prechecks → ControlPlaneUpgrade → WorkersUpgrade → Postchecks → Complete
@@ -11,7 +11,7 @@ Two CRDs, two controllers, one provider-adapter interface:
 
   This loops once per single-minor-version hop in `status.stepPlan` when the target is more than one minor version ahead. Each intermediate hop lands on the newest pinned patch of its minor (see `pkg/checksums`), and on `.0` only when that minor has nothing pinned. A `.0` release can be older than the patch the cluster is upgrading from, and can fail outright. For example, kubeadm v1.30.14 deploys CoreDNS v1.11.3, while kubeadm v1.31.0 expects v1.11.1 and can't migrate from v1.11.3. Its addon upgrade on the last control-plane node then fails with `start version '1.11.3' not supported`. The same applies to an explicit `spec.targetVersion`, so target a current patch release.
 
-- **`NodeGroupUpgrade`** (namespaced, owned by a `KubernetesUpgrade`) — one per discovered node group; control-plane nodes always collapse into their own group regardless of provider. State machine:
+- **`NodeGroupUpgrade`** (cluster-scoped, owned by a `KubernetesUpgrade`) — one per discovered node group; control-plane nodes always collapse into their own group regardless of provider. State machine:
 
   ```
   Pending → Draining → Upgrading → Verifying → Complete

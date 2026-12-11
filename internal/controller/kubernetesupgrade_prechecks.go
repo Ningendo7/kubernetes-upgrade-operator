@@ -267,8 +267,7 @@ func nextPhaseAfterPrechecks(groups []upgradev1alpha1.DiscoveredGroupStatus) upg
 }
 
 // acquireLease implements mutual exclusion via a coordination.k8s.io Lease
-// in the operator's own namespace (not the KubernetesUpgrade's namespace),
-// so upgrades in different namespaces still contend for the same Lease -
+// in the operator's own namespace, held by the KubernetesUpgrade's name,
 // enforcing only one active KubernetesUpgrade cluster-wide at a time. A
 // lease not renewed within leaseDuration is treated as abandoned (e.g. its
 // holder crashed) and can be reclaimed by another KubernetesUpgrade.

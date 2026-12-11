@@ -273,7 +273,7 @@ func (r *NodeGroupUpgradeReconciler) adapterFor(ng *upgradev1alpha1.NodeGroupUpg
 // cordonOwner is the value a group records in k8sutil.CordonedByAnnotation
 // on the nodes it cordons.
 func cordonOwner(ng *upgradev1alpha1.NodeGroupUpgrade) string {
-	return ng.Namespace + "/" + ng.Name
+	return ng.Name
 }
 
 // event records an Event on the group. The events.k8s.io API rejects an

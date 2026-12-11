@@ -129,9 +129,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 		}
 
 		for range result.Blocked() {
-			obs.DrainBlockedTotal.WithLabelValues(
-				ng.Namespace, ng.Labels[groupLabelKey], string(ng.Spec.Provider),
-			).Inc()
+			obs.DrainBlockedTotal.WithLabelValues(ng.Labels[groupLabelKey], string(ng.Spec.Provider)).Inc()
 		}
 
 		if result.Remaining() == 0 {

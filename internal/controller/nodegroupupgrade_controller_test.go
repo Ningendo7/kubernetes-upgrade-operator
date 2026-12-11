@@ -39,7 +39,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 		const (
 			nodeName  = "envtest-worker-1"
 			groupName = "test-group"
-			namespace = "default"
 			toVersion = "v1.30.0"
 		)
 
@@ -66,7 +65,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 
 			By("creating a NodeGroupUpgrade for that node")
 			group := &upgradev1alpha1.NodeGroupUpgrade{
-				Name: groupName, Namespace: namespace,
+				Name: groupName,
 				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 					TargetVersion: toVersion,
 					Role:          upgradev1alpha1.RoleWorker,
@@ -81,7 +80,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, group)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: groupName, Namespace: namespace}
+			key := types.NamespacedName{Name: groupName}
 
 			By("waiting for the group to reach Complete")
 			Eventually(func() upgradev1alpha1.NodeGroupUpgradePhase {
@@ -118,7 +117,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 
 			bad := intstr.FromString("half")
 			group := &upgradev1alpha1.NodeGroupUpgrade{
-				Name: "bad-max-unavailable", Namespace: "default",
+				Name: "bad-max-unavailable",
 				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 					TargetVersion:  "v1.30.0",
 					Role:           upgradev1alpha1.RoleWorker,
@@ -162,14 +161,14 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 			// A downgrade, so that once resumed the upgrade fails at discovery
 			// and touches nothing this test watches.
 			parent := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "parent-paused", Namespace: "default",
+				Name: "parent-paused",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.20.0", Paused: true},
 			}
 			Expect(k8sClient.Create(ctx, parent)).To(Succeed())
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, parent)).To(Succeed()) })
 
 			group := &upgradev1alpha1.NodeGroupUpgrade{
-				Name: "parent-paused-workers", Namespace: "default",
+				Name:   "parent-paused-workers",
 				Labels: map[string]string{parentLabelKey: parent.Name},
 				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 					TargetVersion: toVersion,

@@ -293,7 +293,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 	}
 	ctx = withPassStatus(ctx, *ku.Status.DeepCopy())
 
-	holderID := ku.Namespace + "/" + ku.Name
+	holderID := ku.Name
 
 	if !ku.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(&ku, kubernetesUpgradeFinalizer) {
@@ -304,11 +304,11 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 			// with, not merely in a terminal phase - clear its metric
 			// series (and its children's) so short-lived, frequently
 			// recreated objects don't accumulate stale series forever.
-			obs.DeleteKubernetesUpgrade(ku.Namespace, ku.Name)
+			obs.DeleteKubernetesUpgrade(ku.Name)
 			for _, g := range ku.Status.DiscoveredGroups {
 				// truncateLabelValue mirrors how buildDesiredChild stamps
 				// the group-name label the phase-count series are keyed by.
-				obs.DeleteNodeGroupUpgrade(ku.Namespace, ku.Name, truncateLabelValue(g.Name))
+				obs.DeleteNodeGroupUpgrade(ku.Name, truncateLabelValue(g.Name))
 			}
 			controllerutil.RemoveFinalizer(&ku, kubernetesUpgradeFinalizer)
 			if err := r.Update(ctx, &ku); err != nil {
@@ -461,10 +461,10 @@ func (r *KubernetesUpgradeReconciler) stoppedUpgrade(
 	}
 	for i := range all.Items {
 		other := &all.Items[i]
-		if (other.Namespace == ku.Namespace && other.Name == ku.Name) || !other.DeletionTimestamp.IsZero() {
+		if other.Name == ku.Name || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		name := other.Namespace + "/" + other.Name
+		name := other.Name
 		switch {
 		case other.Status.Phase == upgradev1alpha1.PhaseFailed:
 			return name, "failed", nil

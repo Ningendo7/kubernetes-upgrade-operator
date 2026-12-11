@@ -316,6 +316,7 @@ type NodeProgress struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster
 
 // NodeGroupUpgrade is the Schema for the nodegroupupgrades API
 type NodeGroupUpgrade struct {

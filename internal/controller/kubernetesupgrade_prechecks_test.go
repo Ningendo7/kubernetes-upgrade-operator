@@ -214,7 +214,7 @@ func newPreflightTestReconciler(t *testing.T, adapter *preflightingAdapter) (*Ku
 	_ = upgradev1alpha1.AddToScheme(scheme)
 
 	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "up", Namespace: "default",
+		Name: "up",
 		Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 		Status: upgradev1alpha1.KubernetesUpgradeStatus{
 			Phase: upgradev1alpha1.PhasePrechecks,
@@ -228,7 +228,7 @@ func newPreflightTestReconciler(t *testing.T, adapter *preflightingAdapter) (*Ku
 	}
 	child := func(name, nodeName string) *upgradev1alpha1.NodeGroupUpgrade {
 		return &upgradev1alpha1.NodeGroupUpgrade{
-			Name: name, Namespace: "default",
+			Name: name,
 			Spec: upgradev1alpha1.NodeGroupUpgradeSpec{TargetVersion: "v1.31.14", Hold: true, Nodes: []string{nodeName}},
 		}
 	}
@@ -254,13 +254,13 @@ func newPreflightTestReconciler(t *testing.T, adapter *preflightingAdapter) (*Ku
 func reconcilePrechecksOnce(t *testing.T, r *KubernetesUpgradeReconciler) *upgradev1alpha1.KubernetesUpgrade {
 	t.Helper()
 	var ku upgradev1alpha1.KubernetesUpgrade
-	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up"}, &ku); err != nil {
+	if err := r.Get(context.Background(), client.ObjectKey{Name: "up"}, &ku); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.reconcilePrechecks(context.Background(), &ku); err != nil {
 		t.Fatalf("reconcilePrechecks: %v", err)
 	}
-	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up"}, &ku); err != nil {
+	if err := r.Get(context.Background(), client.ObjectKey{Name: "up"}, &ku); err != nil {
 		t.Fatal(err)
 	}
 	return &ku
@@ -376,7 +376,7 @@ func TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode(t *testing.T) {
 		t.Errorf("expected the Preflight condition False, got %+v", cond)
 	}
 	var child upgradev1alpha1.NodeGroupUpgrade
-	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up-control-plane"}, &child); err != nil {
+	if err := r.Get(context.Background(), client.ObjectKey{Name: "up-control-plane"}, &child); err != nil {
 		t.Fatal(err)
 	}
 	if !child.Spec.Hold {
@@ -395,7 +395,7 @@ func TestWorkers_JoinedNodeIsPreflightedFirst(t *testing.T) {
 		_ = corev1.AddToScheme(scheme)
 		_ = upgradev1alpha1.AddToScheme(scheme)
 		ku := &upgradev1alpha1.KubernetesUpgrade{
-			Name: "up", Namespace: "default",
+			Name: "up",
 			Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 			Status: upgradev1alpha1.KubernetesUpgradeStatus{
 				Phase:    upgradev1alpha1.PhaseWorkersUpgrade,
@@ -403,7 +403,7 @@ func TestWorkers_JoinedNodeIsPreflightedFirst(t *testing.T) {
 			},
 		}
 		workers := &upgradev1alpha1.NodeGroupUpgrade{
-			Name: "up-workers", Namespace: "default",
+			Name:   "up-workers",
 			Labels: map[string]string{parentLabelKey: "up", groupLabelKey: "workers"},
 			Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 				TargetVersion: "v1.31.14", Role: upgradev1alpha1.RoleWorker,
@@ -436,7 +436,7 @@ func TestWorkers_JoinedNodeIsPreflightedFirst(t *testing.T) {
 	members := func(t *testing.T, r *KubernetesUpgradeReconciler) []string {
 		t.Helper()
 		var ng upgradev1alpha1.NodeGroupUpgrade
-		if err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "up-workers"}, &ng); err != nil {
+		if err := r.Get(context.Background(), client.ObjectKey{Name: "up-workers"}, &ng); err != nil {
 			t.Fatal(err)
 		}
 		return ng.Spec.Nodes
@@ -580,14 +580,14 @@ func TestReconcile_QueuedUpgradeShowsWhatItWaitsFor(t *testing.T) {
 	_ = corev1.AddToScheme(scheme)
 	_ = coordinationv1.AddToScheme(scheme)
 	_ = upgradev1alpha1.AddToScheme(scheme)
-	holder := "default/active"
+	holder := "active"
 	now := metav1.NowMicro()
 	lease := &coordinationv1.Lease{
 		Name: upgradeLeaseName, Namespace: "operator-ns",
 		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &now},
 	}
 	queued := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "queued", Namespace: "default",
+		Name:       "queued",
 		Finalizers: []string{kubernetesUpgradeFinalizer},
 		Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 	}
@@ -620,7 +620,7 @@ func TestReconcile_QueuedUpgradeShowsWhatItWaitsFor(t *testing.T) {
 		t.Fatalf("queued upgrade: phase=%q waiting=%+v message=%q; want Pending, Waiting=True and a message naming %s",
 			ku.Status.Phase, cond, ku.Status.Message, holder)
 	}
-	if got := drainEvents(recorder); len(got) != 1 || !strings.HasPrefix(got[0], "Normal Waiting Waiting for default/active") {
+	if got := drainEvents(recorder); len(got) != 1 || !strings.HasPrefix(got[0], "Normal Waiting Waiting for active") {
 		t.Errorf("events = %q, want one Waiting event naming the active upgrade", got)
 	}
 
@@ -649,15 +649,15 @@ func TestReconcile_QueuedUpgradeWaitsForAStoppedOne(t *testing.T) {
 		want    string
 	}{
 		{"failed", &upgradev1alpha1.KubernetesUpgrade{
-			Name: "earlier", Namespace: "default",
+			Name:   "earlier",
 			Spec:   upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 			Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseFailed},
-		}, "default/earlier failed"},
+		}, "earlier failed"},
 		{"paused mid-upgrade", &upgradev1alpha1.KubernetesUpgrade{
-			Name: "earlier", Namespace: "default",
+			Name:   "earlier",
 			Spec:   upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14", Paused: true},
 			Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseWorkersUpgrade},
-		}, "default/earlier was paused mid-upgrade"},
+		}, "earlier was paused mid-upgrade"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -666,7 +666,7 @@ func TestReconcile_QueuedUpgradeWaitsForAStoppedOne(t *testing.T) {
 			_ = coordinationv1.AddToScheme(scheme)
 			_ = upgradev1alpha1.AddToScheme(scheme)
 			queued := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "queued", Namespace: "default",
+				Name:       "queued",
 				Finalizers: []string{kubernetesUpgradeFinalizer},
 				Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 			}

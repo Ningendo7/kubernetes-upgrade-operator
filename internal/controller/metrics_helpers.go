@@ -30,7 +30,7 @@ func setKUPhase(ku *upgradev1alpha1.KubernetesUpgrade, phase upgradev1alpha1.Kub
 		return
 	}
 	ku.Status.Phase = phase
-	obs.SetPhase(ku.Namespace, ku.Name, string(phase))
+	obs.SetPhase(ku.Name, string(phase))
 }
 
 // nodeGroupPhaseCounts derives a complete phase->count map from a
@@ -63,7 +63,6 @@ func nodeGroupPhaseCounts(progress []upgradev1alpha1.NodeProgress) map[string]in
 // KubernetesUpgrade finalizer path).
 func recordNodeGroupPhaseCounts(ng *upgradev1alpha1.NodeGroupUpgrade) {
 	obs.SetNodeGroupNodesByPhase(
-		ng.Namespace,
 		ng.Labels[parentLabelKey],
 		ng.Labels[groupLabelKey],
 		string(ng.Spec.Provider),

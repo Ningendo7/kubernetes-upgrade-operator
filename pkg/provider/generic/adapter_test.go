@@ -101,7 +101,7 @@ func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
 	}}}
 	group := func(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupUpgrade {
 		return &upgradev1alpha1.NodeGroupUpgrade{
-			Name: "group", Namespace: "default", UID: "group-uid",
+			Name: "group", UID: "group-uid",
 			Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 				Strategy: s, Role: upgradev1alpha1.RoleWorker, Nodes: []string{node.Name},
 			},

@@ -42,13 +42,13 @@ func resetAll(t *testing.T) {
 func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 	resetAll(t)
 
-	SetPhase("default", "upg-1", "Discovering")
-	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-1", "Discovering")
+	SetPhase("upg-1", "Discovering")
+	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("upg-1", "Discovering")
 	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Fatalf("expected Discovering series = 1, got %v", got)
 	}
 
-	SetPhase("default", "upg-1", "Prechecks")
+	SetPhase("upg-1", "Prechecks")
 
 	// The old phase must be gone entirely, not just set to 0 - a lingering
 	// {phase="Discovering"} series would make "count by (phase)" dashboards
@@ -56,7 +56,7 @@ func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 1 {
 		t.Errorf("expected exactly 1 phase series for the object, got %d", n)
 	}
-	gauge = KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-1", "Prechecks")
+	gauge = KubernetesUpgradePhaseInfo.WithLabelValues("upg-1", "Prechecks")
 	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("expected Prechecks series = 1, got %v", got)
 	}
@@ -65,16 +65,16 @@ func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 func TestSetPhase_IndependentPerObject(t *testing.T) {
 	resetAll(t)
 
-	SetPhase("default", "upg-a", "WorkersUpgrade")
-	SetPhase("default", "upg-b", "ControlPlaneUpgrade")
+	SetPhase("upg-a", "WorkersUpgrade")
+	SetPhase("upg-b", "ControlPlaneUpgrade")
 
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 2 {
 		t.Fatalf("expected 2 series (one per object), got %d", n)
 	}
 
 	// Transitioning one object must not disturb the other.
-	SetPhase("default", "upg-a", "Postchecks")
-	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("default", "upg-b", "ControlPlaneUpgrade")
+	SetPhase("upg-a", "Postchecks")
+	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("upg-b", "ControlPlaneUpgrade")
 	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("upg-b's series should be untouched, got %v", got)
 	}
@@ -84,10 +84,10 @@ func TestSetPhase_RecordsAStartTimestamp(t *testing.T) {
 	resetAll(t)
 
 	before := time.Now().Unix()
-	SetPhase("default", "upg-1", "Discovering")
+	SetPhase("upg-1", "Discovering")
 	after := time.Now().Unix()
 
-	got := testutil.ToFloat64(KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues("default", "upg-1"))
+	got := testutil.ToFloat64(KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues("upg-1"))
 	if int64(got) < before || int64(got) > after {
 		t.Errorf("timestamp %v not within [%d, %d]", got, before, after)
 	}
@@ -96,10 +96,10 @@ func TestSetPhase_RecordsAStartTimestamp(t *testing.T) {
 func TestDeleteKubernetesUpgrade_RemovesAllItsSeriesOnly(t *testing.T) {
 	resetAll(t)
 
-	SetPhase("default", "gone", "Failed")
-	SetPhase("default", "stays", "WorkersUpgrade")
+	SetPhase("gone", "Failed")
+	SetPhase("stays", "WorkersUpgrade")
 
-	DeleteKubernetesUpgrade("default", "gone")
+	DeleteKubernetesUpgrade("gone")
 
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 1 {
 		t.Errorf("expected only the surviving object's phase series, got %d", n)
@@ -107,7 +107,7 @@ func TestDeleteKubernetesUpgrade_RemovesAllItsSeriesOnly(t *testing.T) {
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseStartTimestampSeconds); n != 1 {
 		t.Errorf("expected only the surviving object's timestamp series, got %d", n)
 	}
-	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("default", "stays", "WorkersUpgrade")
+	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("stays", "WorkersUpgrade")
 	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("the surviving object's series should be intact, got %v", got)
 	}
@@ -116,28 +116,28 @@ func TestDeleteKubernetesUpgrade_RemovesAllItsSeriesOnly(t *testing.T) {
 func TestSetNodeGroupNodesByPhase_CompleteMapZeroesDrainedPhases(t *testing.T) {
 	resetAll(t)
 
-	SetNodeGroupNodesByPhase("default", "upg-1", "workers", "kubeadm", map[string]int32{
+	SetNodeGroupNodesByPhase("upg-1", "workers", "kubeadm", map[string]int32{
 		"Draining":  3,
 		"Upgrading": 0,
 		"Upgraded":  0,
 	})
-	gauge := NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Draining")
+	gauge := NodeGroupNodesByPhase.WithLabelValues("upg-1", "workers", "kubeadm", "Draining")
 	if got := testutil.ToFloat64(gauge); got != 3 {
 		t.Fatalf("expected Draining = 3, got %v", got)
 	}
 
 	// A later pass where those 3 have moved on - the caller passes a
 	// complete map, so Draining must go to 0, not stay stale at 3.
-	SetNodeGroupNodesByPhase("default", "upg-1", "workers", "kubeadm", map[string]int32{
+	SetNodeGroupNodesByPhase("upg-1", "workers", "kubeadm", map[string]int32{
 		"Draining":  0,
 		"Upgrading": 0,
 		"Upgraded":  3,
 	})
-	gauge = NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Draining")
+	gauge = NodeGroupNodesByPhase.WithLabelValues("upg-1", "workers", "kubeadm", "Draining")
 	if got := testutil.ToFloat64(gauge); got != 0 {
 		t.Errorf("expected Draining = 0 after nodes moved on, got %v", got)
 	}
-	gauge = NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "workers", "kubeadm", "Upgraded")
+	gauge = NodeGroupNodesByPhase.WithLabelValues("upg-1", "workers", "kubeadm", "Upgraded")
 	if got := testutil.ToFloat64(gauge); got != 3 {
 		t.Errorf("expected Upgraded = 3, got %v", got)
 	}
@@ -146,19 +146,19 @@ func TestSetNodeGroupNodesByPhase_CompleteMapZeroesDrainedPhases(t *testing.T) {
 func TestDeleteNodeGroupUpgrade_RemovesEveryPhaseSeriesForThatGroupOnly(t *testing.T) {
 	resetAll(t)
 
-	SetNodeGroupNodesByPhase("default", "upg-1", "workers", "kubeadm", map[string]int32{
+	SetNodeGroupNodesByPhase("upg-1", "workers", "kubeadm", map[string]int32{
 		"Draining": 1, "Upgrading": 1, "Upgraded": 2,
 	})
-	SetNodeGroupNodesByPhase("default", "upg-1", "control-plane", "kubeadm", map[string]int32{
+	SetNodeGroupNodesByPhase("upg-1", "control-plane", "kubeadm", map[string]int32{
 		"Upgraded": 3,
 	})
 
-	DeleteNodeGroupUpgrade("default", "upg-1", "workers")
+	DeleteNodeGroupUpgrade("upg-1", "workers")
 
 	if n := testutil.CollectAndCount(NodeGroupNodesByPhase); n != 1 {
 		t.Errorf("expected only the control-plane group's single series to remain, got %d", n)
 	}
-	gauge := NodeGroupNodesByPhase.WithLabelValues("default", "upg-1", "control-plane", "kubeadm", "Upgraded")
+	gauge := NodeGroupNodesByPhase.WithLabelValues("upg-1", "control-plane", "kubeadm", "Upgraded")
 	if got := testutil.ToFloat64(gauge); got != 3 {
 		t.Errorf("the other group's series should be intact, got %v", got)
 	}
@@ -178,8 +178,8 @@ func TestMetricLabelNames(t *testing.T) {
 		{
 			name:  "kuo_nodegroup_nodes_by_phase",
 			c:     NodeGroupNodesByPhase,
-			setup: func() { NodeGroupNodesByPhase.WithLabelValues("n", "k", "g", "kubeadm", "Upgraded").Set(1) },
-			want:  []string{"namespace", "kubernetesupgrade", "nodegroup", "provider", "phase"},
+			setup: func() { NodeGroupNodesByPhase.WithLabelValues("k", "g", "kubeadm", "Upgraded").Set(1) },
+			want:  []string{"kubernetesupgrade", "nodegroup", "provider", "phase"},
 		},
 		{
 			name:  "kuo_adapter_operation_total",
@@ -196,8 +196,8 @@ func TestMetricLabelNames(t *testing.T) {
 		{
 			name:  "kuo_drain_blocked_total",
 			c:     DrainBlockedTotal,
-			setup: func() { DrainBlockedTotal.WithLabelValues("n", "g", "kubeadm").Inc() },
-			want:  []string{"namespace", "nodegroup", "provider"},
+			setup: func() { DrainBlockedTotal.WithLabelValues("g", "kubeadm").Inc() },
+			want:  []string{"nodegroup", "provider"},
 		},
 	}
 
