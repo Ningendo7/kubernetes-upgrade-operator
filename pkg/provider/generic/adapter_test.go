@@ -38,62 +38,21 @@ func newGenericTestClient(objs ...client.Object) client.Client {
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
 }
 
-func TestAdapter_SupportsBothStrategies(t *testing.T) {
+// TestAdapter_SupportsInPlaceOnly: deleting a Node object does nothing to
+// the machine behind it, so a generic group has no Replace.
+func TestAdapter_SupportsInPlaceOnly(t *testing.T) {
 	a := &Adapter{inPlace: &kubeadm.Adapter{}}
 	if !a.SupportsStrategy(upgradev1alpha1.StrategyInPlace) {
 		t.Errorf("expected Generic to support InPlace")
 	}
-	if !a.SupportsStrategy(upgradev1alpha1.StrategyReplace) {
-		t.Errorf("expected Generic to support Replace")
-	}
-}
-
-func TestAdapter_Replace_DeletesNodeThenReportsUpgradedOnceGone(t *testing.T) {
-	node := &corev1.Node{Name: "worker-1"}
-	c := newGenericTestClient(node)
-	a := &Adapter{inPlace: &kubeadm.Adapter{}}
-	group := &upgradev1alpha1.NodeGroupUpgrade{
-		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyReplace},
-	}
-	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
-	batch := []corev1.Node{*node}
-
-	if err := a.BeginBatch(context.Background(), uc, batch); err != nil {
-		t.Fatalf("BeginBatch: %v", err)
-	}
-
-	results, err := a.PollBatch(context.Background(), uc, batch)
-	if err != nil {
-		t.Fatalf("PollBatch: %v", err)
-	}
-	if len(results) != 1 || results[0].Phase != provider.NodePhaseUpgraded {
-		t.Fatalf("got %+v, want a single Upgraded result", results)
-	}
-}
-
-func TestAdapter_Replace_StillInProgressBeforeDeletion(t *testing.T) {
-	node := &corev1.Node{Name: "worker-1"}
-	c := newGenericTestClient(node)
-	a := &Adapter{inPlace: &kubeadm.Adapter{}}
-	group := &upgradev1alpha1.NodeGroupUpgrade{
-		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Strategy: upgradev1alpha1.StrategyReplace},
-	}
-	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
-	batch := []corev1.Node{*node}
-
-	// Poll without ever calling BeginBatch: node still exists.
-	results, err := a.PollBatch(context.Background(), uc, batch)
-	if err != nil {
-		t.Fatalf("PollBatch: %v", err)
-	}
-	if len(results) != 1 || results[0].Phase != provider.NodePhaseInProgress {
-		t.Fatalf("got %+v, want a single InProgress result", results)
+	if a.SupportsStrategy(upgradev1alpha1.StrategyReplace) {
+		t.Errorf("expected Generic not to support Replace")
 	}
 }
 
 // TestAdapter_InPlace_HasKubeadmSafeguards: an InPlace group runs the
 // kubeadm executor, so it is preflighted, staged and cleaned up like a
-// kubeadm group; a Replace group is not preflighted.
+// kubeadm group.
 func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
 	ctx := context.Background()
 	node := &corev1.Node{Name: "worker-1", Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{
@@ -135,15 +94,6 @@ func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
 		}
 		if n := countJobs(c); n != 0 {
 			t.Errorf("expected abandon to stop the preflight job, %d left", n)
-		}
-	})
-
-	t.Run("Replace is not preflighted", func(t *testing.T) {
-		c := newGenericTestClient(node.DeepCopy())
-		uc := provider.UpgradeContext{Client: c, Group: group(upgradev1alpha1.StrategyReplace), TargetVersion: "v1.31.14"}
-		done, failure, err := provider.Preflight(ctx, a, uc)
-		if err != nil || !done || failure != "" || countJobs(c) != 0 {
-			t.Errorf("got done=%v failure=%q err=%v jobs=%d, want done with no jobs", done, failure, err, countJobs(c))
 		}
 	})
 }

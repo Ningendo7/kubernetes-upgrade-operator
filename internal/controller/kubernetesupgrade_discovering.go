@@ -60,7 +60,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}
-	if msg := cannotStart(ku, groups); msg != "" {
+	if msg := r.cannotStart(ku, groups); msg != "" {
 		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 		ku.Status.Message = msg
 		return ctrl.Result{}, r.updateStatus(ctx, ku)
@@ -116,8 +116,6 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	}
 
 	discovered := make([]upgradev1alpha1.DiscoveredGroupStatus, 0, len(groups))
-	genericReplaceActive := false
-	genericReplaceRejected := false
 
 	for _, group := range groups {
 		override := findOverride(ku.Spec.GroupOverrides, group.Name)
@@ -131,17 +129,6 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 		}
 
 		child := buildDesiredChild(ku, group, targetVersion, override, ku.Spec.Defaults)
-
-		if group.Provider == upgradev1alpha1.ProviderGeneric {
-			requestedReplace := override != nil && override.Strategy != nil && *override.Strategy == upgradev1alpha1.StrategyReplace
-			switch {
-			case requestedReplace && child.Spec.Strategy == upgradev1alpha1.StrategyReplace:
-				genericReplaceActive = true
-			case requestedReplace:
-				genericReplaceRejected = true
-
-			}
-		}
 		if err := controllerutil.SetControllerReference(ku, child, r.Scheme); err != nil {
 			return ctrl.Result{}, fmt.Errorf("setting controller reference for group %q: %w", group.Name, err)
 		}
@@ -151,25 +138,6 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 		}
 
 		discovered = append(discovered, discoveredStatus(group, child))
-	}
-
-	switch {
-	case genericReplaceRejected:
-		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
-			Type:   "GenericReplaceRisk",
-			Status: metav1.ConditionFalse,
-			Reason: "NotAcknowledged",
-			Message: "one or more Generic-provider groups requested strategy=Replace without " +
-				"groupOverrides[].acknowledgeReplaceRisk=true; falling back to InPlace for those groups.",
-		})
-	case genericReplaceActive:
-		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
-			Type:   "GenericReplaceRisk",
-			Status: metav1.ConditionTrue,
-			Reason: "AcknowledgedAndActive",
-			Message: "one or more Generic-provider groups are using strategy=Replace with " +
-				"acknowledgeReplaceRisk=true. The operator cannot verify a deleted node is actually recreated.",
-		})
 	}
 
 	if err := r.pruneOrphanedChildren(ctx, ku, groups); err != nil {
@@ -190,13 +158,53 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 }
 
 // cannotStart returns why ku cannot be acted on at all, or "": a spec its
-// schema could not refuse when it was written (see invalidSpec), or
-// nothing to upgrade (see nothingToUpgrade).
-func cannotStart(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.DiscoveredGroup) string {
+// schema could not refuse when it was written (see invalidSpec), nothing
+// to upgrade (see nothingToUpgrade), or a strategy override a group's
+// provider cannot carry out (see unsupportedStrategy).
+func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.DiscoveredGroup) string {
 	if msg := invalidSpec(ku); msg != "" {
 		return msg
 	}
-	return nothingToUpgrade(ku, groups)
+	if msg := nothingToUpgrade(ku, groups); msg != "" {
+		return msg
+	}
+	for _, group := range groups {
+		override := findOverride(ku.Spec.GroupOverrides, group.Name)
+		if override != nil && override.Skip != nil && *override.Skip {
+			continue
+		}
+		if msg := r.unsupportedStrategy(group, override); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+// unsupportedStrategy returns why group cannot be upgraded with the
+// strategy its override asks for, or "". Falling back to another strategy
+// instead would upgrade the group in a way nobody chose.
+func (r *KubernetesUpgradeReconciler) unsupportedStrategy(group upgrade.DiscoveredGroup,
+	override *upgradev1alpha1.NodeGroupOverride) string {
+	if override == nil || override.Strategy == nil {
+		return ""
+	}
+	requested := *override.Strategy
+	if group.Role == upgradev1alpha1.RoleControlPlane {
+		if requested != upgradev1alpha1.StrategyInPlace {
+			return fmt.Sprintf("spec.groupOverrides[%s]: strategy %s is not allowed for the control plane, "+
+				"which is always upgraded InPlace", override.GroupName, requested)
+		}
+		return ""
+	}
+	if r.Adapters == nil {
+		return ""
+	}
+	adapter, ok := r.Adapters.Get(group.Provider)
+	if !ok || adapter.SupportsStrategy(requested) {
+		return ""
+	}
+	return fmt.Sprintf("spec.groupOverrides[%s]: strategy %s is not supported for %s groups",
+		override.GroupName, requested, group.Provider)
 }
 
 // nothingToUpgrade returns why ku has no node group to upgrade, or "".
@@ -399,6 +407,10 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 		targetVersion, err := groupTarget(nodes.Items, group, hopTarget)
 		if err != nil {
 			return changed, "", err
+		}
+		// A group that appears mid-upgrade was not there for cannotStart.
+		if msg := r.unsupportedStrategy(group, override); msg != "" {
+			return changed, msg, nil
 		}
 		child := buildDesiredChild(ku, group, targetVersion, override, ku.Spec.Defaults)
 		checking, failure, err := r.preflightJoined(ctx, child, group.Nodes)

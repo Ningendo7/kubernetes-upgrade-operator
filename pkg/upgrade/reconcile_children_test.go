@@ -27,6 +27,9 @@ import (
 func strategyPtr(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupStrategy { return &s }
 
 func TestResolveStrategy(t *testing.T) {
+	worker := func(p upgradev1alpha1.ProviderType) DiscoveredGroup {
+		return DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: p}
+	}
 	tests := []struct {
 		name     string
 		group    DiscoveredGroup
@@ -39,83 +42,42 @@ func TestResolveStrategy(t *testing.T) {
 			want:  upgradev1alpha1.StrategyInPlace,
 		},
 		{
-			name: "control-plane ignores an override attempting Replace",
-			group: DiscoveredGroup{
-				Role:     upgradev1alpha1.RoleControlPlane,
-				Provider: upgradev1alpha1.ProviderKubeadm,
-			},
+			name:     "control-plane ignores an override attempting Replace",
+			group:    DiscoveredGroup{Role: upgradev1alpha1.RoleControlPlane, Provider: upgradev1alpha1.ProviderKubeadm},
 			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyReplace)},
 			want:     upgradev1alpha1.StrategyInPlace,
 		},
 		{
-			name:  "kubeadm worker defaults to InPlace",
-			group: DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderKubeadm},
+			name:  "kubeadm defaults to InPlace",
+			group: worker(upgradev1alpha1.ProviderKubeadm),
 			want:  upgradev1alpha1.StrategyInPlace,
-		},
-		{
-			name:     "kubeadm worker can be overridden to Replace",
-			group:    DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderKubeadm},
-			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyReplace)},
-			want:     upgradev1alpha1.StrategyReplace,
-		},
-		{
-			name: "EKS managed node group defaults to Replace",
-			group: DiscoveredGroup{
-				Role:     upgradev1alpha1.RoleWorker,
-				Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-			},
-			want: upgradev1alpha1.StrategyReplace,
-		},
-		{
-			name: "EKS managed node group rejects an InPlace override",
-			group: DiscoveredGroup{
-				Role:     upgradev1alpha1.RoleWorker,
-				Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-			},
-			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyInPlace)},
-			want:     upgradev1alpha1.StrategyReplace,
-		},
-		{
-			name:  "Linode LKE defaults to Replace",
-			group: DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderLinodeLKE},
-			want:  upgradev1alpha1.StrategyReplace,
-		},
-		{
-			name: "self-managed ASG defaults to Replace but allows InPlace override",
-			group: DiscoveredGroup{
-				Role:     upgradev1alpha1.RoleWorker,
-				Provider: upgradev1alpha1.ProviderAWSAutoScalingGroup,
-			},
-			want: upgradev1alpha1.StrategyReplace,
-		},
-		{
-			name: "self-managed ASG override to InPlace is honored",
-			group: DiscoveredGroup{
-				Role:     upgradev1alpha1.RoleWorker,
-				Provider: upgradev1alpha1.ProviderAWSAutoScalingGroup,
-			},
-			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyInPlace)},
-			want:     upgradev1alpha1.StrategyInPlace,
 		},
 		{
 			name:  "generic defaults to InPlace",
-			group: DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderGeneric},
+			group: worker(upgradev1alpha1.ProviderGeneric),
 			want:  upgradev1alpha1.StrategyInPlace,
 		},
 		{
-			name:     "generic rejects a Replace override without acknowledgment",
-			group:    DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderGeneric},
-			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyReplace)},
-			want:     upgradev1alpha1.StrategyInPlace,
+			name:  "EKS managed node group defaults to Replace",
+			group: worker(upgradev1alpha1.ProviderAWSEKSManagedNodeGroup),
+			want:  upgradev1alpha1.StrategyReplace,
 		},
 		{
-			name:  "generic allows a Replace override once acknowledged",
-			group: DiscoveredGroup{Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderGeneric},
-			override: &upgradev1alpha1.NodeGroupOverride{
-				Strategy:               strategyPtr(upgradev1alpha1.StrategyReplace),
-				AcknowledgeReplaceRisk: true,
-			},
-			want: upgradev1alpha1.StrategyReplace,
+			name:  "Linode LKE defaults to Replace",
+			group: worker(upgradev1alpha1.ProviderLinodeLKE),
+			want:  upgradev1alpha1.StrategyReplace,
+		},
+		{
+			name:  "self-managed ASG defaults to Replace",
+			group: worker(upgradev1alpha1.ProviderAWSAutoScalingGroup),
+			want:  upgradev1alpha1.StrategyReplace,
+		},
+		{
+			// Whether the provider can do it is checked against its adapter.
+			name:     "a worker's override is returned as given",
+			group:    worker(upgradev1alpha1.ProviderGeneric),
+			override: &upgradev1alpha1.NodeGroupOverride{Strategy: strategyPtr(upgradev1alpha1.StrategyReplace)},
+			want:     upgradev1alpha1.StrategyReplace,
 		},
 	}
 

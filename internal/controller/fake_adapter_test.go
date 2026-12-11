@@ -25,6 +25,14 @@ import (
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+
+	// Each registers its real adapter in provider.DefaultRegistry, which
+	// fakeAdapter.SupportsStrategy consults.
+	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/awsasg"
+	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/awseks"
+	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/generic"
+	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/kubeadm"
+	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/linodelke"
 )
 
 // fakeAdapter is a test-only provider.Adapter that never touches real
@@ -40,8 +48,14 @@ type fakeAdapter struct {
 
 func (f *fakeAdapter) Type() upgradev1alpha1.ProviderType { return f.providerType }
 
+// SupportsStrategy answers as the real adapter for the provider does, so
+// tests see which overrides the operator would refuse.
 func (f *fakeAdapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
-	return s == upgradev1alpha1.StrategyInPlace || s == upgradev1alpha1.StrategyReplace
+	real, ok := provider.DefaultRegistry.Get(f.providerType)
+	if !ok {
+		panic("no real adapter registered for provider " + string(f.providerType))
+	}
+	return real.SupportsStrategy(s)
 }
 
 // fakePreflightBusy makes every fake Preflight report its checks still

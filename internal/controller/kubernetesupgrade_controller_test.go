@@ -909,27 +909,14 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			})
 		}
 
-		waitForGenericReplaceRiskCondition := func(key types.NamespacedName) metav1.Condition {
-			var found metav1.Condition
-			Eventually(func(g Gomega) bool {
-				var got upgradev1alpha1.KubernetesUpgrade
-				g.Expect(k8sClient.Get(ctx, key, &got)).To(Succeed())
-				for _, c := range got.Status.Conditions {
-					if c.Type == "GenericReplaceRisk" {
-						found = c
-						return true
-					}
-				}
-				return false
-			}, 30*time.Second, 250*time.Millisecond).Should(BeTrue(), "expected a GenericReplaceRisk condition")
-			return found
-		}
-
-		It("rejects it without acknowledgeReplaceRisk and reports why", func() {
-			createGenericNode("generic-unack-1")
+		// Deleting a Node object does nothing to the machine behind it, so a
+		// generic group cannot be replaced. Falling back to InPlace instead
+		// would upgrade the group in a way nobody chose.
+		It("fails the upgrade before creating any group, naming the override", func() {
+			createGenericNode("generic-replace-1")
 
 			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "generic-unack-test",
+				Name: "generic-replace-test",
 				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
 					TargetVersion: computeTargetVersion(),
 					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
@@ -942,51 +929,19 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
 			})
 
-			key := types.NamespacedName{Name: ku.Name}
-			risk := waitForGenericReplaceRiskCondition(key)
-			Expect(risk.Status).To(Equal(metav1.ConditionFalse))
-			Expect(risk.Reason).To(Equal("NotAcknowledged"))
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhaseFailed))
+				g.Expect(got.Status.Message).To(Equal(
+					"spec.groupOverrides[workers]: strategy Replace is not supported for Generic groups"))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 
 			var children upgradev1alpha1.NodeGroupUpgradeList
 			Expect(k8sClient.List(ctx, &children,
 				client.MatchingLabels{parentLabelKey: ku.Name},
 			)).To(Succeed())
-			Expect(children.Items).To(HaveLen(1))
-			Expect(children.Items[0].Spec.Strategy).To(Equal(upgradev1alpha1.StrategyInPlace))
-		})
-
-		It("allows it once acknowledgeReplaceRisk is set and reports it as active", func() {
-			createGenericNode("generic-ack-1")
-
-			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "generic-ack-test",
-				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
-					TargetVersion: computeTargetVersion(),
-					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
-						{
-							GroupName:              "workers",
-							Strategy:               strategyPtr(upgradev1alpha1.StrategyReplace),
-							AcknowledgeReplaceRisk: true,
-						},
-					},
-				},
-			}
-			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
-			DeferCleanup(func() {
-				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
-			})
-
-			key := types.NamespacedName{Name: ku.Name}
-			risk := waitForGenericReplaceRiskCondition(key)
-			Expect(risk.Status).To(Equal(metav1.ConditionTrue))
-			Expect(risk.Reason).To(Equal("AcknowledgedAndActive"))
-
-			var children upgradev1alpha1.NodeGroupUpgradeList
-			Expect(k8sClient.List(ctx, &children,
-				client.MatchingLabels{parentLabelKey: ku.Name},
-			)).To(Succeed())
-			Expect(children.Items).To(HaveLen(1))
-			Expect(children.Items[0].Spec.Strategy).To(Equal(upgradev1alpha1.StrategyReplace))
+			Expect(children.Items).To(BeEmpty())
 		})
 	})
 })

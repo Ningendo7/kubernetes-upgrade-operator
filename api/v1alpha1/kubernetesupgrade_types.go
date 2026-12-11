@@ -116,6 +116,8 @@ type NodeGroupOverride struct {
 	GroupName string `json:"groupName,omitempty"`
 	// strategy overrides how the group's nodes are upgraded. Setting it also
 	// confirms a group whose provider was only guessed (heuristic=true).
+	// A strategy the group's provider cannot carry out, or Replace for the
+	// control plane, fails the upgrade before any node is touched.
 	// +optional
 	Strategy *NodeGroupStrategy `json:"strategy,omitempty"`
 	// maxUnavailable overrides spec.defaults.maxUnavailable for this group.
@@ -130,14 +132,6 @@ type NodeGroupOverride struct {
 	// skip excludes this group from the current upgrade run entirely.
 	// +optional
 	Skip *bool `json:"skip,omitempty"`
-
-	// acknowledgeReplaceRisk must be true to allow strategy=Replace for a
-	// Generic-provider group. Generic means the operator has no verified
-	// mechanism confirming a deleted node will actually be recreated -
-	// unlike EKS/ASG/LKE, where Replace is backed by a real, known
-	// mechanism. Ignored for all other providers.
-	// +optional
-	AcknowledgeReplaceRisk bool `json:"acknowledgeReplaceRisk,omitempty"`
 }
 
 // SafetyPolicy holds cluster-wide guardrails.

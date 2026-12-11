@@ -20,11 +20,12 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
 
-// ResolveStrategy determines the upgrade strategy for a discovered group,
-// applying provider-appropriate defaults and any user override, with one
-// hard safety rule that cannot be overridden: control-plane nodes are
-// always upgraded InPlace. Replacing a control-plane node risks etcd
-// membership/quorum in ways this operator does not manage.
+// ResolveStrategy returns the strategy for a discovered group: the
+// provider's default, or the group's override. Control-plane nodes are
+// always upgraded InPlace, since replacing one risks etcd membership and
+// quorum in ways this operator does not manage. Whether the group's
+// provider can carry out the strategy is checked against its adapter
+// before the upgrade starts (see provider.Adapter.SupportsStrategy).
 func ResolveStrategy(
 	group DiscoveredGroup,
 	override *upgradev1alpha1.NodeGroupOverride,
@@ -32,17 +33,10 @@ func ResolveStrategy(
 	if group.Role == upgradev1alpha1.RoleControlPlane {
 		return upgradev1alpha1.StrategyInPlace
 	}
-
-	def := defaultStrategyForProvider(group.Provider)
-
 	if override != nil && override.Strategy != nil {
-		requested := *override.Strategy
-		if isStrategyAllowedForProvider(group.Provider, requested, override.AcknowledgeReplaceRisk) {
-			return requested
-		}
+		return *override.Strategy
 	}
-
-	return def
+	return defaultStrategyForProvider(group.Provider)
 }
 
 func defaultStrategyForProvider(p upgradev1alpha1.ProviderType) upgradev1alpha1.NodeGroupStrategy {
@@ -53,31 +47,6 @@ func defaultStrategyForProvider(p upgradev1alpha1.ProviderType) upgradev1alpha1.
 		return upgradev1alpha1.StrategyReplace
 	default: // Kubeadm, Generic
 		return upgradev1alpha1.StrategyInPlace
-	}
-}
-
-// isStrategyAllowedForProvider rejects overrides that don't make sense for
-// a given provider: EKS-managed node groups and LKE pools are always
-// replaced by their respective cloud control planes, there is no in-place
-// path for them. Generic+Replace is a special case: it means deleting the
-// Node object with no operator-verified mechanism confirming anything
-// recreates it, so it requires explicit acknowledgement rather than being
-// as freely available as any other override.
-func isStrategyAllowedForProvider(
-	p upgradev1alpha1.ProviderType,
-	s upgradev1alpha1.NodeGroupStrategy,
-	acknowledgeReplaceRisk bool,
-) bool {
-	switch p {
-	case upgradev1alpha1.ProviderAWSEKSManagedNodeGroup, upgradev1alpha1.ProviderLinodeLKE:
-		return s == upgradev1alpha1.StrategyReplace
-	case upgradev1alpha1.ProviderGeneric:
-		if s == upgradev1alpha1.StrategyReplace {
-			return acknowledgeReplaceRisk
-		}
-		return true
-	default:
-		return true
 	}
 }
 

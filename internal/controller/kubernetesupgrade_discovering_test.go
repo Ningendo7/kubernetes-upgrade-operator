@@ -23,8 +23,67 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
+
+// TestUnsupportedStrategy_RefusesWhatTheProviderCannotDo: an override
+// that the group's adapter cannot carry out, or Replace for the control
+// plane, must stop the upgrade rather than fall back to another strategy
+// nobody chose.
+func TestUnsupportedStrategy_RefusesWhatTheProviderCannotDo(t *testing.T) {
+	registry := provider.NewRegistry()
+	for _, pt := range []upgradev1alpha1.ProviderType{
+		upgradev1alpha1.ProviderKubeadm,
+		upgradev1alpha1.ProviderGeneric,
+		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+		upgradev1alpha1.ProviderAWSAutoScalingGroup,
+	} {
+		registry.Register(&fakeAdapter{providerType: pt})
+	}
+	override := func(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupOverride {
+		return &upgradev1alpha1.NodeGroupOverride{GroupName: "pool", Strategy: &s}
+	}
+	worker := func(p upgradev1alpha1.ProviderType) upgrade.DiscoveredGroup {
+		return upgrade.DiscoveredGroup{Name: "pool", Role: upgradev1alpha1.RoleWorker, Provider: p}
+	}
+	for _, tc := range []struct {
+		name     string
+		group    upgrade.DiscoveredGroup
+		override *upgradev1alpha1.NodeGroupOverride
+		want     string
+	}{
+		{
+			name:     "control plane replaced",
+			group:    upgrade.DiscoveredGroup{Name: "pool", Role: upgradev1alpha1.RoleControlPlane, Provider: upgradev1alpha1.ProviderKubeadm},
+			override: override(upgradev1alpha1.StrategyReplace),
+			want:     "spec.groupOverrides[pool]: strategy Replace is not allowed for the control plane, which is always upgraded InPlace",
+		},
+		{
+			name:     "kubeadm replaced",
+			group:    worker(upgradev1alpha1.ProviderKubeadm),
+			override: override(upgradev1alpha1.StrategyReplace),
+			want:     "spec.groupOverrides[pool]: strategy Replace is not supported for Kubeadm groups",
+		},
+		{
+			name:     "EKS managed node group in place",
+			group:    worker(upgradev1alpha1.ProviderAWSEKSManagedNodeGroup),
+			override: override(upgradev1alpha1.StrategyInPlace),
+			want:     "spec.groupOverrides[pool]: strategy InPlace is not supported for AWSEKSManagedNodeGroup groups",
+		},
+		{name: "ASG in place", group: worker(upgradev1alpha1.ProviderAWSAutoScalingGroup), override: override(upgradev1alpha1.StrategyInPlace)},
+		{name: "generic in place", group: worker(upgradev1alpha1.ProviderGeneric), override: override(upgradev1alpha1.StrategyInPlace)},
+		{name: "no strategy override", group: worker(upgradev1alpha1.ProviderGeneric), override: &upgradev1alpha1.NodeGroupOverride{GroupName: "pool"}},
+		{name: "no override", group: worker(upgradev1alpha1.ProviderKubeadm)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &KubernetesUpgradeReconciler{Adapters: registry}
+			if got := r.unsupportedStrategy(tc.group, tc.override); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
 
 // TestChildName_AlwaysAValidName: group names come from node labels, which
 // allow characters an object name does not (an EKS node group may be named
