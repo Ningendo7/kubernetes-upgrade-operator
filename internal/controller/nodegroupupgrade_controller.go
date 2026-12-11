@@ -157,12 +157,16 @@ func (r *NodeGroupUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Req
 
 	recordNodeGroupPhaseCounts(&ng)
 
-	if changed := setNGPausedCondition(&ng); changed {
+	pausedParent, err := r.pausedParent(ctx, &ng)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if changed := setNGPausedCondition(&ng, pausedParent); changed {
 		if err := r.updateStatus(ctx, &ng); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if ng.Spec.Paused {
+	if ng.Spec.Paused || pausedParent != "" {
 		log.V(1).Info("group is paused, skipping reconciliation")
 		// Time spent paused is a human's choice, not a sign of trouble, so
 		// it must not count toward a precheck or verification timeout.
@@ -363,17 +367,45 @@ func (r *NodeGroupUpgradeReconciler) recordNodeTransition(ng *upgradev1alpha1.No
 	}
 }
 
-func setNGPausedCondition(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
+// pausedParent returns the name of the group's KubernetesUpgrade when that
+// upgrade is paused. A group runs on its own once its parent releases its
+// hold, so pausing the upgrade has to stop the groups too: otherwise the
+// next node is drained and upgraded after someone paused because something
+// looked wrong.
+func (r *NodeGroupUpgradeReconciler) pausedParent(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (string, error) {
+	parent := ng.Labels[parentLabelKey]
+	if parent == "" {
+		return "", nil
+	}
+	var ku upgradev1alpha1.KubernetesUpgrade
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ng.Namespace, Name: parent}, &ku); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("getting KubernetesUpgrade %q: %w", parent, err)
+	}
+	if !ku.Spec.Paused {
+		return "", nil
+	}
+	return parent, nil
+}
+
+func setNGPausedCondition(ng *upgradev1alpha1.NodeGroupUpgrade, pausedParent string) bool {
 	status := metav1.ConditionFalse
 	reason := "NotPaused"
 	message := "reflects spec.paused"
-	if ng.Spec.Paused {
+	switch {
+	case ng.Spec.Paused:
 		status = metav1.ConditionTrue
 		reason = "UserRequested"
 		if explanation, ok := ng.Annotations[pausedReasonAnnotation]; ok {
 			reason = "HeuristicClassification"
 			message = explanation
 		}
+	case pausedParent != "":
+		status = metav1.ConditionTrue
+		reason = "UpgradePaused"
+		message = fmt.Sprintf("KubernetesUpgrade %s is paused", pausedParent)
 	}
 	return meta.SetStatusCondition(&ng.Status.Conditions, metav1.Condition{
 		Type:    pausedConditionType,
@@ -445,12 +477,43 @@ func (r *NodeGroupUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// A group waits on its executor Jobs (the upgrade itself, and the etcd
 	// health checks of a control-plane precheck), and is reconciled the
 	// moment one finishes. The periodic requeue stays as the fallback.
+	// A group paused with its upgrade does not requeue at all, so the
+	// upgrade being paused or resumed is what wakes it.
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&upgradev1alpha1.NodeGroupUpgrade{}).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.groupOfJob),
 			builder.WithPredicates(jobFinished)).
+		Watches(&upgradev1alpha1.KubernetesUpgrade{}, handler.EnqueueRequestsFromMapFunc(r.groupsOfUpgrade),
+			builder.WithPredicates(pausedChanged)).
 		Named("nodegroupupgrade").
 		Complete(r)
+}
+
+// groupsOfUpgrade maps a KubernetesUpgrade to its NodeGroupUpgrades.
+func (r *NodeGroupUpgradeReconciler) groupsOfUpgrade(ctx context.Context, obj client.Object) []reconcile.Request {
+	var groups upgradev1alpha1.NodeGroupUpgradeList
+	if err := r.List(ctx, &groups, client.InNamespace(obj.GetNamespace()),
+		client.MatchingLabels{parentLabelKey: obj.GetName()}); err != nil {
+		logf.FromContext(ctx).Error(err, "Could not list the NodeGroupUpgrades of a KubernetesUpgrade", "name", obj.GetName())
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(groups.Items))
+	for i := range groups.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&groups.Items[i])})
+	}
+	return requests
+}
+
+// pausedChanged passes only the update that pauses or resumes an upgrade.
+var pausedChanged = predicate.Funcs{
+	CreateFunc:  func(event.CreateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+	UpdateFunc: func(e event.UpdateEvent) bool {
+		before, ok1 := e.ObjectOld.(*upgradev1alpha1.KubernetesUpgrade)
+		after, ok2 := e.ObjectNew.(*upgradev1alpha1.KubernetesUpgrade)
+		return ok1 && ok2 && before.Spec.Paused != after.Spec.Paused
+	},
 }
 
 // groupOfJob maps an executor Job to the group named by its

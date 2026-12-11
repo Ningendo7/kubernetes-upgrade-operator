@@ -24,6 +24,8 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -138,6 +140,78 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 			var n corev1.Node
 			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), &n)).To(Succeed())
 			Expect(n.Spec.Unschedulable).To(BeFalse())
+		})
+	})
+
+	// A group no longer held runs on its own, so pausing the upgrade must
+	// stop it as well, and resuming must wake it, since a paused group does
+	// not requeue.
+	Context("When the group's KubernetesUpgrade is paused", func() {
+		It("does nothing until the upgrade is resumed", func() {
+			ctx := context.Background()
+			const toVersion = "v1.30.0"
+			node := &corev1.Node{Name: "envtest-parent-paused"}
+			Expect(k8sClient.Create(ctx, node)).To(Succeed())
+			node.Status = corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: toVersion},
+			}
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+
+			// A downgrade, so that once resumed the upgrade fails at discovery
+			// and touches nothing this test watches.
+			parent := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "parent-paused", Namespace: "default",
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.20.0", Paused: true},
+			}
+			Expect(k8sClient.Create(ctx, parent)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, parent)).To(Succeed()) })
+
+			group := &upgradev1alpha1.NodeGroupUpgrade{
+				Name: "parent-paused-workers", Namespace: "default",
+				Labels: map[string]string{parentLabelKey: parent.Name},
+				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+					TargetVersion: toVersion,
+					Role:          upgradev1alpha1.RoleWorker,
+					Provider:      upgradev1alpha1.ProviderKubeadm,
+					Strategy:      upgradev1alpha1.StrategyInPlace,
+					Nodes:         []string{node.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, group)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
+
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, pausedConditionType)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Reason).To(Equal("UpgradePaused"))
+				g.Expect(cond.Message).To(ContainSubstring("parent-paused"))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			Consistently(func() upgradev1alpha1.NodeGroupUpgradePhase {
+				var got upgradev1alpha1.NodeGroupUpgrade
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
+				return got.Status.Phase
+			}, 3*time.Second, 250*time.Millisecond).Should(BeEmpty())
+
+			Eventually(func() error {
+				var got upgradev1alpha1.KubernetesUpgrade
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(parent), &got); err != nil {
+					return err
+				}
+				got.Spec.Paused = false
+				return k8sClient.Update(ctx, &got)
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.NGComplete))
+				g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, pausedConditionType)).To(BeFalse())
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 		})
 	})
 })
