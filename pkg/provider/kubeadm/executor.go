@@ -217,8 +217,15 @@ const (
 	// the Jobs that only check a node and change nothing on it.
 	preflightContainer    = "kubeadm-preflight"
 	etcdctlCheckContainer = "etcdctl-check"
+	// etcdctlStatusContainer runs beside etcdctlCheckContainer and prints
+	// the member's database size, read from its log.
+	etcdctlStatusContainer = "etcdctl-status"
 
 	upgradeContainer = "kubeadm-upgrade"
+
+	// jobNameLabel is the label the Job controller puts on each pod of a
+	// Job, naming the Job.
+	jobNameLabel = "job-name"
 )
 
 // jobNameFor deterministically names the executor Job for a given node,

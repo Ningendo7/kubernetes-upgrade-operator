@@ -18,7 +18,12 @@ package kubeadm
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -51,6 +57,23 @@ func testEtcdPod(node, tag string) *corev1.Pod {
 			},
 		},
 	}
+}
+
+// etcdStatusOutput is what etcdctl endpoint status --write-out=json prints
+// for a member with the sizes given; quota 0 leaves it out, as etcd v3.5
+// does.
+func etcdStatusOutput(size, inUse, quota int64) string {
+	out := fmt.Sprintf(`[{"Endpoint":"https://127.0.0.1:2379","Status":{"header":{"cluster_id":1},`+
+		`"version":"3.6.8","dbSize":%d,"dbSizeInUse":%d`, size, inUse)
+	if quota > 0 {
+		out += fmt.Sprintf(`,"dbSizeQuota":%d`, quota)
+	}
+	return out + "}}]\n"
+}
+
+// roomyEtcd reports every member's database far below its quota.
+func roomyEtcd(context.Context, *batchv1.Job, string) (string, error) {
+	return etcdStatusOutput(100<<20, 80<<20, 2<<30), nil
 }
 
 // newEtcdTestClient seeds an etcd pod on each node, as on a kubeadm
@@ -131,6 +154,197 @@ func TestBuildEtcdctlHealthCheckJob_RunsTheNodesOwnEtcdImageUnprivileged(t *test
 	}
 }
 
+// TestBuildEtcdctlHealthCheckJob_StatusContainerMatchesTheCheck: the
+// second container reports the member's database size, with exactly the
+// health check's image, access and confinement.
+func TestBuildEtcdctlHealthCheckJob_StatusContainerMatchesTheCheck(t *testing.T) {
+	pod := buildEtcdctlHealthCheckJob("cp-1", testEtcdPod("cp-1", "3.6.5-0")).Spec.Template.Spec
+	container := pod.Containers[0]
+	if len(pod.Containers) != 2 {
+		t.Fatalf("containers = %d, want the health check and the status report", len(pod.Containers))
+	}
+	status := pod.Containers[1]
+	if status.Name != etcdctlStatusContainer || !strings.HasSuffix(strings.Join(status.Args, " "),
+		"endpoint status --write-out=json") {
+		t.Errorf("second container %q runs %v, want %s running endpoint status as JSON",
+			status.Name, status.Args, etcdctlStatusContainer)
+	}
+	if status.Image != container.Image || status.ImagePullPolicy != container.ImagePullPolicy ||
+		!reflect.DeepEqual(status.SecurityContext, container.SecurityContext) ||
+		!reflect.DeepEqual(status.VolumeMounts, container.VolumeMounts) ||
+		!reflect.DeepEqual(status.Args[:4], container.Args[:4]) {
+		t.Errorf("status container %+v differs from the health check %+v beyond its command", status, container)
+	}
+}
+
+// completeEtcdChecks runs a check on each node and marks every one
+// finished: healthy, unless listed in failed.
+func completeEtcdChecks(t *testing.T, c client.Client, nodes []corev1.Node, failed ...string) {
+	t.Helper()
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, roomyEtcd, nodes, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		state := batchv1.JobComplete
+		if slices.Contains(failed, n.Name) {
+			state = batchv1.JobFailed
+		}
+		markJob(t, c, n.Name, state, time.Now())
+	}
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_RefusesADatabaseNearItsQuota: a member
+// that reaches its space quota raises NOSPACE and etcd refuses every write,
+// which would stop the upgrade partway. The quota counts the database
+// file, free pages included.
+func TestCheckEtcdQuorumViaEtcdctl_RefusesADatabaseNearItsQuota(t *testing.T) {
+	const mib = int64(1) << 20
+	for _, tc := range []struct {
+		name string
+		// quotaFlag is the etcd pod's --quota-backend-bytes, if any.
+		quotaFlag string
+		output    func(context.Context, *batchv1.Job, string) (string, error)
+		want      string
+	}{{
+		name:   "reported quota with room",
+		output: fixedOutput(etcdStatusOutput(1800*mib, 1700*mib, 2048*mib)),
+	}, {
+		name:   "reported quota nearly reached",
+		output: fixedOutput(etcdStatusOutput(1900*mib, 600*mib, 2048*mib)),
+		want:   "cp-1: its database is 1900 MiB of a 2048 MiB quota, 92%, with 600 MiB of it in use",
+	}, {
+		name:   "exactly the limit",
+		output: fixedOutput(etcdStatusOutput(900*mib, 900*mib, 1000*mib)),
+		want:   "its database is 900 MiB of a 1000 MiB quota, 90%",
+	}, {
+		name:      "quota from the pod's flag, as etcd v3.5 reports none",
+		quotaFlag: "--quota-backend-bytes=8589934592",
+		output:    fixedOutput(etcdStatusOutput(1900*mib, 600*mib, 0)),
+	}, {
+		name:   "etcd's default quota when the flag is unset",
+		output: fixedOutput(etcdStatusOutput(1900*mib, 600*mib, 0)),
+		want:   "of a 2048 MiB quota, 92%",
+	}, {
+		name:   "output that is not etcdctl's JSON",
+		output: fixedOutput("Error: context deadline exceeded\n"),
+		want:   `cp-1: could not read its database size from "Error: context deadline exceeded"`,
+	}, {
+		name: "output that cannot be read",
+		output: func(context.Context, *batchv1.Job, string) (string, error) {
+			return "", errors.New("pods \"x\" is forbidden")
+		},
+		want: `cp-1: could not read its database size: pods "x" is forbidden`,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			etcdPods := make([]client.Object, 0, 3)
+			nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
+			for _, n := range nodes {
+				pod := testEtcdPod(n.Name, "3.5.24-0")
+				pod.Spec.Containers[0].Command = []string{"etcd", "--data-dir=/var/lib/etcd"}
+				if tc.quotaFlag != "" {
+					pod.Spec.Containers[0].Command = append(pod.Spec.Containers[0].Command, tc.quotaFlag)
+				}
+				etcdPods = append(etcdPods, pod)
+			}
+			c := newAdapterTestClient(etcdPods...)
+			completeEtcdChecks(t, c, nodes)
+			// Only cp-1 reports what the case says; the others have room.
+			output := func(ctx context.Context, job *batchv1.Job, container string) (string, error) {
+				if container != etcdctlStatusContainer {
+					t.Errorf("read container %q, want %q", container, etcdctlStatusContainer)
+				}
+				if job.Name == etcdctlCheckJobName("cp-1") {
+					return tc.output(ctx, job, container)
+				}
+				return roomyEtcd(ctx, job, container)
+			}
+
+			done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, output, nodes, "")
+			if err != nil || !done {
+				t.Fatalf("done=%v err=%v, want a verdict", done, err)
+			}
+			if tc.want == "" {
+				if !status.Healthy {
+					t.Errorf("refused with %q, want it to pass", status.Reason)
+				}
+				return
+			}
+			if status.Healthy || !strings.Contains(status.Reason, tc.want) ||
+				!strings.Contains(status.Reason, "too close to its space quota") {
+				t.Errorf("healthy=%v reason %q, want a refusal containing %q", status.Healthy, status.Reason, tc.want)
+			}
+			if status.HealthyMembers != 3 {
+				t.Errorf("healthy members = %d, want 3: a full database says nothing about quorum", status.HealthyMembers)
+			}
+		})
+	}
+}
+
+func fixedOutput(out string) func(context.Context, *batchv1.Job, string) (string, error) {
+	return func(context.Context, *batchv1.Job, string) (string, error) { return out, nil }
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_SaysHowToClearAnAlarm: with an alarm
+// active, etcdctl reports every member unhealthy. The reason says what the
+// alarm means and that it has to be cleared, since it outlives its cause.
+func TestCheckEtcdQuorumViaEtcdctl_SaysHowToClearAnAlarm(t *testing.T) {
+	ctx := context.Background()
+	c := newEtcdTestClient("cp-1")
+	nodes := []corev1.Node{testNode("cp-1")}
+	completeEtcdChecks(t, c, nodes, "cp-1")
+	if err := c.Create(ctx, &corev1.Pod{
+		Name: etcdctlCheckJobName("cp-1") + "-x", Namespace: ExecutorNamespace,
+		Labels: map[string]string{"job-name": etcdctlCheckJobName("cp-1")},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: etcdctlCheckContainer,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1,
+				Message: "https://127.0.0.1:2379 is unhealthy: failed to commit proposal: Active Alarm(s): NOSPACE \n" +
+					"Error: unhealthy cluster\n"}},
+		}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, "")
+	if err != nil || status.Healthy {
+		t.Fatalf("healthy=%v err=%v, want a refusal", status.Healthy, err)
+	}
+	for _, want := range []string{"Active Alarm(s): NOSPACE", "etcdctl alarm disarm", "refuses every write"} {
+		if !strings.Contains(status.Reason, want) {
+			t.Errorf("reason %q does not contain %q", status.Reason, want)
+		}
+	}
+}
+
+// TestJobOutputVia_ReadsTheSucceededPodsContainerLog: the size report is
+// read from the log of the Job's pod that succeeded, for the one
+// container asked for.
+func TestJobOutputVia_ReadsTheSucceededPodsContainerLog(t *testing.T) {
+	var gotPath, gotContainer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotContainer = r.URL.Path, r.URL.Query().Get("container")
+		_, _ = w.Write([]byte("printed\n"))
+	}))
+	defer srv.Close()
+	job := &batchv1.Job{Name: "kuo-etcdctl-1", Namespace: ExecutorNamespace}
+	pod := func(name string, phase corev1.PodPhase) *corev1.Pod {
+		return &corev1.Pod{Name: name, Namespace: ExecutorNamespace,
+			Labels: map[string]string{"job-name": job.Name}, Status: corev1.PodStatus{Phase: phase}}
+	}
+	c := newAdapterTestClient(pod("first-try", corev1.PodFailed), pod("second-try", corev1.PodSucceeded))
+
+	got, err := JobOutputVia(c, &rest.Config{Host: srv.URL})(context.Background(), job, etcdctlStatusContainer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "printed\n" || gotPath != "/api/v1/namespaces/"+ExecutorNamespace+"/pods/second-try/log" ||
+		gotContainer != etcdctlStatusContainer {
+		t.Errorf("got %q from %s container %q, want the succeeded pod's %s log", got, gotPath, gotContainer,
+			etcdctlStatusContainer)
+	}
+}
+
 // TestCheckEtcdQuorumViaEtcdctl_EachNodeUsesItsOwnEtcdImage: mid-upgrade
 // the members run different etcd versions, and each node has only its
 // own etcd image.
@@ -138,7 +352,7 @@ func TestCheckEtcdQuorumViaEtcdctl_EachNodeUsesItsOwnEtcdImage(t *testing.T) {
 	ctx := context.Background()
 	c := newAdapterTestClient(testEtcdPod("cp-1", "3.6.5-0"), testEtcdPod("cp-2", "3.5.24-0"))
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2")}
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil {
 		t.Fatal(err)
 	}
 	for node, want := range map[string]string{
@@ -165,7 +379,7 @@ func TestCheckEtcdQuorumViaEtcdctl_WaitsForAMissingEtcdPod(t *testing.T) {
 	c := newEtcdTestClient("cp-1")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2")}
 
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, "")
 	if err != nil || done {
 		t.Fatalf("done=%v err=%v, want waiting", done, err)
 	}
@@ -179,7 +393,7 @@ func TestCheckEtcdQuorumViaEtcdctl_WaitsForAMissingEtcdPod(t *testing.T) {
 	if err := c.Create(ctx, testEtcdPod("cp-2", "3.6.5-0")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil {
 		t.Fatal(err)
 	}
 	if !jobExists(t, c, "cp-2") {
@@ -194,7 +408,7 @@ func TestCheckEtcdQuorumViaEtcdctl_SaysWhyAMemberFailed(t *testing.T) {
 	ctx := context.Background()
 	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil {
 		t.Fatal(err)
 	}
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
@@ -223,7 +437,7 @@ func TestCheckEtcdQuorumViaEtcdctl_SaysWhyAMemberFailed(t *testing.T) {
 		}
 	}
 
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, "")
 	if err != nil || !done || status.Healthy {
 		t.Fatalf("done=%v status=%+v err=%v, want an unhealthy verdict", done, status, err)
 	}
@@ -239,7 +453,7 @@ func TestCheckEtcdQuorumViaEtcdctl_SaysWhyAMemberFailed(t *testing.T) {
 
 func TestCheckEtcdQuorumViaEtcdctl_NoNodesTriviallyHealthy(t *testing.T) {
 	c := newAdapterTestClient()
-	done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nil, "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, roomyEtcd, nil, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -252,7 +466,7 @@ func TestCheckEtcdQuorumViaEtcdctl_CreatesJobsAndWaits(t *testing.T) {
 	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	done, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "uid-cp")
+	done, _, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, roomyEtcd, nodes, "uid-cp")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -317,7 +531,7 @@ func TestCheckEtcdQuorumViaEtcdctl_MajorityArithmetic(t *testing.T) {
 				}
 			}
 
-			done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, nodes, "")
+			done, status, err := CheckEtcdQuorumViaEtcdctl(context.Background(), c, roomyEtcd, nodes, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -379,13 +593,13 @@ func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil || done {
 		t.Fatalf("pass 1: done=%v err=%v, want jobs created and not done", done, err)
 	}
 
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-3", batchv1.JobComplete, time.Now())
-	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil || done {
+	if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil || done {
 		t.Fatalf("pass 2: done=%v err=%v, want not done while cp-2 runs", done, err)
 	}
 	for _, n := range []string{"cp-1", "cp-3"} {
@@ -395,7 +609,7 @@ func TestCheckEtcdQuorumViaEtcdctl_StaggeredCompletionConverges(t *testing.T) {
 	}
 
 	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, "")
 	if err != nil || !done || !status.Healthy || status.HealthyMembers != 3 {
 		t.Fatalf("pass 3: done=%v status=%+v err=%v, want a healthy 3/3 verdict", done, status, err)
 	}
@@ -424,7 +638,7 @@ func TestCheckEtcdQuorumViaEtcdctl_StaleResultIsRerun(t *testing.T) {
 				t.Fatal(err)
 			}
 			markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
-			if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil || done {
+			if done, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil || done {
 				t.Fatalf("done=%v err=%v, want the stale result discarded", done, err)
 			}
 			if jobExists(t, c, "cp-1") {
@@ -445,11 +659,11 @@ func TestCheckEtcdQuorumViaEtcdctl_ClockSkew(t *testing.T) {
 
 	t.Run("controller clock behind: a fresh result counts", func(t *testing.T) {
 		c := newEtcdTestClient("cp-1")
-		if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+		if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil {
 			t.Fatal(err)
 		}
 		markJob(t, c, "cp-1", batchv1.JobComplete, time.Now().Add(-10*time.Minute))
-		done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+		done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, "")
 		if err != nil || !done || !status.Healthy {
 			t.Fatalf("done=%v status=%+v err=%v, want the fresh result counted", done, status, err)
 		}
@@ -464,13 +678,13 @@ func TestCheckEtcdQuorumViaEtcdctl_NamesHealthyMembers(t *testing.T) {
 	c := newEtcdTestClient("cp-1", "cp-2", "cp-3")
 	nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
 
-	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, ""); err != nil {
+	if _, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, ""); err != nil {
 		t.Fatal(err)
 	}
 	markJob(t, c, "cp-1", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-2", batchv1.JobComplete, time.Now())
 	markJob(t, c, "cp-3", batchv1.JobFailed, time.Now())
-	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, nodes, "")
+	done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, nodes, "")
 	if err != nil || !done {
 		t.Fatalf("done=%v err=%v, want a verdict", done, err)
 	}

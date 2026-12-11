@@ -141,7 +141,8 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 			return false, "apiserver etcd checks: " + reason, nil
 		}
 
-		done, etcdctlQuorum, err := CheckEtcdQuorumViaEtcdctl(ctx, uc.Client, cpNodes, groupUID(uc.Group))
+		done, etcdctlQuorum, err := CheckEtcdQuorumViaEtcdctl(ctx, uc.Client, JobOutputVia(uc.Reader(), uc.RestConfig),
+			cpNodes, groupUID(uc.Group))
 		if err != nil {
 			return false, "", err
 		}
@@ -700,7 +701,7 @@ func (a *Adapter) releaseStrandedPods(
 ) []corev1.Pod {
 	var pods corev1.PodList
 	if err := uc.Client.List(ctx, &pods,
-		client.InNamespace(job.Namespace), client.MatchingLabels{"job-name": job.Name}); err != nil {
+		client.InNamespace(job.Namespace), client.MatchingLabels{jobNameLabel: job.Name}); err != nil {
 		return nil
 	}
 	for i := range pods.Items {
@@ -824,7 +825,7 @@ func containerLost(pod *corev1.Pod) bool {
 func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) string {
 	var pods corev1.PodList
 	if err := c.List(ctx, &pods,
-		client.InNamespace(job.Namespace), client.MatchingLabels{"job-name": job.Name}); err != nil {
+		client.InNamespace(job.Namespace), client.MatchingLabels{jobNameLabel: job.Name}); err != nil {
 		return ""
 	}
 	var latest *corev1.ContainerStateTerminated

@@ -5,7 +5,10 @@
 # ServiceAccounts here have none. Written out here rather than generated
 # from a +kubebuilder:rbac marker: config/default puts everything it builds
 # in the operator's own namespace, and this Role has to be in this one.
-# Nothing updates a Job, so update is not granted.
+# Nothing updates a Job, so update is not granted. The etcd health check
+# reports its member's database size only in its log, as the etcd image
+# has no shell to write it anywhere else, so the operator reads the logs of
+# the pods here, and nowhere else.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -19,6 +22,9 @@ rules:
 - apiGroups: ["batch"]
   resources: ["jobs"]
   verbs: ["get", "list", "watch", "create", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -18,9 +18,15 @@ package kubeadm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
+	"net/http"
+	"net/url"
 	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +34,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -95,6 +102,42 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 		})
 	}
 
+	// check is a container that runs etcdctl against this node's own
+	// member only, never --cluster: one node's view of the others would
+	// make the whole verdict only as reliable as that node. The caller
+	// checks each control-plane node's member this way and counts the
+	// majority itself.
+	check := func(command ...string) corev1.Container {
+		return corev1.Container{
+			Name:            etcdctlCheckContainer,
+			Image:           etcdImage(etcdPod),
+			ImagePullPolicy: corev1.PullNever,
+			Command:         []string{etcdctlPath},
+			Args: append([]string{
+				"--endpoints=https://127.0.0.1:2379",
+				"--cacert=" + path.Join(etcdCertsMount, "ca.crt"),
+				"--cert=" + path.Join(etcdCertsMount, "healthcheck-client.crt"),
+				"--key=" + path.Join(etcdCertsMount, "healthcheck-client.key"),
+			}, command...),
+			VolumeMounts:             mounts,
+			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+			SecurityContext: &corev1.SecurityContext{
+				RunAsUser:    &root,
+				RunAsNonRoot: &runAsNonRoot,
+				Capabilities: &corev1.Capabilities{
+					Drop: []corev1.Capability{"ALL"},
+				},
+				AllowPrivilegeEscalation: &allowPrivilegeEscalation,
+				ReadOnlyRootFilesystem:   &readOnlyRootFS,
+				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			},
+		}
+	}
+	// The etcd image has no shell, so the member's database size is read
+	// from this container's log; see checkEtcdDatabaseRoom.
+	status := check("endpoint", "status", "--write-out=json")
+	status.Name = etcdctlStatusContainer
+
 	return &batchv1.Job{
 		Name:      etcdctlCheckJobName(nodeName),
 		Namespace: ExecutorNamespace,
@@ -122,39 +165,8 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 							Operator: corev1.TolerationOpExists,
 						},
 					},
-					Volumes: volumes,
-					Containers: []corev1.Container{
-						{
-							Name:            etcdctlCheckContainer,
-							Image:           etcdImage(etcdPod),
-							ImagePullPolicy: corev1.PullNever,
-							Command:         []string{etcdctlPath},
-							// Only this node's own member, never --cluster:
-							// one node's view of the others would make the
-							// whole verdict only as reliable as that node.
-							// The caller checks each control-plane node's
-							// member this way and counts the majority itself.
-							Args: []string{
-								"--endpoints=https://127.0.0.1:2379",
-								"--cacert=" + path.Join(etcdCertsMount, "ca.crt"),
-								"--cert=" + path.Join(etcdCertsMount, "healthcheck-client.crt"),
-								"--key=" + path.Join(etcdCertsMount, "healthcheck-client.key"),
-								"endpoint", "health",
-							},
-							VolumeMounts:             mounts,
-							TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-							SecurityContext: &corev1.SecurityContext{
-								RunAsUser:    &root,
-								RunAsNonRoot: &runAsNonRoot,
-								Capabilities: &corev1.Capabilities{
-									Drop: []corev1.Capability{"ALL"},
-								},
-								AllowPrivilegeEscalation: &allowPrivilegeEscalation,
-								ReadOnlyRootFilesystem:   &readOnlyRootFS,
-								SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-							},
-						},
-					},
+					Volumes:    volumes,
+					Containers: []corev1.Container{check("endpoint", "health"), status},
 				},
 			},
 		},
@@ -211,10 +223,14 @@ func etcdPodsByNode(ctx context.Context, c client.Client) (map[string]*corev1.Po
 // done is false while any of them is still pending or running, in which
 // case the caller should retry later rather than treat this as a result.
 // owner is the UID of the group asking, set on the Jobs it creates so that
-// group is reconciled as soon as they finish; empty sets none.
+// group is reconciled as soon as they finish; empty sets none. A majority
+// of healthy members does not pass if any healthy member's database is
+// too close to its space quota (see etcdDatabaseFull); output reads what
+// each finished Job printed, to learn that.
 func CheckEtcdQuorumViaEtcdctl(
 	ctx context.Context,
 	c client.Client,
+	output JobOutput,
 	cpNodes []corev1.Node,
 	owner string,
 ) (done bool, status k8sutil.EtcdQuorumStatus, err error) {
@@ -302,11 +318,19 @@ func CheckEtcdQuorumViaEtcdctl(
 
 	// Verdict reached: record each result once and clear the Jobs so the
 	// next check starts from fresh ones.
-	var healthyNodes, failures []string
+	var healthyNodes, failures, full []string
 	for i := range finished {
 		if jobConditionState(&finished[i].job) == jobComplete {
 			healthyNodes = append(healthyNodes, finished[i].node)
 			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "succeeded").Inc()
+			if etcdPods == nil {
+				if etcdPods, err = etcdPodsByNode(ctx, c); err != nil {
+					return false, k8sutil.EtcdQuorumStatus{}, err
+				}
+			}
+			if why := etcdDatabaseFull(ctx, output, &finished[i].job, etcdPods[finished[i].node]); why != "" {
+				full = append(full, finished[i].node+": "+why)
+			}
 		} else {
 			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "failed").Inc()
 			if detail := jobFailureDetail(ctx, c, &finished[i].job); detail != "" {
@@ -321,18 +345,153 @@ func CheckEtcdQuorumViaEtcdctl(
 	healthy := len(healthyNodes)
 	quorum := total/2 + 1
 	status = k8sutil.EtcdQuorumStatus{TotalMembers: total, HealthyMembers: healthy, HealthyNodes: healthyNodes}
-	if healthy >= quorum {
-		status.Healthy = true
+	if healthy < quorum {
+		status.Reason = fmt.Sprintf(
+			"only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d; failed: %s",
+			healthy,
+			total,
+			quorum,
+			strings.Join(failures, "; "),
+		)
+		if strings.Contains(status.Reason, "Active Alarm(s)") {
+			status.Reason += ". An etcd alarm must be resolved and cleared (etcdctl alarm disarm) before " +
+				"upgrading: NOSPACE means etcd refuses every write until space is freed, CORRUPT that a " +
+				"member's data no longer matches the others"
+		}
 		return true, status, nil
 	}
-	status.Reason = fmt.Sprintf(
-		"only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d; failed: %s",
-		healthy,
-		total,
-		quorum,
-		strings.Join(failures, "; "),
-	)
+	if len(full) > 0 {
+		status.Reason = fmt.Sprintf("etcd is too close to its space quota to upgrade (%s). A member that "+
+			"reaches it raises a NOSPACE alarm and etcd refuses every write, which would stop the upgrade "+
+			"partway, for instance after kubeadm replaced a node's static pods but before it saved the "+
+			"cluster configuration. Compact and defragment etcd, or raise --quota-backend-bytes",
+			strings.Join(full, "; "))
+		return true, status, nil
+	}
+	status.Healthy = true
 	return true, status, nil
+}
+
+// etcdDatabaseMaxPercent is how full, as a percentage of its space quota,
+// a member's database may be for an upgrade to start a batch. An upgrade
+// writes as it goes (node and pod updates as nodes drain, kubeadm's
+// configuration), and the database file only shrinks when defragmented,
+// so it needs headroom.
+const etcdDatabaseMaxPercent = 90
+
+// etcdDefaultQuotaBytes is etcd's space quota when --quota-backend-bytes
+// is not set.
+const etcdDefaultQuotaBytes int64 = 2 << 30
+
+// JobOutput returns what a container of a finished Job printed.
+type JobOutput func(ctx context.Context, job *batchv1.Job, container string) (string, error)
+
+// etcdDatabaseFull returns why the member job checked has too little room
+// left under its space quota, or "". The quota applies to the size of the
+// database file, not to the part in use: a fragmented database reaches it
+// with much of the file free, which defragmenting reclaims.
+func etcdDatabaseFull(ctx context.Context, output JobOutput, job *batchv1.Job, etcdPod *corev1.Pod) string {
+	printed, err := output(ctx, job, etcdctlStatusContainer)
+	if err != nil {
+		return "could not read its database size: " + err.Error()
+	}
+	var statuses []struct {
+		Status struct {
+			DBSize      int64 `json:"dbSize"`
+			DBSizeInUse int64 `json:"dbSizeInUse"`
+			// Reported from etcd v3.6 on.
+			DBSizeQuota int64 `json:"dbSizeQuota"`
+		} `json:"Status"`
+	}
+	if err := json.Unmarshal([]byte(printed), &statuses); err != nil || len(statuses) != 1 {
+		return fmt.Sprintf("could not read its database size from %q", truncate(printed, 200))
+	}
+	st := statuses[0].Status
+	quota := st.DBSizeQuota
+	if quota <= 0 {
+		quota = etcdQuotaFromPod(etcdPod)
+	}
+	if st.DBSize*100 < quota*etcdDatabaseMaxPercent {
+		return ""
+	}
+	return fmt.Sprintf("its database is %s of a %s quota, %d%%, with %s of it in use",
+		mebibytes(st.DBSize), mebibytes(quota), st.DBSize*100/quota, mebibytes(st.DBSizeInUse))
+}
+
+// etcdQuotaFromPod reads --quota-backend-bytes from a kubeadm etcd pod.
+func etcdQuotaFromPod(pod *corev1.Pod) int64 {
+	if pod == nil {
+		return etcdDefaultQuotaBytes
+	}
+	for _, ctr := range pod.Spec.Containers {
+		args := append(slices.Clone(ctr.Command), ctr.Args...)
+		for i, arg := range args {
+			value, ok := strings.CutPrefix(arg, "--quota-backend-bytes=")
+			if !ok && arg == "--quota-backend-bytes" && i+1 < len(args) {
+				value, ok = args[i+1], true
+			}
+			if !ok {
+				continue
+			}
+			// etcd treats 0 as unset.
+			if quota, err := strconv.ParseInt(value, 10, 64); err == nil && quota > 0 {
+				return quota
+			}
+		}
+	}
+	return etcdDefaultQuotaBytes
+}
+
+func mebibytes(b int64) string {
+	return fmt.Sprintf("%d MiB", b>>20)
+}
+
+func truncate(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
+}
+
+// JobOutputVia reads a finished Job's container log through the API
+// server cfg points at, from the Job's pod that succeeded.
+func JobOutputVia(c client.Reader, cfg *rest.Config) JobOutput {
+	return func(ctx context.Context, job *batchv1.Job, container string) (string, error) {
+		var pods corev1.PodList
+		if err := c.List(ctx, &pods,
+			client.InNamespace(job.Namespace), client.MatchingLabels{jobNameLabel: job.Name}); err != nil {
+			return "", fmt.Errorf("listing pods of job %s: %w", job.Name, err)
+		}
+		i := slices.IndexFunc(pods.Items, func(p corev1.Pod) bool { return p.Status.Phase == corev1.PodSucceeded })
+		if i == -1 {
+			return "", fmt.Errorf("job %s has no succeeded pod", job.Name)
+		}
+		transport, err := rest.TransportFor(cfg)
+		if err != nil {
+			return "", err
+		}
+		logURL := strings.TrimSuffix(cfg.Host, "/") + "/api/v1/namespaces/" + url.PathEscape(job.Namespace) +
+			"/pods/" + url.PathEscape(pods.Items[i].Name) + "/log?" +
+			url.Values{"container": {container}, "limitBytes": {"65536"}}.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, logURL, nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := (&http.Client{Transport: transport, Timeout: 10 * time.Second}).Do(req)
+		if err != nil {
+			return "", fmt.Errorf("reading log of pod %s: %w", pods.Items[i].Name, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		if err != nil {
+			return "", fmt.Errorf("reading log of pod %s: %w", pods.Items[i].Name, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("reading log of pod %s: %s: %s", pods.Items[i].Name, resp.Status, truncate(string(body), 200))
+		}
+		return string(body), nil
+	}
 }
 
 // etcdctlResultMaxAge bounds how long ago a check may have been started

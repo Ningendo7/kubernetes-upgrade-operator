@@ -157,6 +157,10 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		for _, ns := range []string{"kube-system", "kube-node-lease", ""} {
 			Expect(allowed("update", "coordination.k8s.io", "leases", ns, "")).To(BeFalse(), "update leases in %q", ns)
 		}
+		Expect(allowed("get", "", "pods/log", kubeadm.ExecutorNamespace, "")).To(BeTrue(), "read executor pod logs")
+		for _, ns := range []string{"kube-system", "default", ""} {
+			Expect(allowed("get", "", "pods/log", ns, "")).To(BeFalse(), "read pod logs in %q", ns)
+		}
 		Expect(allowed("get", "", "configmaps", "kube-system", "kubeadm-config")).To(BeTrue())
 		Expect(allowed("get", "", "configmaps", "kube-system", "kube-proxy")).To(BeFalse())
 	})
