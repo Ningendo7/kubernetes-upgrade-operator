@@ -207,17 +207,14 @@ func main() {
 		LeaseDuration:          &leaseDuration,
 		RenewDeadline:          &renewDeadline,
 		RetryPeriod:            &retryPeriod,
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		// A leader that is stopped, as when a drain the upgrade itself started
+		// evicts it or a rollout replaces it, gives up its lease, so a standby
+		// takes over within a retry period instead of waiting out the lease.
+		// The manager stops every controller, and waits for the reconciles in
+		// progress, before it lets the lease go, so two leaders never act at
+		// once. This is safe only because main returns as soon as the manager
+		// stops: nothing may run after mgr.Start.
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
