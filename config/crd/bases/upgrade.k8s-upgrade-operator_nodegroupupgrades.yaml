@@ -17,7 +17,10 @@ spec:
   - name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: NodeGroupUpgrade is the Schema for the nodegroupupgrades API
+        description: |-
+          NodeGroupUpgrade is the Schema for the nodegroupupgrades API.
+          A KubernetesUpgrade creates and owns each one; one it does not own is
+          not run, and carries the condition Orphaned.
         properties:
           apiVersion:
             description: |-

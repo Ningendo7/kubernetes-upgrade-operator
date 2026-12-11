@@ -63,7 +63,8 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 				Expect(k8sClient.Delete(ctx, node)).To(Succeed())
 			})
 
-			By("creating a NodeGroupUpgrade for that node")
+			By("creating a NodeGroupUpgrade for that node, owned by a KubernetesUpgrade")
+			parent := createInertParent(ctx, "healthy-at-target")
 			group := &upgradev1alpha1.NodeGroupUpgrade{
 				Name: groupName,
 				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
@@ -74,6 +75,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					Nodes:         []string{nodeName},
 				},
 			}
+			setParent(group, parent)
 			Expect(k8sClient.Create(ctx, group)).To(Succeed())
 
 			DeferCleanup(func() {
@@ -127,6 +129,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					MaxUnavailable: &bad,
 				},
 			}
+			setParent(group, createInertParent(ctx, "bad-max-unavailable"))
 			Expect(k8sClient.Create(ctx, group)).To(Succeed())
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
 
@@ -168,8 +171,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, parent)).To(Succeed()) })
 
 			group := &upgradev1alpha1.NodeGroupUpgrade{
-				Name:   "parent-paused-workers",
-				Labels: map[string]string{parentLabelKey: parent.Name},
+				Name: "parent-paused-workers",
 				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 					TargetVersion: toVersion,
 					Role:          upgradev1alpha1.RoleWorker,
@@ -178,6 +180,7 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					Nodes:         []string{node.Name},
 				},
 			}
+			setParent(group, parent)
 			Expect(k8sClient.Create(ctx, group)).To(Succeed())
 			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
 
@@ -213,4 +216,63 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 		})
 	})
+
+	// A group made by hand would skip the KubernetesUpgrade's preflight,
+	// lease, ordering and version-skew checks.
+	Context("When no KubernetesUpgrade owns the group", func() {
+		It("says so and leaves the group's nodes alone", func() {
+			ctx := context.Background()
+			node := &corev1.Node{Name: "envtest-hand-made-group"}
+			Expect(k8sClient.Create(ctx, node)).To(Succeed())
+			node.Status = corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: "v1.29.0"},
+			}
+			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+
+			group := &upgradev1alpha1.NodeGroupUpgrade{
+				Name: "hand-made",
+				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+					TargetVersion: "v1.30.0",
+					Role:          upgradev1alpha1.RoleWorker,
+					Provider:      upgradev1alpha1.ProviderKubeadm,
+					Strategy:      upgradev1alpha1.StrategyInPlace,
+					Nodes:         []string{node.Name},
+				},
+			}
+			Expect(k8sClient.Create(ctx, group)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
+
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, orphanedConditionType)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Message).To(ContainSubstring("No KubernetesUpgrade owns this group"))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			Consistently(func(g Gomega) {
+				var got upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).To(BeEmpty())
+				var n corev1.Node
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), &n)).To(Succeed())
+				g.Expect(n.Spec.Unschedulable).To(BeFalse())
+			}, 3*time.Second, 250*time.Millisecond).Should(Succeed())
+		})
+	})
 })
+
+// createInertParent creates a KubernetesUpgrade to own a group under test.
+// Its target is a downgrade, so the upgrade fails at discovery and leaves
+// alone the group and nodes the test drives.
+func createInertParent(ctx context.Context, name string) *upgradev1alpha1.KubernetesUpgrade {
+	parent := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "parent-of-" + name,
+		Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.20.0"},
+	}
+	Expect(k8sClient.Create(ctx, parent)).To(Succeed())
+	DeferCleanup(func() { Expect(k8sClient.Delete(ctx, parent)).To(Succeed()) })
+	return parent
+}

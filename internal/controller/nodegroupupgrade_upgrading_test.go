@@ -28,8 +28,10 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -345,11 +347,43 @@ func newTimeoutTestReconciler(t *testing.T, adapter provider.Adapter, objs ...cl
 		WithScheme(scheme).
 		WithStatusSubresource(&upgradev1alpha1.NodeGroupUpgrade{}).
 		WithIndex(&corev1.Pod{}, k8sutil.NodeNameIndexField, k8sutil.PodNodeName).
-		WithObjects(objs...).
+		WithObjects(withParents(objs...)...).
 		Build()
 	registry := provider.NewRegistry()
 	registry.Register(adapter)
 	return &NodeGroupUpgradeReconciler{Client: c, Adapters: registry}
+}
+
+// withParents returns objs plus a KubernetesUpgrade owning each group in
+// objs that has no owner yet, as every group the operator creates has one.
+// A group without one is not run; see parentOf.
+func withParents(objs ...client.Object) []client.Object {
+	out := slices.Clone(objs)
+	for _, obj := range objs {
+		ng, ok := obj.(*upgradev1alpha1.NodeGroupUpgrade)
+		if !ok || metav1.GetControllerOf(ng) != nil {
+			continue
+		}
+		parent := &upgradev1alpha1.KubernetesUpgrade{
+			Name: "upgrade-of-" + ng.Name,
+			UID:  types.UID("uid-upgrade-of-" + ng.Name),
+		}
+		setParent(ng, parent)
+		out = append(out, parent)
+	}
+	return out
+}
+
+// setParent makes parent own ng, the way the KubernetesUpgrade controller
+// links the groups it creates.
+func setParent(ng *upgradev1alpha1.NodeGroupUpgrade, parent *upgradev1alpha1.KubernetesUpgrade) {
+	if ng.Labels == nil {
+		ng.Labels = map[string]string{}
+	}
+	ng.Labels[parentLabelKey] = parent.Name
+	ng.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(parent, upgradev1alpha1.GroupVersion.WithKind("KubernetesUpgrade")),
+	}
 }
 
 // advanceClock moves r's clock d past where it is now, as if d passed.
@@ -723,6 +757,94 @@ func TestPaused_StopsTheWaitClock(t *testing.T) {
 	}
 	if got.Status.WaitingSince != nil {
 		t.Errorf("expected pausing to clear the wait clock, got %v", got.Status.WaitingSince)
+	}
+}
+
+// TestOrphaned_GroupWithoutItsUpgradeStops: a group whose KubernetesUpgrade
+// is gone, or is not the one that created it, must not start another batch,
+// since nothing upgrades the rest of the cluster in step with it any more.
+func TestOrphaned_GroupWithoutItsUpgradeStops(t *testing.T) {
+	cases := []struct {
+		name string
+		// link makes ng's owner and returns the objects the cluster holds
+		// besides ng.
+		link        func(ng *upgradev1alpha1.NodeGroupUpgrade) []client.Object
+		wantMessage string
+	}{{
+		name: "its upgrade was deleted",
+		link: func(ng *upgradev1alpha1.NodeGroupUpgrade) []client.Object {
+			setParent(ng, &upgradev1alpha1.KubernetesUpgrade{Name: "gone", UID: "uid-gone"})
+			return nil
+		},
+		wantMessage: "KubernetesUpgrade gone, which owned this group, no longer exists",
+	}, {
+		name: "its upgrade was deleted and created again",
+		link: func(ng *upgradev1alpha1.NodeGroupUpgrade) []client.Object {
+			setParent(ng, &upgradev1alpha1.KubernetesUpgrade{Name: "again", UID: "uid-first"})
+			return []client.Object{&upgradev1alpha1.KubernetesUpgrade{Name: "again", UID: "uid-second"}}
+		},
+		wantMessage: "KubernetesUpgrade again, which owned this group, was deleted and created again",
+	}, {
+		name: "its label names another upgrade",
+		link: func(ng *upgradev1alpha1.NodeGroupUpgrade) []client.Object {
+			parent := &upgradev1alpha1.KubernetesUpgrade{Name: "real", UID: "uid-real"}
+			setParent(ng, parent)
+			ng.Labels[parentLabelKey] = "other"
+			return []client.Object{parent}
+		},
+		wantMessage: `owned by KubernetesUpgrade real but its ` + parentLabelKey + ` label says "other"`,
+	}, {
+		name: "its upgrade is there",
+		link: func(ng *upgradev1alpha1.NodeGroupUpgrade) []client.Object {
+			parent := &upgradev1alpha1.KubernetesUpgrade{Name: "present", UID: "uid-present"}
+			setParent(ng, parent)
+			return []client.Object{parent}
+		},
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ng := pendingBatchGroup("w1")
+			// Set as if an earlier pass had found the group orphaned, so the
+			// case with its upgrade present shows the condition is cleared.
+			ng.Status.Conditions = []metav1.Condition{{
+				Type: orphanedConditionType, Status: metav1.ConditionTrue,
+				Reason: "NoKubernetesUpgrade", Message: "stale", LastTransitionTime: metav1.Now(),
+			}}
+			objs := append(tc.link(ng), ng, readyNode("w1", "v1.30.0"))
+			adapter := &recordingAdapter{providerType: upgradev1alpha1.ProviderKubeadm}
+			r := newTimeoutTestReconciler(t, adapter, objs...)
+
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+			for range 5 {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got upgradev1alpha1.NodeGroupUpgrade
+			if err := r.Get(ctx, req.NamespacedName, &got); err != nil {
+				t.Fatal(err)
+			}
+			cond := meta.FindStatusCondition(got.Status.Conditions, orphanedConditionType)
+			if tc.wantMessage == "" {
+				if cond != nil {
+					t.Errorf("group with its upgrade still carries %s: %q", orphanedConditionType, cond.Message)
+				}
+				if len(adapter.beginBatchCalled) == 0 {
+					t.Error("group with its upgrade never started its batch")
+				}
+				return
+			}
+			if cond == nil || cond.Status != metav1.ConditionTrue || !strings.Contains(cond.Message, tc.wantMessage) {
+				t.Errorf("%s condition = %+v, want True containing %q", orphanedConditionType, cond, tc.wantMessage)
+			}
+			if len(adapter.beginBatchCalled) != 0 {
+				t.Errorf("orphaned group started a batch on %v", adapter.beginBatchCalled)
+			}
+			if got.Status.Phase != upgradev1alpha1.NGUpgrading {
+				t.Errorf("phase = %q, want it left at %q", got.Status.Phase, upgradev1alpha1.NGUpgrading)
+			}
+		})
 	}
 }
 

@@ -157,9 +157,23 @@ func (r *NodeGroupUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Req
 
 	recordNodeGroupPhaseCounts(&ng)
 
-	pausedParent, err := r.pausedParent(ctx, &ng)
+	parent, orphaned, err := r.parentOf(ctx, &ng)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if changed := setOrphanedCondition(&ng, orphaned); changed {
+		if err := r.updateStatus(ctx, &ng); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if orphaned != "" {
+		log.V(1).Info("group has no KubernetesUpgrade, skipping reconciliation")
+		return ctrl.Result{}, nil
+	}
+
+	pausedParent := ""
+	if parent.Spec.Paused {
+		pausedParent = parent.Name
 	}
 	if changed := setNGPausedCondition(&ng, pausedParent); changed {
 		if err := r.updateStatus(ctx, &ng); err != nil {
@@ -367,29 +381,62 @@ func (r *NodeGroupUpgradeReconciler) recordNodeTransition(ng *upgradev1alpha1.No
 	}
 }
 
-// pausedParent returns the name of the group's KubernetesUpgrade when that
-// upgrade is paused. A group runs on its own once its parent releases its
-// hold, so pausing the upgrade has to stop the groups too: otherwise the
-// next node is drained and upgraded after someone paused because something
-// looked wrong.
-func (r *NodeGroupUpgradeReconciler) pausedParent(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) (string, error) {
-	parent := ng.Labels[parentLabelKey]
-	if parent == "" {
-		return "", nil
+// parentOf returns the KubernetesUpgrade that created the group, or why
+// the group has none. Everything that keeps an upgrade safe around its
+// groups happens in that KubernetesUpgrade: preflight on every node, the
+// lease that keeps two upgrades apart, control plane before workers, and
+// the version-skew checks. A group made by hand, or left behind by its
+// upgrade, would skip all of it, so it is not run.
+//
+// The parent label must name the owner too: the watch that wakes a group
+// when its upgrade is paused or resumed, and the wait for the control
+// plane, find the upgrade and its groups by that label.
+func (r *NodeGroupUpgradeReconciler) parentOf(ctx context.Context,
+	ng *upgradev1alpha1.NodeGroupUpgrade) (*upgradev1alpha1.KubernetesUpgrade, string, error) {
+	ref := metav1.GetControllerOf(ng)
+	if ref == nil || ref.Kind != "KubernetesUpgrade" || ref.APIVersion != upgradev1alpha1.GroupVersion.String() {
+		return nil, "No KubernetesUpgrade owns this group, and a group runs only as part of one, " +
+			"which does the preflight, ordering and version-skew checks first. " +
+			"Delete it and create a KubernetesUpgrade instead", nil
+	}
+	if label := ng.Labels[parentLabelKey]; label != ref.Name {
+		return nil, fmt.Sprintf("The group is owned by KubernetesUpgrade %s but its %s label says %q",
+			ref.Name, parentLabelKey, label), nil
 	}
 	var ku upgradev1alpha1.KubernetesUpgrade
-	if err := r.Get(ctx, client.ObjectKey{Namespace: ng.Namespace, Name: parent}, &ku); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Name: ref.Name}, &ku); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", nil
+			return nil, fmt.Sprintf("KubernetesUpgrade %s, which owned this group, no longer exists. "+
+				"Delete the group to uncordon its nodes", ref.Name), nil
 		}
-		return "", fmt.Errorf("getting KubernetesUpgrade %q: %w", parent, err)
+		return nil, "", fmt.Errorf("getting KubernetesUpgrade %q: %w", ref.Name, err)
 	}
-	if !ku.Spec.Paused {
-		return "", nil
+	if ku.UID != ref.UID {
+		return nil, fmt.Sprintf("KubernetesUpgrade %s, which owned this group, was deleted and created again. "+
+			"Delete the group to uncordon its nodes", ref.Name), nil
 	}
-	return parent, nil
+	return &ku, "", nil
 }
 
+// setOrphanedCondition sets the Orphaned condition while the group has no
+// KubernetesUpgrade, and removes it otherwise, so a group that has one
+// carries no condition about it.
+func setOrphanedCondition(ng *upgradev1alpha1.NodeGroupUpgrade, orphaned string) bool {
+	if orphaned == "" {
+		return meta.RemoveStatusCondition(&ng.Status.Conditions, orphanedConditionType)
+	}
+	return meta.SetStatusCondition(&ng.Status.Conditions, metav1.Condition{
+		Type:    orphanedConditionType,
+		Status:  metav1.ConditionTrue,
+		Reason:  "NoKubernetesUpgrade",
+		Message: orphaned,
+	})
+}
+
+// A group runs on its own once its parent releases its hold, so pausing
+// the upgrade has to stop the groups too: otherwise the next node is
+// drained and upgraded after someone paused because something looked
+// wrong. pausedParent is the paused parent's name, or empty.
 func setNGPausedCondition(ng *upgradev1alpha1.NodeGroupUpgrade, pausedParent string) bool {
 	status := metav1.ConditionFalse
 	reason := "NotPaused"

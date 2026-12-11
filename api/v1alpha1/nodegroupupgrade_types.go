@@ -318,7 +318,9 @@ type NodeProgress struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 
-// NodeGroupUpgrade is the Schema for the nodegroupupgrades API
+// NodeGroupUpgrade is the Schema for the nodegroupupgrades API.
+// A KubernetesUpgrade creates and owns each one; one it does not own is
+// not run, and carries the condition Orphaned.
 type NodeGroupUpgrade struct {
 	metav1.TypeMeta `json:",inline"`
 

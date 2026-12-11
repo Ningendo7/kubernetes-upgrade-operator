@@ -96,6 +96,9 @@ const (
 	// NodeGroupUpgrade of one of its groups, deleted by hand, has not been
 	// recreated yet.
 	groupRecreatingConditionType = "GroupRecreating"
+	// orphanedConditionType is True on a group that no KubernetesUpgrade
+	// owns, which is therefore not run; see parentOf.
+	orphanedConditionType = "Orphaned"
 
 	// kubernetesUpgradeFinalizer ensures Reconcile gets one last chance to
 	// release the mutual-exclusion lease before a KubernetesUpgrade is

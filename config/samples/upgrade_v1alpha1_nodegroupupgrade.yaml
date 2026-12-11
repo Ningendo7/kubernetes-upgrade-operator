@@ -6,10 +6,10 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: nodegroupupgrade-sample
 spec:
-  # NodeGroupUpgrade objects are normally created and managed by the
-  # KubernetesUpgrade controller's discovery process, not applied directly -
-  # this sample exists mainly to document the shape of the API and for
-  # local experimentation against a test cluster.
+  # A KubernetesUpgrade creates and owns its NodeGroupUpgrades. One applied
+  # on its own is not run (condition Orphaned), since it would skip the
+  # upgrade's preflight, ordering and version-skew checks. This sample only
+  # shows the shape of the API, so kustomization.yaml leaves it out.
   targetVersion: "v1.30.0"
   role: Worker
   provider: Kubeadm

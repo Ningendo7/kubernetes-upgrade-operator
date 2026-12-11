@@ -326,7 +326,7 @@ func newGroupHarness(t *testing.T, adapter provider.Adapter, role upgradev1alpha
 		WithScheme(scheme).
 		WithStatusSubresource(&upgradev1alpha1.NodeGroupUpgrade{}, &corev1.Node{}).
 		WithIndex(&corev1.Pod{}, k8sutil.NodeNameIndexField, k8sutil.PodNodeName).
-		WithObjects(objs...).
+		WithObjects(withParents(objs...)...).
 		Build()
 	registry := provider.NewRegistry()
 	registry.Register(adapter)
