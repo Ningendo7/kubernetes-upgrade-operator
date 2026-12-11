@@ -156,6 +156,28 @@ func Preflight(ctx context.Context, a Adapter, uc UpgradeContext) (done bool, fa
 	return true, "", nil
 }
 
+// EtcdSnapshotter is implemented by adapters whose control-plane upgrade
+// changes the cluster's own etcd, so it can be saved first. SnapshotEtcd
+// saves etcd under name on each node of uc.Group that runs a member, and
+// is called repeatedly until done. failure says why a snapshot could not
+// be taken; the upgrade then stops before any node changes. A cluster
+// whose etcd runs elsewhere has nothing to save, which is done with no
+// snapshots.
+type EtcdSnapshotter interface {
+	SnapshotEtcd(ctx context.Context, uc UpgradeContext, name string) (
+		done bool, snapshots []upgradev1alpha1.EtcdSnapshot, failure string, err error)
+}
+
+// SnapshotEtcd calls a's SnapshotEtcd if it has one. An adapter without
+// one has no etcd of its own to save, which is done with no snapshots.
+func SnapshotEtcd(ctx context.Context, a Adapter, uc UpgradeContext, name string) (
+	bool, []upgradev1alpha1.EtcdSnapshot, string, error) {
+	if s, ok := a.(EtcdSnapshotter); ok {
+		return s.SnapshotEtcd(ctx, uc, name)
+	}
+	return true, nil, "", nil
+}
+
 // Abandoner is implemented by adapters that leave resources behind for a
 // group, such as executor Jobs, that must not outlive it. Abandon runs
 // when the group is deleted. It must stop work that can no longer finish

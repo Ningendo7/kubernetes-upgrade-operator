@@ -152,10 +152,11 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 vulncheck: govulncheck ## Report known vulnerabilities in dependencies the code actually calls
 	"$(GOVULNCHECK)" ./...
 
-# The executor scripts run as root on every node being upgraded, so they get
+# The executor scripts, and the ones the operator embeds in its Jobs, run as
+# root on every node being upgraded, so they get
 # the same scrutiny as the Go code. Uses a local shellcheck when present,
 # otherwise the pinned container image.
-SHELL_SCRIPTS ?= $(wildcard images/*/*.sh hack/*.sh test/*/*.sh)
+SHELL_SCRIPTS ?= $(wildcard images/*/*.sh hack/*.sh test/*/*.sh pkg/provider/*/*.sh)
 .PHONY: shellcheck
 shellcheck: ## Lint the executor, hack and test shell scripts
 	@if command -v shellcheck >/dev/null 2>&1; then \

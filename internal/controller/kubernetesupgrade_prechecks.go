@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -77,7 +78,21 @@ func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku
 		return ctrl.Result{}, nil
 	}
 
-	setKUPhase(ku, nextPhaseAfterPrechecks(ku.Status.DiscoveredGroups))
+	next := nextPhaseAfterPrechecks(ku.Status.DiscoveredGroups)
+	if next == upgradev1alpha1.PhaseControlPlaneUpgrade {
+		saved, err := r.snapshotEtcd(ctx, ku)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !saved {
+			return ctrl.Result{RequeueAfter: etcdSnapshotPollInterval}, nil
+		}
+		if ku.Status.Phase == upgradev1alpha1.PhaseFailed {
+			return ctrl.Result{}, nil
+		}
+	}
+
+	setKUPhase(ku, next)
 	if err := r.updateStatus(ctx, ku); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -245,6 +260,137 @@ func (r *KubernetesUpgradeReconciler) anyNodeBelow(ctx context.Context, names []
 func (r *KubernetesUpgradeReconciler) failPreflight(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade, msg string) error {
 	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 		Type:    preflightConditionType,
+		Status:  metav1.ConditionFalse,
+		Reason:  "Failed",
+		Message: msg,
+	})
+	setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+	ku.Status.Message = msg
+	return r.updateStatus(ctx, ku)
+}
+
+const (
+	etcdSnapshotConditionType = "EtcdSnapshot"
+	etcdSnapshotPollInterval  = 10 * time.Second
+	// etcdSnapshotTimeout bounds the wait for every control-plane node's
+	// snapshot. It is longer than a kubeadm snapshot Job can run (two pods
+	// of 15 minutes), so a Job that fails reports its own reason first.
+	etcdSnapshotTimeout = 35 * time.Minute
+)
+
+// snapshotEtcd saves etcd before this hop changes the first control-plane
+// node (see provider.EtcdSnapshotter), after preflight, so a hop that
+// cannot start takes no snapshot. It returns saved once there is nothing
+// left to wait for; a snapshot that cannot be taken marks the upgrade
+// Failed, written here, before any node has changed. It runs once per hop:
+// discovery clears the condition that records it.
+func (r *KubernetesUpgradeReconciler) snapshotEtcd(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (
+	saved bool, err error) {
+	cond := meta.FindStatusCondition(ku.Status.Conditions, etcdSnapshotConditionType)
+	if r.Adapters == nil || (cond != nil && cond.Status != metav1.ConditionUnknown) {
+		return true, nil
+	}
+	notTaken := func(reason, msg string) (bool, error) {
+		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
+			Type: etcdSnapshotConditionType, Status: metav1.ConditionFalse, Reason: reason, Message: msg,
+		})
+		return true, nil
+	}
+
+	i := slices.IndexFunc(ku.Status.DiscoveredGroups, func(g upgradev1alpha1.DiscoveredGroupStatus) bool {
+		return g.Role == upgradev1alpha1.RoleControlPlane
+	})
+	if i == -1 {
+		return true, nil
+	}
+	g := ku.Status.DiscoveredGroups[i]
+	adapter, ok := r.Adapters.Get(g.Provider)
+	if !ok {
+		return true, nil
+	}
+	var child upgradev1alpha1.NodeGroupUpgrade
+	if err := r.Get(ctx, client.ObjectKey{Name: g.ChildRefName}, &child); err != nil {
+		return false, fmt.Errorf("getting NodeGroupUpgrade %s: %w", g.ChildRefName, err)
+	}
+	// A hop resumed after its control plane was upgraded has nothing left
+	// that a snapshot taken now would protect.
+	needed, err := r.anyNodeBelow(ctx, child.Spec.Nodes, child.Spec.TargetVersion)
+	if err != nil {
+		return false, err
+	}
+	if !needed {
+		return notTaken("NothingToUpgrade", "No control-plane node is left to upgrade in this hop")
+	}
+	if ku.Spec.Safety != nil && ku.Spec.Safety.SkipEtcdSnapshot {
+		return notTaken("Skipped", "spec.safety.skipEtcdSnapshot is set")
+	}
+	done, snapshots, failure, err := provider.SnapshotEtcd(ctx, adapter, provider.UpgradeContext{
+		Client:        r.Client,
+		Log:           logf.FromContext(ctx).WithValues("nodeGroup", child.Name),
+		Group:         &child,
+		TargetVersion: child.Spec.TargetVersion,
+		RestConfig:    r.RestConfig,
+		APIReader:     r.APIReader,
+	}, etcdSnapshotName(ku))
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("etcd snapshot of group %q: %w", g.Name, err)
+	case failure != "":
+		return true, r.failEtcdSnapshot(ctx, ku, failure)
+	case !done && cond == nil:
+		// Marks when this hop's snapshot started, for etcdSnapshotTimeout.
+		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
+			Type:    etcdSnapshotConditionType,
+			Status:  metav1.ConditionUnknown,
+			Reason:  "Running",
+			Message: "Saving etcd on each control-plane node",
+		})
+		return false, r.updateStatus(ctx, ku)
+	case !done:
+		if r.waits.Since("etcd-snapshot/"+string(ku.UID), cond.LastTransitionTime.Time, r.now()) > etcdSnapshotTimeout {
+			return true, r.failEtcdSnapshot(ctx, ku, fmt.Sprintf("the snapshots did not finish within %s",
+				etcdSnapshotTimeout))
+		}
+		logf.FromContext(ctx).Info("Waiting for etcd snapshots", "group", g.Name)
+		return false, nil
+	case len(snapshots) == 0:
+		return notTaken("NothingToSave", "The control-plane nodes run no etcd member of their own to save")
+	}
+	where := make([]string, 0, len(snapshots))
+	for _, s := range snapshots {
+		where = append(where, s.Node+":"+s.Path)
+	}
+	ku.Status.EtcdSnapshots = append(ku.Status.EtcdSnapshots, snapshots...)
+	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
+		Type:    etcdSnapshotConditionType,
+		Status:  metav1.ConditionTrue,
+		Reason:  "Taken",
+		Message: "Saved etcd to " + strings.Join(where, ", "),
+	})
+	return true, nil
+}
+
+// etcdSnapshotName names the snapshots of ku: the same on every hop, and
+// different from any other upgrade's, including one of the same name
+// created again.
+func etcdSnapshotName(ku *upgradev1alpha1.KubernetesUpgrade) string {
+	name := ku.Name
+	if len(name) > 100 {
+		name = name[:100]
+	}
+	uid := string(ku.UID)
+	if len(uid) > 8 {
+		uid = uid[:8]
+	}
+	return name + "-" + uid
+}
+
+func (r *KubernetesUpgradeReconciler) failEtcdSnapshot(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade,
+	failure string) error {
+	msg := "could not save etcd before upgrading the control plane, so no node was changed: " + failure +
+		". Make room on the node, or set spec.safety.skipEtcdSnapshot if etcd is backed up another way"
+	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
+		Type:    etcdSnapshotConditionType,
 		Status:  metav1.ConditionFalse,
 		Reason:  "Failed",
 		Message: msg,

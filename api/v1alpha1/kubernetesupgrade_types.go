@@ -143,6 +143,43 @@ type SafetyPolicy struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	ControlPlaneHealthTimeoutSeconds *int32 `json:"controlPlaneHealthTimeoutSeconds,omitempty"`
+
+	// skipEtcdSnapshot turns off the etcd snapshot taken on each
+	// control-plane node before a hop upgrades the control plane (see
+	// status.etcdSnapshots). Set it only when etcd is backed up another
+	// way, or a node has no room for a snapshot.
+	// +optional
+	SkipEtcdSnapshot bool `json:"skipEtcdSnapshot,omitempty"`
+}
+
+// EtcdSnapshot is one etcd snapshot taken before a hop upgraded the
+// control plane, kept on the node it was taken from.
+type EtcdSnapshot struct {
+	// node is the control-plane node whose etcd member the snapshot was
+	// taken from, and which holds the file.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Node string `json:"node,omitempty"`
+	// path is the snapshot file on that node.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	// +required
+	Path string `json:"path,omitempty"`
+	// toVersion is the version of the hop the snapshot was taken before.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	// +required
+	ToVersion string `json:"toVersion,omitempty"`
+	// revision is the etcd revision the snapshot holds.
+	// +optional
+	Revision int64 `json:"revision,omitempty"`
+	// sizeBytes is the size of the snapshot file.
+	// +optional
+	SizeBytes int64 `json:"sizeBytes,omitempty"`
+	// takenAt is when the snapshot was finished.
+	// +required
+	TakenAt *metav1.Time `json:"takenAt,omitempty"`
 }
 
 // KubernetesUpgradePhase is the current phase of the top-level state machine.
@@ -199,6 +236,13 @@ type KubernetesUpgradeStatus struct {
 	// +listMapKey=name
 	// +optional
 	DiscoveredGroups []DiscoveredGroupStatus `json:"discoveredGroups,omitempty"`
+
+	// etcdSnapshots lists the etcd snapshots taken before each hop upgraded
+	// the control plane, one per control-plane node, to restore from if an
+	// upgrade goes wrong.
+	// +listType=atomic
+	// +optional
+	EtcdSnapshots []EtcdSnapshot `json:"etcdSnapshots,omitempty"`
 
 	// message explains the current phase in a sentence, including why the
 	// upgrade failed or paused.

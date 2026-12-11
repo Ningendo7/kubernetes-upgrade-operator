@@ -150,6 +150,13 @@ spec:
                     format: int32
                     minimum: 1
                     type: integer
+                  skipEtcdSnapshot:
+                    description: |-
+                      skipEtcdSnapshot turns off the etcd snapshot taken on each
+                      control-plane node before a hop upgrades the control plane (see
+                      status.etcdSnapshots). Set it only when etcd is backed up another
+                      way, or a node has no room for a snapshot.
+                    type: boolean
                 type: object
               scope:
                 description: |-
@@ -383,6 +390,54 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              etcdSnapshots:
+                description: |-
+                  etcdSnapshots lists the etcd snapshots taken before each hop upgraded
+                  the control plane, one per control-plane node, to restore from if an
+                  upgrade goes wrong.
+                items:
+                  description: |-
+                    EtcdSnapshot is one etcd snapshot taken before a hop upgraded the
+                    control plane, kept on the node it was taken from.
+                  properties:
+                    node:
+                      description: |-
+                        node is the control-plane node whose etcd member the snapshot was
+                        taken from, and which holds the file.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    path:
+                      description: path is the snapshot file on that node.
+                      maxLength: 4096
+                      minLength: 1
+                      type: string
+                    revision:
+                      description: revision is the etcd revision the snapshot holds.
+                      format: int64
+                      type: integer
+                    sizeBytes:
+                      description: sizeBytes is the size of the snapshot file.
+                      format: int64
+                      type: integer
+                    takenAt:
+                      description: takenAt is when the snapshot was finished.
+                      format: date-time
+                      type: string
+                    toVersion:
+                      description: toVersion is the version of the hop the snapshot
+                        was taken before.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                  required:
+                  - node
+                  - path
+                  - takenAt
+                  - toVersion
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
               message:
                 description: |-
                   message explains the current phase in a sentence, including why the

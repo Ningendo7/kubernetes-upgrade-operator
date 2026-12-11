@@ -246,3 +246,34 @@ func TestInstrumentedAdapter_PassesPreflightThrough(t *testing.T) {
 		t.Errorf("an adapter without Preflight should record no operation, ok = %v", got)
 	}
 }
+
+type snapshotStubAdapter struct {
+	stubAdapter
+	snapshots []upgradev1alpha1.EtcdSnapshot
+	calls     int
+}
+
+func (s *snapshotStubAdapter) SnapshotEtcd(_ context.Context, _ UpgradeContext, name string) (
+	bool, []upgradev1alpha1.EtcdSnapshot, string, error) {
+	s.calls++
+	return true, s.snapshots, "", nil
+}
+
+// TestInstrumentedAdapter_PassesEtcdSnapshotThrough: a wrapper hiding
+// SnapshotEtcd would upgrade every control plane without saving etcd.
+func TestInstrumentedAdapter_PassesEtcdSnapshotThrough(t *testing.T) {
+	ctx := context.Background()
+	inner := &snapshotStubAdapter{snapshots: []upgradev1alpha1.EtcdSnapshot{{Node: "cp-1", Path: "/x.db"}}}
+	done, snapshots, failure, err := SnapshotEtcd(ctx, instrument(inner), UpgradeContext{}, "up")
+	if inner.calls != 1 || !done || failure != "" || err != nil || len(snapshots) != 1 || snapshots[0].Node != "cp-1" {
+		t.Errorf("expected the inner result passed through, got (%v, %v, %q, %v) after %d calls",
+			done, snapshots, failure, err, inner.calls)
+	}
+
+	// An adapter without one has nothing to save.
+	done, snapshots, failure, err = SnapshotEtcd(ctx, instrument(&stubAdapter{}), UpgradeContext{}, "up")
+	if !done || len(snapshots) != 0 || failure != "" || err != nil {
+		t.Errorf("an adapter without SnapshotEtcd should be done with nothing, got (%v, %v, %q, %v)",
+			done, snapshots, failure, err)
+	}
+}

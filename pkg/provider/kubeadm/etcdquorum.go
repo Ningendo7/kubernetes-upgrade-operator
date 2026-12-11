@@ -35,6 +35,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -79,28 +80,8 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 	// its TTL while another node's is still running is a lost result.
 	ttl := int32(300)
 	activeDeadline := int64(60)
-	allowPrivilegeEscalation := false
-	readOnlyRootFS := true
 	automountToken := false
-	root := int64(0)
-	runAsNonRoot := false
-
-	certsDir := etcdCertsDir(etcdPod)
-	fileType := corev1.HostPathFile
-	volumes := make([]corev1.Volume, 0, len(etcdctlCheckFiles))
-	mounts := make([]corev1.VolumeMount, 0, len(etcdctlCheckFiles))
-	for i, name := range etcdctlCheckFiles {
-		volume := fmt.Sprintf("etcd-client-%d", i)
-		volumes = append(volumes, corev1.Volume{
-			Name: volume,
-			HostPath: &corev1.HostPathVolumeSource{
-				Path: path.Join(certsDir, name), Type: &fileType,
-			},
-		})
-		mounts = append(mounts, corev1.VolumeMount{
-			Name: volume, MountPath: path.Join(etcdCertsMount, name), ReadOnly: true,
-		})
-	}
+	volumes, mounts := etcdClientVolumes(etcdPod)
 
 	// check is a container that runs etcdctl against this node's own
 	// member only, never --cluster: one node's view of the others would
@@ -109,32 +90,18 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 	// majority itself.
 	check := func(command ...string) corev1.Container {
 		return corev1.Container{
-			Name:            etcdctlCheckContainer,
-			Image:           etcdImage(etcdPod),
-			ImagePullPolicy: corev1.PullNever,
-			Command:         []string{etcdctlPath},
-			Args: append([]string{
-				"--endpoints=https://127.0.0.1:2379",
-				"--cacert=" + path.Join(etcdCertsMount, "ca.crt"),
-				"--cert=" + path.Join(etcdCertsMount, "healthcheck-client.crt"),
-				"--key=" + path.Join(etcdCertsMount, "healthcheck-client.key"),
-			}, command...),
+			Name:                     etcdctlCheckContainer,
+			Image:                    etcdImage(etcdPod),
+			ImagePullPolicy:          corev1.PullNever,
+			Command:                  []string{etcdctlPath},
+			Args:                     append(etcdctlConnection(), command...),
 			VolumeMounts:             mounts,
 			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-			SecurityContext: &corev1.SecurityContext{
-				RunAsUser:    &root,
-				RunAsNonRoot: &runAsNonRoot,
-				Capabilities: &corev1.Capabilities{
-					Drop: []corev1.Capability{"ALL"},
-				},
-				AllowPrivilegeEscalation: &allowPrivilegeEscalation,
-				ReadOnlyRootFilesystem:   &readOnlyRootFS,
-				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-			},
+			SecurityContext:          rootWithoutCapabilities(),
 		}
 	}
 	// The etcd image has no shell, so the member's database size is read
-	// from this container's log; see checkEtcdDatabaseRoom.
+	// from this container's log; see etcdDatabaseFull.
 	status := check("endpoint", "status", "--write-out=json")
 	status.Name = etcdctlStatusContainer
 
@@ -170,6 +137,55 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 				},
 			},
 		},
+	}
+}
+
+// etcdClientVolumes mounts the etcd client files etcdctl reads, from the
+// host directory etcdPod takes its certs from.
+func etcdClientVolumes(etcdPod *corev1.Pod) ([]corev1.Volume, []corev1.VolumeMount) {
+	certsDir := etcdCertsDir(etcdPod)
+	fileType := corev1.HostPathFile
+	volumes := make([]corev1.Volume, 0, len(etcdctlCheckFiles))
+	mounts := make([]corev1.VolumeMount, 0, len(etcdctlCheckFiles))
+	for i, name := range etcdctlCheckFiles {
+		volume := fmt.Sprintf("etcd-client-%d", i)
+		volumes = append(volumes, corev1.Volume{
+			Name: volume,
+			HostPath: &corev1.HostPathVolumeSource{
+				Path: path.Join(certsDir, name), Type: &fileType,
+			},
+		})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: volume, MountPath: path.Join(etcdCertsMount, name), ReadOnly: true,
+		})
+	}
+	return volumes, mounts
+}
+
+// etcdctlConnection is the etcdctl flags that reach this node's own etcd
+// member, with the files etcdClientVolumes mounts.
+func etcdctlConnection() []string {
+	return []string{
+		"--endpoints=https://127.0.0.1:2379",
+		"--cacert=" + path.Join(etcdCertsMount, "ca.crt"),
+		"--cert=" + path.Join(etcdCertsMount, "healthcheck-client.crt"),
+		"--key=" + path.Join(etcdCertsMount, "healthcheck-client.key"),
+	}
+}
+
+// rootWithoutCapabilities runs a container as root, which owns the etcd
+// client key and the files on the host these containers read and write,
+// with every capability dropped and a read-only root filesystem.
+func rootWithoutCapabilities() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsUser:    ptr.To(int64(0)),
+		RunAsNonRoot: ptr.To(false),
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+		},
+		AllowPrivilegeEscalation: ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 }
 

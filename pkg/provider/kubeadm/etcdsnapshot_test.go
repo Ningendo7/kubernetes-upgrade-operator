@@ -1,0 +1,383 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package kubeadm
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+)
+
+// etcdutlStatus is what etcdutl snapshot status --write-out=json prints.
+const etcdutlStatus = `{"hash":901558465,"revision":4182,"totalKey":1203,"totalSize":52428800,"version":"3.6.0"}` + "\n"
+
+// testEtcdSnapshotJob is the snapshot Job for cp-1, whose etcd keeps its
+// data in /data/etcd.
+func testEtcdSnapshotJob() *batchv1.Job {
+	etcdPod := testEtcdPod("cp-1", "3.6.5-0")
+	etcdPod.Spec.Volumes[1].HostPath.Path = "/data/etcd"
+	return buildEtcdSnapshotJob("cp-1", "up-1234abcd-v1.33.2.db", "up-1234abcd-", etcdPod)
+}
+
+// TestBuildEtcdSnapshotJob_SavesWithTheNodesOwnEtcd: the room check runs
+// first, then etcdctl saves the node's own member and etcdutl reads the
+// file back, both from the node's etcd image, which is never pulled.
+func TestBuildEtcdSnapshotJob_SavesWithTheNodesOwnEtcd(t *testing.T) {
+	job := testEtcdSnapshotJob()
+	spec := job.Spec.Template.Spec
+	names := make([]string, 0, len(spec.InitContainers)+len(spec.Containers))
+	for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
+		names = append(names, c.Name)
+	}
+	want := []string{etcdSnapshotRoomContainer, etcdSnapshotSaveContainer, etcdSnapshotVerifyContainer}
+	if !slices.Equal(names, want) {
+		t.Fatalf("containers run in order %v, want %v", names, want)
+	}
+
+	room, save, verify := spec.InitContainers[0], spec.InitContainers[1], spec.Containers[0]
+	if room.Image != ExecutorImage {
+		t.Errorf("room check image %q, want the executor image", room.Image)
+	}
+	for _, c := range []corev1.Container{save, verify} {
+		if c.Image != "registry.k8s.io/etcd:3.6.5-0" || c.ImagePullPolicy != corev1.PullNever {
+			t.Errorf("container %s: want the node's etcd image, never pulled, got %q %s", c.Name, c.Image, c.ImagePullPolicy)
+		}
+	}
+	const file = "/snapshots/up-1234abcd-v1.33.2.db"
+	if args := strings.Join(save.Args, " "); !strings.Contains(args, "--endpoints=https://127.0.0.1:2379") ||
+		strings.Contains(args, "--cluster") || !strings.HasSuffix(args, "snapshot save "+file) {
+		t.Errorf("save must run etcdctl snapshot save against the node's own member, got %q", args)
+	}
+	if args := strings.Join(verify.Args, " "); args != "snapshot status "+file+" --write-out=json" {
+		t.Errorf("verify args %q", args)
+	}
+	if env := envOf(room); env["UPGRADE_PREFIX"] != "up-1234abcd-" || env["ETCD_DB"] != etcdDBMount {
+		t.Errorf("room check env %v", env)
+	}
+	rules := job.Spec.PodFailurePolicy.Rules
+	if len(rules) != 1 || *rules[0].OnExitCodes.ContainerName != etcdSnapshotRoomContainer {
+		t.Errorf("a node without room must fail the Job at once, got %+v", job.Spec.PodFailurePolicy)
+	}
+	if !readOnlyJob(job) {
+		t.Error("a snapshot Job must count as one that is safe to stop, for Abandon")
+	}
+}
+
+// TestBuildEtcdSnapshotJob_Unprivileged: the pod shares only the host's
+// network, has no API token, and no container has a capability. Only the
+// snapshot directory is writable, and etcd's data is seen only as its one
+// database file, read-only.
+func TestBuildEtcdSnapshotJob_Unprivileged(t *testing.T) {
+	spec := testEtcdSnapshotJob().Spec.Template.Spec
+	if spec.NodeName != "cp-1" || !spec.HostNetwork || spec.HostPID {
+		t.Errorf("want pinned to cp-1 on the host network only, got node %q hostNetwork %v hostPID %v",
+			spec.NodeName, spec.HostNetwork, spec.HostPID)
+	}
+	if spec.AutomountServiceAccountToken == nil || *spec.AutomountServiceAccountToken {
+		t.Error("the pod must not get an API token")
+	}
+	for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
+		sc := c.SecurityContext
+		if sc == nil || len(sc.Capabilities.Add) > 0 || !slices.Equal(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) ||
+			sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+			t.Errorf("container %s: want every capability dropped and a read-only root, got %+v", c.Name, sc)
+		}
+		for _, m := range c.VolumeMounts {
+			if m.Name != "snapshots" && !m.ReadOnly {
+				t.Errorf("container %s mounts %s writable", c.Name, m.Name)
+			}
+		}
+	}
+
+	hostPaths := map[string]string{}
+	for _, v := range spec.Volumes {
+		hostPaths[v.Name] = v.HostPath.Path
+	}
+	if hostPaths["snapshots"] != EtcdSnapshotDir || hostPaths["etcd-db"] != "/data/etcd/member/snap/db" {
+		t.Errorf("host paths %v: want the snapshot directory and etcd's database file from the pod's data volume",
+			hostPaths)
+	}
+	for name, p := range hostPaths {
+		if p == "/etc/kubernetes/pki/etcd" || p == "/data/etcd" {
+			t.Errorf("volume %s mounts the whole of %s", name, p)
+		}
+	}
+}
+
+func envOf(c corev1.Container) map[string]string {
+	env := map[string]string{}
+	for _, e := range c.Env {
+		env[e.Name] = e.Value
+	}
+	return env
+}
+
+// snapshotContext is a control-plane group of the nodes given, and the
+// client the test seeds.
+func snapshotContext(c client.Client, nodes ...string) provider.UpgradeContext {
+	return provider.UpgradeContext{
+		Client:        c,
+		Log:           logr.Discard(),
+		Group:         preflightGroup(upgradev1alpha1.RoleControlPlane, nodes...),
+		TargetVersion: "v1.33.2",
+	}
+}
+
+const snapshotName = "up-1234abcd"
+
+// finishSnapshotJob marks node's snapshot Job finished. A failed one gets a
+// pod whose failed container is container, with output as its message.
+func finishSnapshotJob(t *testing.T, c client.Client, node string, cond batchv1.JobConditionType,
+	container, output string) {
+	t.Helper()
+	var job batchv1.Job
+	key := client.ObjectKey{Namespace: ExecutorNamespace,
+		Name: etcdSnapshotJobName(node, etcdSnapshotFileName(snapshotName, "v1.33.2"))}
+	if err := c.Get(context.Background(), key, &job); err != nil {
+		t.Fatalf("getting the snapshot job of %s: %v", node, err)
+	}
+	done := metav1.NewTime(time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC))
+	job.Status.Conditions = []batchv1.JobCondition{{Type: cond, Status: corev1.ConditionTrue}}
+	job.Status.CompletionTime = &done
+	if err := c.Status().Update(context.Background(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if output == "" {
+		return
+	}
+	pod := &corev1.Pod{
+		Name: job.Name + "-pod", Namespace: ExecutorNamespace,
+		Labels: map[string]string{jobNameLabel: job.Name},
+		Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{
+			Name: container,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 1, Message: output, FinishedAt: metav1.Now(),
+			}},
+		}}},
+	}
+	if err := c.Create(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAdapter_SnapshotEtcd_SavesEachMemberAndSaysWhere: every node of the
+// group that runs an etcd pod saves its own member, at once, and the
+// result says where each file is. A node without one has no member to
+// save. Once every Job has finished, asking again gives the same result
+// without saving again.
+func TestAdapter_SnapshotEtcd_SavesEachMemberAndSaysWhere(t *testing.T) {
+	c := newEtcdTestClient("cp-1", "cp-2")
+	a := &Adapter{output: fixedOutput(etcdutlStatus)}
+	uc := snapshotContext(c, "cp-1", "cp-2", "cp-without-etcd")
+
+	done, snapshots, failure, err := a.SnapshotEtcd(context.Background(), uc, snapshotName)
+	if err != nil || done || failure != "" || snapshots != nil {
+		t.Fatalf("want to wait for the snapshots, got done=%v %v %q %v", done, snapshots, failure, err)
+	}
+	var jobs batchv1.JobList
+	if err := c.List(context.Background(), &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 2 {
+		t.Fatalf("want a snapshot job on each node with an etcd pod, got %d", len(jobs.Items))
+	}
+	for _, j := range jobs.Items {
+		if j.Labels[groupUIDLabel] != "group-uid" {
+			t.Errorf("job %s is not labelled with its group, which Abandon finds it by", j.Name)
+		}
+	}
+
+	finishSnapshotJob(t, c, "cp-1", batchv1.JobComplete, "", "")
+	if done, _, _, _ := a.SnapshotEtcd(context.Background(), uc, snapshotName); done {
+		t.Fatal("must wait for every node's snapshot")
+	}
+	finishSnapshotJob(t, c, "cp-2", batchv1.JobComplete, "", "")
+
+	for range 2 {
+		done, snapshots, failure, err = a.SnapshotEtcd(context.Background(), uc, snapshotName)
+		if err != nil || !done || failure != "" {
+			t.Fatalf("want done, got done=%v %q %v", done, failure, err)
+		}
+		finished := metav1.NewTime(time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC))
+		if len(snapshots) != 2 || !snapshots[0].TakenAt.Equal(&finished) {
+			t.Fatalf("snapshots %+v, want two taken when their Jobs finished", snapshots)
+		}
+		want := upgradev1alpha1.EtcdSnapshot{
+			Node: "cp-1", Path: EtcdSnapshotDir + "/up-1234abcd-v1.33.2.db", ToVersion: "v1.33.2",
+			Revision: 4182, SizeBytes: 52428800,
+		}
+		snapshots[0].TakenAt = nil
+		if snapshots[0] != want || snapshots[1].Node != "cp-2" {
+			t.Errorf("snapshots %+v, want first %+v", snapshots, want)
+		}
+	}
+}
+
+// TestAdapter_SnapshotEtcd_SaysWhyANodeCouldNotSave: a node that could not
+// save, or whose snapshot cannot be read back, is named with the reason,
+// including one an init container gave.
+func TestAdapter_SnapshotEtcd_SaysWhyANodeCouldNotSave(t *testing.T) {
+	c := newEtcdTestClient("cp-1", "cp-2")
+	a := &Adapter{output: fixedOutput("Error: snapshot file has no data\n")}
+	uc := snapshotContext(c, "cp-1", "cp-2")
+	if _, _, _, err := a.SnapshotEtcd(context.Background(), uc, snapshotName); err != nil {
+		t.Fatal(err)
+	}
+	finishSnapshotJob(t, c, "cp-1", batchv1.JobFailed, etcdSnapshotRoomContainer,
+		"Removing old etcd snapshot a.db\nNot enough disk space for an etcd snapshot in /snapshots: it needs 50 MiB")
+	finishSnapshotJob(t, c, "cp-2", batchv1.JobComplete, "", "")
+
+	done, snapshots, failure, err := a.SnapshotEtcd(context.Background(), uc, snapshotName)
+	if err != nil || !done || snapshots != nil {
+		t.Fatalf("want a verdict with no snapshots, got done=%v %v %v", done, snapshots, err)
+	}
+	for _, want := range []string{
+		"node cp-1: Not enough disk space for an etcd snapshot",
+		`node cp-2: could not read the snapshot's status from "Error: snapshot file has no data"`,
+	} {
+		if !strings.Contains(failure, want) {
+			t.Errorf("failure %q does not say %q", failure, want)
+		}
+	}
+}
+
+// TestAdapter_SnapshotEtcd_NothingToSave: only a control-plane group saves
+// etcd, and one whose nodes run no etcd pod uses an etcd the operator does
+// not upgrade.
+func TestAdapter_SnapshotEtcd_NothingToSave(t *testing.T) {
+	c := newEtcdTestClient("cp-1")
+	a := &Adapter{output: fixedOutput(etcdutlStatus)}
+	workers := snapshotContext(c, "cp-1")
+	workers.Group.Spec.Role = upgradev1alpha1.RoleWorker
+	external := snapshotContext(newAdapterTestClient(), "cp-1")
+
+	for name, uc := range map[string]provider.UpgradeContext{"workers": workers, "external etcd": external} {
+		done, snapshots, failure, err := a.SnapshotEtcd(context.Background(), uc, snapshotName)
+		if err != nil || !done || failure != "" || snapshots != nil {
+			t.Errorf("%s: want done with nothing saved, got done=%v %v %q %v", name, done, snapshots, failure, err)
+		}
+		var jobs batchv1.JobList
+		if err := uc.Client.List(context.Background(), &jobs); err != nil || len(jobs.Items) != 0 {
+			t.Errorf("%s: created %d jobs (%v)", name, len(jobs.Items), err)
+		}
+	}
+
+	if _, _, failure, _ := a.SnapshotEtcd(context.Background(), snapshotContext(c, "cp-1"), "../../etc/x"); failure == "" {
+		t.Error("a name that is not one plain file name must be refused")
+	}
+}
+
+// TestEtcdSnapshotRoomScript runs the room check against a directory of
+// snapshots: it removes unfinished ones and all but the newest two of
+// other upgrades, keeps every one of this upgrade, and fails, saying why,
+// when the snapshot would leave too little free.
+func TestEtcdSnapshotRoomScript(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	run := func(t *testing.T, dir, db string, env ...string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), sh, "-c", etcdSnapshotRoomScript, "room")
+		cmd.Env = append(os.Environ(), append([]string{
+			"SNAPSHOT_DIR=" + dir, "UPGRADE_PREFIX=up-1234abcd-", "ETCD_DB=" + db, "KEEP_OTHERS=2",
+		}, env...)...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	setup := func(t *testing.T) (dir, db string) {
+		dir = t.TempDir()
+		db = filepath.Join(t.TempDir(), "db")
+		if err := os.WriteFile(db, make([]byte, 4096), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		files := []string{
+			"up-1234abcd-v1.32.9.db", // this upgrade's first hop, the oldest
+			"old-1-v1.30.1.db", "old-2-v1.30.2.db", "old-3-v1.31.1.db", "old-4-v1.31.2.db",
+			"cut-v1.31.3.db.part", "notes.txt",
+		}
+		for i, f := range files {
+			p := filepath.Join(dir, f)
+			if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().Add(time.Duration(i-len(files)) * time.Hour)
+			if err := os.Chtimes(p, at, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir, db
+	}
+
+	t.Run("makes room", func(t *testing.T) {
+		dir, db := setup(t)
+		out, err := run(t, dir, db, "MIN_FREE_KIB=0", "MIN_FREE_PERCENT=0")
+		if err != nil {
+			t.Fatalf("room check failed: %v\n%s", err, out)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		left := make([]string, 0, len(entries))
+		for _, e := range entries {
+			left = append(left, e.Name())
+		}
+		want := []string{"notes.txt", "old-3-v1.31.1.db", "old-4-v1.31.2.db", "up-1234abcd-v1.32.9.db"}
+		if !slices.Equal(left, want) {
+			t.Errorf("left %v, want %v\n%s", left, want, out)
+		}
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+			t.Errorf("the snapshot directory must be readable by root only, got %v (%v)", info.Mode(), err)
+		}
+	})
+
+	t.Run("refuses a snapshot that would fill the disk", func(t *testing.T) {
+		dir, db := setup(t)
+		// A database larger than any disk this runs on, without writing it.
+		if err := os.Truncate(db, 1<<50); err != nil {
+			t.Skipf("cannot make a sparse file here: %v", err)
+		}
+		out, err := run(t, dir, db, "MIN_FREE_KIB=0", "MIN_FREE_PERCENT=0")
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if err == nil || !strings.HasPrefix(lines[len(lines)-1], "Not enough disk space for an etcd snapshot in "+dir+
+			": it needs 1073741824 MiB") {
+			t.Errorf("want a refusal on the last line, got %v\n%s", err, out)
+		}
+	})
+
+	t.Run("keeps a share of the disk free", func(t *testing.T) {
+		dir, db := setup(t)
+		out, err := run(t, dir, db, "MIN_FREE_KIB=0", "MIN_FREE_PERCENT=100")
+		if err == nil || !strings.Contains(out, "MiB must stay free") {
+			t.Errorf("want a refusal, got %v\n%s", err, out)
+		}
+	})
+}

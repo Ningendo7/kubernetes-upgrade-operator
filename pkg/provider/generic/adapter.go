@@ -69,8 +69,8 @@ func (a *Adapter) Verify(ctx context.Context, uc provider.UpgradeContext) (bool,
 }
 
 // The kubeadm executor needs everything the kubeadm adapter does around
-// it, not only the batch steps: the preflight before any node changes, the
-// staged control plane (see kubeadm.Adapter.StagesControlPlane), and
+// it, not only the batch steps: the preflight and etcd snapshot before any
+// node changes, the staged control plane (see kubeadm.Adapter.StagesControlPlane), and
 // stopping executor Jobs when the group is deleted. Without them a kubeadm
 // cluster whose nodes carry a providerID (any cloud controller manager
 // sets one) would be upgraded unchecked, one control-plane node at a time
@@ -79,6 +79,12 @@ func (a *Adapter) Verify(ctx context.Context, uc provider.UpgradeContext) (bool,
 // Preflight runs kubeadm's preflight.
 func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
 	return a.inPlace.Preflight(ctx, uc)
+}
+
+// SnapshotEtcd saves kubeadm's etcd before the control plane changes.
+func (a *Adapter) SnapshotEtcd(ctx context.Context, uc provider.UpgradeContext, name string) (
+	bool, []upgradev1alpha1.EtcdSnapshot, string, error) {
+	return a.inPlace.SnapshotEtcd(ctx, uc, name)
 }
 
 // StagesControlPlane is true as for kubeadm.

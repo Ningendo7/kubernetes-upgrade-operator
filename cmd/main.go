@@ -284,6 +284,7 @@ func main() {
 		OperatorNamespace: operatorNamespace,
 		Adapters:          provider.DefaultRegistry,
 		APIReader:         mgr.GetAPIReader(),
+		RestConfig:        mgr.GetConfig(),
 		Recorder:          mgr.GetEventRecorder("kubernetesupgrade-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "kubernetesupgrade")

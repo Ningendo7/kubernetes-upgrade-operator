@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -600,6 +601,31 @@ spec: {targetVersion: %q}
 			_, err = kubectl("-n", namespace, "delete", "pod", "-l", "control-plane=controller-manager", "--wait=false")
 			Expect(err).NotTo(HaveOccurred())
 
+			By("checking etcd was saved on every control-plane node before the control plane changed")
+			Expect(upgradeField(Default, upgradeName, `{.status.conditions[?(@.type=="EtcdSnapshot")].reason}`)).
+				To(Equal("Taken"), upgradeField(Default, upgradeName, `{.status.conditions[?(@.type=="EtcdSnapshot")].message}`))
+			cpNames, err := kubectl("get", "nodes", "-l", "node-role.kubernetes.io/control-plane",
+				"-o", "jsonpath={.items[*].metadata.name}")
+			Expect(err).NotTo(HaveOccurred())
+			saved := utils.GetNonEmptyLines(upgradeField(Default, upgradeName,
+				`{range .status.etcdSnapshots[*]}{.node} {.path} {.sizeBytes}{"\n"}{end}`))
+			Expect(saved).To(HaveLen(len(strings.Fields(cpNames))), "one snapshot per control-plane node")
+			for _, line := range saved {
+				fields := strings.Fields(line)
+				Expect(fields).To(HaveLen(3), line)
+				Expect(strings.Fields(cpNames)).To(ContainElement(fields[0]))
+				Expect(fields[1]).To(HaveSuffix("-" + target + ".db"))
+				// Kind's nodes are containers named after them.
+				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", fields[0],
+					"stat", "-c", "%a %U %s", fields[1], path.Dir(fields[1])).CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+				modes := utils.GetNonEmptyLines(string(out))
+				Expect(modes).To(HaveLen(2), string(out))
+				Expect(modes[0]).To(HavePrefix("600 root "), "the snapshot must be readable by root only")
+				Expect(strings.Fields(modes[0])[2]).NotTo(Equal("0"))
+				Expect(modes[1]).To(HavePrefix("700 root "), "the snapshot directory must be open to root only")
+			}
+
 			// The worker drains only after the whole control plane is
 			// upgraded, which on three nodes takes about 15 minutes on a
 			// fast machine.
@@ -678,7 +704,8 @@ spec: {targetVersion: %q}
 			events, err := kubectl("get", "events",
 				"--field-selector=involvedObject.name="+upgradeName, "-o", "jsonpath={.items[*].reason}")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(strings.Fields(events)).To(ContainElements("PreflightPassed", "DrainBlocked", "UpgradeCompleted"))
+			Expect(strings.Fields(events)).To(ContainElements("PreflightPassed", "EtcdSnapshotTaken", "DrainBlocked",
+				"UpgradeCompleted"))
 
 			By("checking the workload came back")
 			_, err = kubectl("-n", workloadNS, "rollout", "status", "deployment/web", "--timeout=3m")
@@ -774,6 +801,15 @@ func upgradeField(g Gomega, name, path string) string {
 type controlPlaneWatch struct {
 	violations         []string
 	sawComponentsAhead bool
+}
+
+// containerTool runs the containers Kind's nodes are, as the Makefile's
+// CONTAINER_TOOL does.
+func containerTool() string {
+	if tool := os.Getenv("CONTAINER_TOOL"); tool != "" {
+		return tool
+	}
+	return "docker"
 }
 
 // watchControlPlane samples the control-plane nodes every two seconds until

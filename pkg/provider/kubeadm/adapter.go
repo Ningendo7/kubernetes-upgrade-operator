@@ -55,6 +55,9 @@ type Adapter struct {
 	seen k8sutil.Sightings
 	// clock is time.Now unless a test sets it.
 	clock func() time.Time
+	// output reads what a finished Job printed. JobOutputVia unless a
+	// test sets it.
+	output JobOutput
 }
 
 func (a *Adapter) now() time.Time {
@@ -447,9 +450,10 @@ func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error
 	}
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
-		// Preflight and etcd health check Jobs change nothing on their
-		// node, so stopping one halfway is safe. Left running, it keeps
-		// downloading and checking for an upgrade that no longer exists.
+		// Preflight, etcd health check and etcd snapshot Jobs change
+		// nothing that stopping one halfway would break (see
+		// readOnlyJob). Left running, one keeps working for an upgrade
+		// that no longer exists.
 		if !readOnlyJob(job) && jobConditionState(job) == jobRunning {
 			var node corev1.Node
 			err := uc.Client.Get(ctx, client.ObjectKey{Name: jobNode(job)}, &node)
@@ -497,12 +501,14 @@ func foreignUpgradeRunning(ctx context.Context, uc provider.UpgradeContext) (job
 	return "", "", nil
 }
 
-// readOnlyJob reports whether job is a preflight or etcd health check Job,
-// told apart by its container: their names are hashes, and their labels
-// hold only a shortened form of a long node name.
+// readOnlyJob reports whether job is a preflight, etcd health check or
+// etcd snapshot Job, told apart by its container: their names are hashes,
+// and their labels hold only a shortened form of a long node name. None
+// changes the node's Kubernetes: a snapshot cut off halfway leaves only an
+// unfinished file, which the next snapshot on the node removes.
 func readOnlyJob(job *batchv1.Job) bool {
 	return slices.ContainsFunc(job.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
-		return c.Name == preflightContainer || c.Name == etcdctlCheckContainer
+		return c.Name == preflightContainer || c.Name == etcdctlCheckContainer || c.Name == etcdSnapshotVerifyContainer
 	})
 }
 
@@ -831,7 +837,9 @@ func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) st
 	var latest *corev1.ContainerStateTerminated
 	waiting := ""
 	for i := range pods.Items {
-		for _, cs := range pods.Items[i].Status.ContainerStatuses {
+		statuses := append(slices.Clone(pods.Items[i].Status.InitContainerStatuses),
+			pods.Items[i].Status.ContainerStatuses...)
+		for _, cs := range statuses {
 			if w := cs.State.Waiting; w != nil && w.Reason != "" && w.Reason != "ContainerCreating" {
 				waiting = strings.TrimSuffix(w.Reason+": "+w.Message, ": ")
 			}

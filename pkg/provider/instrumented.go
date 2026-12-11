@@ -81,6 +81,19 @@ func (i *instrumentedAdapter) Preflight(ctx context.Context, uc UpgradeContext) 
 	return done, failure, err
 }
 
+// SnapshotEtcd passes the optional EtcdSnapshotter capability through and
+// records it like Preflight.
+func (i *instrumentedAdapter) SnapshotEtcd(ctx context.Context, uc UpgradeContext, name string) (
+	bool, []upgradev1alpha1.EtcdSnapshot, string, error) {
+	if _, ok := i.inner.(EtcdSnapshotter); !ok {
+		return true, nil, "", nil
+	}
+	start := time.Now()
+	done, snapshots, failure, err := SnapshotEtcd(ctx, i.inner, uc, name)
+	i.record("SnapshotEtcd", classifyReady(done && failure == "", err), start)
+	return done, snapshots, failure, err
+}
+
 func (i *instrumentedAdapter) record(operation, outcome string, start time.Time) {
 	obs.AdapterOperationDuration.WithLabelValues(i.provider, operation).Observe(time.Since(start).Seconds())
 	obs.AdapterOperationTotal.WithLabelValues(i.provider, operation, outcome).Inc()

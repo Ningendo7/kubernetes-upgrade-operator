@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -568,6 +569,195 @@ func TestPrechecks_RecordsPreflightAndPhaseEvents(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("events =\n  %q\nwant\n  %q", got, want)
+	}
+}
+
+// snapshottingAdapter is a preflightingAdapter, passing preflight, whose
+// etcd snapshot answers are set by the test.
+type snapshottingAdapter struct {
+	preflightingAdapter
+	snapDone  bool
+	snapshots []upgradev1alpha1.EtcdSnapshot
+	failure   string
+	names     []string
+	asked     []provider.UpgradeContext
+}
+
+func (s *snapshottingAdapter) SnapshotEtcd(_ context.Context, uc provider.UpgradeContext, name string) (
+	bool, []upgradev1alpha1.EtcdSnapshot, string, error) {
+	s.asked = append(s.asked, uc)
+	s.names = append(s.names, name)
+	return s.snapDone, s.snapshots, s.failure, nil
+}
+
+func newSnapshotTestReconciler(t *testing.T, adapter *snapshottingAdapter) *KubernetesUpgradeReconciler {
+	t.Helper()
+	adapter.done = true
+	r, _ := newPreflightTestReconciler(t, &adapter.preflightingAdapter)
+	adapters := provider.NewRegistry()
+	adapters.Register(adapter)
+	r.Adapters = adapters
+	r.RestConfig = &rest.Config{Host: "https://control-plane.example:6443"}
+	return r
+}
+
+// TestPrechecks_SavesEtcdBeforeTheControlPlane: once preflight has passed,
+// the hop waits for etcd to be saved from the control-plane group, then
+// records where each snapshot is and says so in an event.
+func TestPrechecks_SavesEtcdBeforeTheControlPlane(t *testing.T) {
+	adapter := &snapshottingAdapter{}
+	r := newSnapshotTestReconciler(t, adapter)
+	recorder := events.NewFakeRecorder(10)
+	r.Recorder = recorder
+
+	var ku *upgradev1alpha1.KubernetesUpgrade
+	for range 3 {
+		ku = reconcilePrechecksOnce(t, r)
+	}
+	cond := meta.FindStatusCondition(ku.Status.Conditions, etcdSnapshotConditionType)
+	if ku.Status.Phase != upgradev1alpha1.PhasePrechecks || cond == nil || cond.Status != metav1.ConditionUnknown {
+		t.Fatalf("phase %s condition %+v, want Prechecks while the snapshot runs", ku.Status.Phase, cond)
+	}
+	for i, uc := range adapter.asked {
+		if uc.Group == nil || uc.Group.Name != "up-control-plane" || uc.TargetVersion != "v1.31.14" ||
+			uc.RestConfig != r.RestConfig || adapter.names[i] != etcdSnapshotName(ku) {
+			t.Fatalf("asked %+v with name %q, want the control-plane group, its target, the REST config and %q",
+				uc, adapter.names[i], etcdSnapshotName(ku))
+		}
+	}
+
+	taken := metav1.NewTime(time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC))
+	adapter.snapDone = true
+	adapter.snapshots = []upgradev1alpha1.EtcdSnapshot{{
+		Node: "cp-1", Path: "/var/lib/kubernetes-upgrade-operator/etcd-snapshots/up-v1.31.14.db",
+		ToVersion: "v1.31.14", Revision: 42, SizeBytes: 1 << 20, TakenAt: &taken,
+	}}
+	// Through the pass tracking Reconcile sets up, which records events.
+	if _, err := r.reconcilePrechecks(withPassStatus(context.Background(), *ku.Status.DeepCopy()), ku); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(context.Background(), client.ObjectKey{Name: "up"}, ku); err != nil {
+		t.Fatal(err)
+	}
+	if ku.Status.Phase != upgradev1alpha1.PhaseControlPlaneUpgrade {
+		t.Fatalf("phase %s, want ControlPlaneUpgrade once etcd is saved", ku.Status.Phase)
+	}
+	if len(ku.Status.EtcdSnapshots) != 1 || ku.Status.EtcdSnapshots[0].Node != "cp-1" ||
+		!ku.Status.EtcdSnapshots[0].TakenAt.Equal(&taken) {
+		t.Errorf("status.etcdSnapshots = %+v", ku.Status.EtcdSnapshots)
+	}
+	cond = meta.FindStatusCondition(ku.Status.Conditions, etcdSnapshotConditionType)
+	want := "Saved etcd to cp-1:/var/lib/kubernetes-upgrade-operator/etcd-snapshots/up-v1.31.14.db"
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Message != want {
+		t.Errorf("condition %+v, want True saying %q", cond, want)
+	}
+	if got := drainEvents(recorder); !slices.Contains(got, "Normal EtcdSnapshotTaken "+want+", before v1.31.14") {
+		t.Errorf("events %q do not say where etcd was saved", got)
+	}
+}
+
+// TestPrechecks_EtcdSnapshotFailureFailsTheUpgradeBeforeAnyNode: a node
+// that cannot save etcd stops the upgrade with its reason and how to go
+// on, and the control-plane group stays held.
+func TestPrechecks_EtcdSnapshotFailureFailsTheUpgradeBeforeAnyNode(t *testing.T) {
+	adapter := &snapshottingAdapter{snapDone: true, failure: "node cp-1: Not enough disk space for an etcd snapshot"}
+	r := newSnapshotTestReconciler(t, adapter)
+
+	var ku *upgradev1alpha1.KubernetesUpgrade
+	for range 2 {
+		ku = reconcilePrechecksOnce(t, r)
+	}
+	if ku.Status.Phase != upgradev1alpha1.PhaseFailed || !strings.Contains(ku.Status.Message, adapter.failure) ||
+		!strings.Contains(ku.Status.Message, "skipEtcdSnapshot") {
+		t.Fatalf("phase %s message %q, want Failed with the reason and the way past it", ku.Status.Phase, ku.Status.Message)
+	}
+	if len(ku.Status.EtcdSnapshots) != 0 {
+		t.Errorf("recorded snapshots that failed: %+v", ku.Status.EtcdSnapshots)
+	}
+	var child upgradev1alpha1.NodeGroupUpgrade
+	if err := r.Get(context.Background(), client.ObjectKey{Name: "up-control-plane"}, &child); err != nil {
+		t.Fatal(err)
+	}
+	if !child.Spec.Hold {
+		t.Error("expected the control-plane group to stay held")
+	}
+}
+
+// TestPrechecks_EtcdSnapshotTimesOut: snapshots that never finish fail the
+// upgrade, measured by this process's own clock.
+func TestPrechecks_EtcdSnapshotTimesOut(t *testing.T) {
+	adapter := &snapshottingAdapter{}
+	r := newSnapshotTestReconciler(t, adapter)
+	for range 3 {
+		reconcilePrechecksOnce(t, r)
+	}
+	advanceKUClock(r, etcdSnapshotTimeout+time.Minute)
+	ku := reconcilePrechecksOnce(t, r)
+	if ku.Status.Phase != upgradev1alpha1.PhaseFailed || !strings.Contains(ku.Status.Message, "did not finish") {
+		t.Errorf("phase %s message %q, want Failed for snapshots that never finished", ku.Status.Phase, ku.Status.Message)
+	}
+}
+
+// TestPrechecks_EtcdSnapshotNotTaken: no snapshot is taken when the spec
+// turns it off, when the hop has no control-plane node left to upgrade, or
+// when the control plane runs no etcd of its own; the condition says which,
+// and the upgrade goes on.
+func TestPrechecks_EtcdSnapshotNotTaken(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		setup        func(t *testing.T, r *KubernetesUpgradeReconciler, a *snapshottingAdapter)
+		asked        bool
+	}{
+		{name: "turned off", reason: "Skipped", setup: func(t *testing.T, r *KubernetesUpgradeReconciler, _ *snapshottingAdapter) {
+			var ku upgradev1alpha1.KubernetesUpgrade
+			if err := r.Get(context.Background(), client.ObjectKey{Name: "up"}, &ku); err != nil {
+				t.Fatal(err)
+			}
+			ku.Spec.Safety = &upgradev1alpha1.SafetyPolicy{SkipEtcdSnapshot: true}
+			if err := r.Update(context.Background(), &ku); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "control plane already upgraded", reason: "NothingToUpgrade",
+			setup: func(t *testing.T, r *KubernetesUpgradeReconciler, _ *snapshottingAdapter) {
+				setKubeletVersion(t, r.Client, "cp-1", "v1.31.14")
+			}},
+		{name: "external etcd", reason: "NothingToSave", asked: true,
+			setup: func(_ *testing.T, _ *KubernetesUpgradeReconciler, a *snapshottingAdapter) { a.snapDone = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adapter := &snapshottingAdapter{}
+			r := newSnapshotTestReconciler(t, adapter)
+			tc.setup(t, r, adapter)
+			var ku *upgradev1alpha1.KubernetesUpgrade
+			for range 2 {
+				ku = reconcilePrechecksOnce(t, r)
+			}
+			cond := meta.FindStatusCondition(ku.Status.Conditions, etcdSnapshotConditionType)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != tc.reason {
+				t.Errorf("condition %+v, want False with reason %s", cond, tc.reason)
+			}
+			if (len(adapter.asked) > 0) != tc.asked {
+				t.Errorf("adapter asked %d times", len(adapter.asked))
+			}
+			if ku.Status.Phase != upgradev1alpha1.PhaseControlPlaneUpgrade {
+				t.Errorf("phase %s, want the upgrade to go on", ku.Status.Phase)
+			}
+		})
+	}
+}
+
+// TestEtcdSnapshotName: one upgrade's snapshots share a name on every hop,
+// which differs from that of an upgrade of the same name created again,
+// and fits in a file name.
+func TestEtcdSnapshotName(t *testing.T) {
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "nightly", UID: "0f3a9c12-5b7e-4d21-9e4f-a1b2c3d4e5f6"}
+	if got := etcdSnapshotName(ku); got != "nightly-0f3a9c12" {
+		t.Errorf("name %q", got)
+	}
+	ku.Name = strings.Repeat("a", 253)
+	if got := etcdSnapshotName(ku); len(got) > 120 {
+		t.Errorf("name of %d characters is too long for a file name with a version after it", len(got))
 	}
 }
 

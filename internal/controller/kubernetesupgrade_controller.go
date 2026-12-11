@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,6 +63,9 @@ type KubernetesUpgradeReconciler struct {
 
 	// APIReader is passed to adapters as provider.UpgradeContext.APIReader.
 	APIReader client.Reader
+
+	// RestConfig is passed to adapters as provider.UpgradeContext.RestConfig.
+	RestConfig *rest.Config
 
 	// Recorder records the upgrade's progress as Events. Tests may leave
 	// it unset.
@@ -235,6 +239,10 @@ func (r *KubernetesUpgradeReconciler) recordTransitions(
 		cond := meta.FindStatusCondition(ku.Status.Conditions, preflightConditionType)
 		r.event(ku, corev1.EventTypeNormal, "PreflightPassed", "Preflight",
 			"%s, for %s", cond.Message, target)
+	}
+	if becameTrue(ku.Status.Conditions, previous.Conditions, etcdSnapshotConditionType) {
+		cond := meta.FindStatusCondition(ku.Status.Conditions, etcdSnapshotConditionType)
+		r.event(ku, corev1.EventTypeNormal, "EtcdSnapshotTaken", "EtcdSnapshot", "%s, before %s", cond.Message, target)
 	}
 	if ku.Status.Phase == previous.Phase {
 		return
