@@ -863,10 +863,17 @@ func jobResult(nodeName string, job *batchv1.Job) provider.NodeResult {
 				Phase:    provider.NodePhaseUpgraded,
 			}
 		case batchv1.JobFailed:
+			msg := cond.Message
+			// The only pod failure policy on an upgrade Job is for
+			// kubeadmRolledBackExit; the Job controller's own message
+			// names just the exit code and rule.
+			if cond.Reason == batchv1.JobReasonPodFailurePolicy {
+				msg = "kubeadm put back the static Pod manifests it had replaced, so the Job was not retried"
+			}
 			return provider.NodeResult{
 				NodeName: nodeName,
 				Phase:    provider.NodePhaseFailed,
-				Error:    fmt.Errorf("upgrade job for node %q failed: %s", nodeName, cond.Message),
+				Error:    fmt.Errorf("upgrade job for node %q failed: %s", nodeName, msg),
 			}
 		default:
 			// Suspended, FailureTarget and SuccessCriteriaMet come before the

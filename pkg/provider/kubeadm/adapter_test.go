@@ -436,6 +436,57 @@ func TestAdapter_PollBatch_ReportsWhyTheJobFailed(t *testing.T) {
 	}
 }
 
+// TestAdapter_PollBatch_ReportsARolledBackKubeadm: a Job failed by its pod
+// failure policy is one whose kubeadm rolled back, and the failure says so
+// and why, not which rule of the policy matched.
+func TestAdapter_PollBatch_ReportsARolledBackKubeadm(t *testing.T) {
+	name := jobNameFor("cp1", "v1.35.11", upgradev1alpha1.StageControlPlaneComponents)
+	job := &batchv1.Job{
+		Name: name, Namespace: ExecutorNamespace,
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
+			Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonPodFailurePolicy,
+			Message: "Container kubeadm-upgrade for pod kube-system/" + name + "-abcde failed with exit code 112 " +
+				"matching FailJob rule at index 0",
+		}}},
+	}
+	pod := &corev1.Pod{
+		Name: name + "-abcde", Namespace: ExecutorNamespace, Labels: map[string]string{"job-name": name},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: upgradeContainer,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: kubeadmRolledBackExit,
+				Message: "error: error execution phase control-plane: couldn't complete the static pod upgrade\n" +
+					"To see the stack trace of this error execute with --v=5 or higher\n" +
+					"kubeadm restored the static Pod manifests it had replaced; not retrying\n" +
+					"kube-apiserver did not start: Error: unknown flag: --bogus\n",
+			}},
+		}}},
+	}
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{Stage: upgradev1alpha1.StageControlPlaneComponents},
+	}
+	uc := provider.UpgradeContext{Client: newAdapterTestClient(job, pod), TargetVersion: "v1.35.11", Group: group}
+
+	results, err := (&Adapter{}).PollBatch(context.Background(), uc, []corev1.Node{{Name: "cp1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || results[0].Phase != provider.NodePhaseFailed || results[0].Error == nil {
+		t.Fatalf("got %+v, want one failed result", results)
+	}
+	msg := results[0].Error.Error()
+	for _, want := range []string{
+		"put back the static Pod manifests", "kube-apiserver did not start: Error: unknown flag: --bogus",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("failure %q does not contain %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "FailJob rule") {
+		t.Errorf("failure %q names the policy rule rather than what happened", msg)
+	}
+}
+
 // workerGroup is a worker group with the given UID, so its Jobs are
 // labelled as its own.
 func workerGroup(uid string) *upgradev1alpha1.NodeGroupUpgrade {

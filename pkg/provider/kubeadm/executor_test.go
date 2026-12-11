@@ -18,6 +18,7 @@ package kubeadm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -350,6 +351,41 @@ func TestBuildPreflightJob(t *testing.T) {
 		if jobNameFor("cp-1", "v1.30.0", stage) == job.Name {
 			t.Errorf("expected preflight and upgrade Jobs never to share a name (stage %q)", stage)
 		}
+	}
+}
+
+// TestExecutorJobs_RolledBackKubeadmIsNotRetried: a retry of a kubeadm run
+// that rolled back would take the node's control plane down again for as
+// long as kubeadm waits, so only the upgrade Job fails at once on the exit
+// code that marks it, and keeps its retries for everything else. A
+// preflight Job changes nothing, so it has no such rule.
+func TestExecutorJobs_RolledBackKubeadmIsNotRetried(t *testing.T) {
+	job := buildUpgradeJob("cp-1", "v1.30.0", upgradev1alpha1.StageControlPlaneComponents,
+		stepsFor(upgradev1alpha1.StageControlPlaneComponents, true), pinnedChecksums{})
+	if *job.Spec.BackoffLimit != 2 {
+		t.Errorf("backoffLimit = %d, want 2 for a pod lost with its node", *job.Spec.BackoffLimit)
+	}
+	policy := job.Spec.PodFailurePolicy
+	if policy == nil || len(policy.Rules) != 1 {
+		t.Fatalf("expected one pod failure policy rule, got %+v", policy)
+	}
+	rule := policy.Rules[0]
+	if rule.Action != batchv1.PodFailurePolicyActionFailJob || rule.OnExitCodes == nil ||
+		rule.OnExitCodes.ContainerName == nil || *rule.OnExitCodes.ContainerName != upgradeContainer ||
+		rule.OnExitCodes.Operator != batchv1.PodFailurePolicyOnExitCodesOpIn ||
+		!slices.Equal(rule.OnExitCodes.Values, []int32{kubeadmRolledBackExit}) {
+		t.Errorf("expected FailJob on exit code %d of %s, got %+v", kubeadmRolledBackExit, upgradeContainer, rule)
+	}
+	container := job.Spec.Template.Spec.Containers[0]
+	if container.Name != upgradeContainer {
+		t.Errorf("container is %q, but the rule names %q", container.Name, upgradeContainer)
+	}
+	if got := envValue(container, kubeadmRolledBackExitEnv); got != strconv.Itoa(int(kubeadmRolledBackExit)) {
+		t.Errorf("%s = %q, want %d", kubeadmRolledBackExitEnv, got, kubeadmRolledBackExit)
+	}
+
+	if p := buildPreflightJob("cp-1", "v1.30.0", "apply", "").Spec.PodFailurePolicy; p != nil {
+		t.Errorf("expected no pod failure policy on a preflight Job, got %+v", p)
 	}
 }
 
@@ -770,6 +806,110 @@ func TestExecutorDpkgInstall_WaitsForTheLock(t *testing.T) {
 			}
 			if !tc.wantOK && !strings.Contains(string(out), tc.message) {
 				t.Errorf("the failure does not carry the message from dpkg; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestExecutorRunKubeadm runs run_kubeadm as upgrade.sh defines it, against
+// a stand-in kubeadm and crictl. A kubeadm run that failed after replacing a
+// static Pod manifest has rolled back, and must end with the exit code the
+// upgrade Job fails at once on, and with a last line naming why the new
+// component did not start. Any other result is kubeadm's own.
+func TestExecutorRunKubeadm(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	start := strings.Index(script, "\nrun_kubeadm() {\n")
+	end := strings.Index(script[max(start, 0):], "\n}\n")
+	if start < 0 || end < 0 {
+		t.Fatal("upgrade.sh defines no run_kubeadm()")
+	}
+	def := script[start : start+end+3]
+	for _, call := range []string{
+		`run_kubeadm "${KUBEADM_BIN}" upgrade apply`, `run_kubeadm "${KUBEADM_BIN}" upgrade node`,
+	} {
+		if !strings.Contains(script, call) {
+			t.Errorf("upgrade.sh does not run kubeadm through run_kubeadm(): no %s", call)
+		}
+	}
+
+	const rolledBackError = "error: error execution phase control-plane: couldn't complete the static pod upgrade: " +
+		"couldn't upgrade control plane. kubeadm has tried to recover everything into the earlier state. " +
+		"Errors faced: static Pod hash for component kube-apiserver on Node cp1 did not change after 5m0s: " +
+		"context deadline exceeded"
+	rolledBack := strings.Join([]string{
+		`[upgrade/staticpods] Preparing for "etcd" upgrade`,
+		`[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/etcd.yaml" and backing up old ` +
+			`manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-2026-12-11-05-42-51/etcd.yaml"`,
+		`[upgrade/staticpods] Component "etcd" upgraded successfully!`,
+		`[upgrade/staticpods] Preparing for "kube-apiserver" upgrade`,
+		`[upgrade/staticpods] Moving new manifest to "/etc/kubernetes/manifests/kube-apiserver.yaml" and backing ` +
+			`up old manifest to "/etc/kubernetes/tmp/kubeadm-backup-manifests-2026-12-11-05-42-51/kube-apiserver.yaml"`,
+		`[upgrade/staticpods] This can take up to 5m0s`,
+		rolledBackError,
+		`To see the stack trace of this error execute with --v=5 or higher`,
+	}, "\n")
+	const apiserverLog = "Error: unknown flag: --kuo-unknown-flag\nUsage:\n  kube-apiserver [flags]\n"
+
+	cases := []struct {
+		name       string
+		output     string
+		code       int
+		crictlLogs string // empty: crictl finds no exited container
+		wantCode   int
+		wantLine   string // what explainingLine picks from the whole output
+	}{
+		{"succeeds", "[upgrade] SUCCESS! A control plane node of your cluster was upgraded", 0, "", 0, ""},
+		{"fails before replacing anything",
+			"[preflight] Running pre-flight checks.\nerror: error execution phase preflight: preflight checks failed",
+			1, "", 1, "error: error execution phase preflight: preflight checks failed"},
+		{"rolled back, the component's error found", rolledBack, 1, apiserverLog,
+			int(kubeadmRolledBackExit), "kube-apiserver did not start: Error: unknown flag: --kuo-unknown-flag"},
+		{"rolled back, no component error found", rolledBack, 1, "",
+			int(kubeadmRolledBackExit), rolledBackError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("kubeadm.out", tc.output+"\n")
+			write("kubeadm", fmt.Sprintf("#!/bin/sh\ncat %q\nexit %d\n", filepath.Join(dir, "kubeadm.out"), tc.code))
+			crictl := "#!/bin/sh\nexit 1\n"
+			if tc.crictlLogs != "" {
+				write("container.log", tc.crictlLogs)
+				crictl = fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n  ps) echo 0123abcd ;;\n  logs) cat %q ;;\nesac\n",
+					filepath.Join(dir, "container.log"))
+			}
+			write("crictl", crictl)
+
+			body := strings.ReplaceAll(def, "/tmp/kuo-kubeadm", filepath.Join(dir, "kuo-kubeadm"))
+			cmd := exec.CommandContext(t.Context(), "sh", "-c",
+				"set -eu\n"+body+"\nrun_kubeadm kubeadm upgrade apply v1.35.0 -y\necho run_kubeadm returned")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":/usr/bin:/bin", kubeadmRolledBackExitEnv+"=112")
+			out, err := cmd.CombinedOutput()
+			code := 0
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				code = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if code != tc.wantCode {
+				t.Errorf("exit code %d, want %d; output:\n%s", code, tc.wantCode, out)
+			}
+			if !strings.Contains(string(out), tc.output) {
+				t.Errorf("the output does not show kubeadm's own; output:\n%s", out)
+			}
+			if returned := strings.Contains(string(out), "run_kubeadm returned"); returned != (tc.wantCode == 0) {
+				t.Errorf("the script went on after run_kubeadm: %v, want %v", returned, tc.wantCode == 0)
+			}
+			// explainingLine cuts a long line short.
+			if got := explainingLine(string(out)); tc.wantLine != "" &&
+				(got == "" || !strings.HasPrefix(tc.wantLine, strings.TrimSuffix(got, "..."))) {
+				t.Errorf("explaining line is\n%s\nwant\n%s", got, tc.wantLine)
 			}
 		})
 	}

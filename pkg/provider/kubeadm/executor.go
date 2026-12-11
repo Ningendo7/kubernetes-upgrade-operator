@@ -21,6 +21,7 @@ import (
 	"hash/fnv"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -216,6 +217,8 @@ const (
 	// the Jobs that only check a node and change nothing on it.
 	preflightContainer    = "kubeadm-preflight"
 	etcdctlCheckContainer = "etcdctl-check"
+
+	upgradeContainer = "kubeadm-upgrade"
 )
 
 // jobNameFor deterministically names the executor Job for a given node,
@@ -283,6 +286,17 @@ type pinnedChecksums struct {
 // NotReady bound.
 const upgradeJobDeadline = 30 * time.Minute
 
+// kubeadmRolledBackExit is the exit code upgrade.sh uses when kubeadm failed
+// after it began replacing static Pod manifests and put the earlier ones
+// back. Whatever made the new ones fail, usually the cluster configuration,
+// is still there, so a retry would only take the node's control plane down
+// again for as long as kubeadm waits; the upgrade Job fails at once on it.
+// It is outside the range the tools in the script exit with.
+const (
+	kubeadmRolledBackExit    int32 = 112
+	kubeadmRolledBackExitEnv       = "KUBEADM_ROLLED_BACK_EXIT"
+)
+
 // buildUpgradeJob constructs the privileged, node-pinned Job that performs
 // the given in-place upgrade steps on nodeName for one stage.
 func buildUpgradeJob(
@@ -299,12 +313,16 @@ func buildUpgradeJob(
 		name:          jobNameFor(nodeName, targetVersion, stage),
 		nodeName:      nodeName,
 		targetVersion: targetVersion,
-		container:     "kubeadm-upgrade",
-		backoffLimit:  2,
-		deadline:      int64(upgradeJobDeadline / time.Second),
+		container:     upgradeContainer,
+		// The retries are for a pod lost with its node, or a failure
+		// before kubeadm changed anything; see kubeadmRolledBackExit.
+		backoffLimit:       2,
+		failJobOnExitCodes: []int32{kubeadmRolledBackExit},
+		deadline:           int64(upgradeJobDeadline / time.Second),
 		env: append([]corev1.EnvVar{
 			{Name: "TARGET_VERSION", Value: targetVersion},
 			{Name: "UPGRADE_MODE", Value: upgradeMode},
+			{Name: kubeadmRolledBackExitEnv, Value: strconv.Itoa(int(kubeadmRolledBackExit))},
 			{Name: "UPGRADE_KUBELET", Value: boolEnv(steps.kubelet)},
 			{Name: "KUBEADM_SHA256", Value: sums.kubeadm},
 			{Name: "KUBELET_SHA256", Value: sums.kubelet},
@@ -370,7 +388,30 @@ type executorJobSpec struct {
 	command      []string
 	env          []corev1.EnvVar
 	backoffLimit int32
-	deadline     int64
+	// failJobOnExitCodes fails the Job without using up its retries when
+	// the container exits with one of these.
+	failJobOnExitCodes []int32
+	deadline           int64
+}
+
+// failJobOn is the pod failure policy that fails a Job as soon as container
+// exits with one of codes, or none when there are no codes. A pod that
+// fails any other way, including one lost with its node, still counts
+// against the backoff limit as usual.
+func failJobOn(container string, codes []int32) *batchv1.PodFailurePolicy {
+	if len(codes) == 0 {
+		return nil
+	}
+	return &batchv1.PodFailurePolicy{
+		Rules: []batchv1.PodFailurePolicyRule{{
+			Action: batchv1.PodFailurePolicyActionFailJob,
+			OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+				ContainerName: &container,
+				Operator:      batchv1.PodFailurePolicyOnExitCodesOpIn,
+				Values:        codes,
+			},
+		}},
+	}
 }
 
 // newExecutorJob builds a privileged, node-pinned Job that re-enters the
@@ -392,6 +433,7 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 		},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            &backoffLimit,
+			PodFailurePolicy:        failJobOn(spec.container, spec.failJobOnExitCodes),
 			TTLSecondsAfterFinished: &ttl,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{

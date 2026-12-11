@@ -36,6 +36,9 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Comma-separated kubeadm preflight checks the cluster admin chose to
 # ignore on every node (see SetIgnorePreflightErrors); empty ignores none.
 export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
+# The exit code the upgrade Job's podFailurePolicy fails the Job on at once,
+# instead of retrying (see run_kubeadm).
+export KUBEADM_ROLLED_BACK_EXIT="${KUBEADM_ROLLED_BACK_EXIT:?KUBEADM_ROLLED_BACK_EXIT must be set}"
 
 # Everything from here on runs against the HOST's own namespaces - its own
 # filesystem, network, and binaries (curl, apt-get/dnf, kubeadm, systemctl),
@@ -70,6 +73,37 @@ dpkg_install() {
     waited=$((waited + 10))
   done
   cat /tmp/dpkg-install.err >&2
+}
+
+# run_kubeadm runs kubeadm, showing its output as it goes. When kubeadm
+# fails after it began replacing static Pod manifests, it has put the
+# earlier ones back, but what made the new ones fail, usually the
+# cluster configuration, is still there: running it again would take this
+# node control plane down for the same several minutes. Such a failure
+# exits with KUBEADM_ROLLED_BACK_EXIT, on which the Job fails at once. A
+# failure before any manifest was replaced changed nothing, and keeps the
+# Job retries. kubeadm only says which component did not come up, so the
+# last line adds the error that component last logged, which is what an
+# admin needs to fix the configuration.
+run_kubeadm() {
+  rm -f /tmp/kuo-kubeadm.status
+  { "$@" 2>&1 || echo "$?" > /tmp/kuo-kubeadm.status; } | tee /tmp/kuo-kubeadm.log
+  [ -f /tmp/kuo-kubeadm.status ] || return 0
+  if ! grep -q "^\[upgrade/staticpods\] .*backing up" /tmp/kuo-kubeadm.log; then
+    return "$(cat /tmp/kuo-kubeadm.status)"
+  fi
+  echo "kubeadm restored the static Pod manifests it had replaced; not retrying, since the same cause would take this node down again" >&2
+  cause="$(grep "^error: " /tmp/kuo-kubeadm.log | tail -1)"
+  comp="$(sed -n "s/.*static Pod hash for component \([a-z-]*\) on Node.*/\1/p" /tmp/kuo-kubeadm.log | tail -1)"
+  if [ -n "${comp}" ] && command -v crictl >/dev/null 2>&1; then
+    id="$(crictl ps -a --state exited --name "${comp}" -q 2>/dev/null | head -1)"
+    if [ -n "${id}" ]; then
+      words="$(crictl logs --tail 50 "${id}" 2>&1 | grep -E "^(Error: |[EF][0-9]{4} )" | tail -1)"
+      [ -z "${words}" ] || cause="${comp} did not start: ${words}"
+    fi
+  fi
+  echo "${cause}" >&2
+  exit "${KUBEADM_ROLLED_BACK_EXIT}"
 }
 
 case "$(uname -m)" in
@@ -127,9 +161,9 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
     set --
   fi
   if [ "${UPGRADE_MODE}" = "apply" ]; then
-    "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y "$@"
+    run_kubeadm "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y "$@"
   else
-    "${KUBEADM_BIN}" upgrade node "$@"
+    run_kubeadm "${KUBEADM_BIN}" upgrade node "$@"
   fi
 fi
 
