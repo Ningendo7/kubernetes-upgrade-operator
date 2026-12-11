@@ -411,12 +411,25 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 		if err := r.applyChild(ctx, child); err != nil {
 			return changed, "", fmt.Errorf("applying NodeGroupUpgrade for group %q: %w", group.Name, err)
 		}
+		changed = true
+		// A group already discovered had its NodeGroupUpgrade deleted by
+		// hand; it is not a new group.
+		if i := slices.IndexFunc(ku.Status.DiscoveredGroups, func(d upgradev1alpha1.DiscoveredGroupStatus) bool {
+			return d.Name == group.Name
+		}); i >= 0 {
+			log.Info("Recreated NodeGroupUpgrade that was deleted during the upgrade",
+				"name", child.Name, "nodes", group.Nodes, "targetVersion", targetVersion)
+			r.event(ku, corev1.EventTypeWarning, "GroupRecreated", "RefreshMembership",
+				"NodeGroupUpgrade %s of node group %s was deleted during the upgrade and has been recreated",
+				child.Name, group.Name)
+			ku.Status.DiscoveredGroups[i] = discoveredStatus(group, child)
+			continue
+		}
 		log.Info("Created NodeGroupUpgrade for a group that appeared during the upgrade",
 			"name", child.Name, "nodes", group.Nodes, "targetVersion", targetVersion)
 		r.event(ku, corev1.EventTypeNormal, "GroupDiscovered", "RefreshMembership",
 			"Node group %s (%d nodes) appeared during the upgrade and was added to it", group.Name, len(group.Nodes))
 		ku.Status.DiscoveredGroups = append(ku.Status.DiscoveredGroups, discoveredStatus(group, child))
-		changed = true
 	}
 	return changed, "", nil
 }

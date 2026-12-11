@@ -98,6 +98,54 @@ func TestAdapter_Precheck_WorkerGroupSkipsEtcdCheck(t *testing.T) {
 	}
 }
 
+// TestAdapter_Precheck_WaitsForAnUpgradeJobOfADeletedGroup: a group deleted
+// mid-upgrade leaves its upgrade Job running, and the group recreated in
+// its place must not start another node until that Job is done. Its own
+// Jobs, finished ones, read-only checks and Jobs on nodes outside the group
+// do not hold it.
+func TestAdapter_Precheck_WaitsForAnUpgradeJobOfADeletedGroup(t *testing.T) {
+	ctx := context.Background()
+	group := &upgradev1alpha1.NodeGroupUpgrade{
+		UID:  "new",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleWorker, Nodes: []string{"w1", "w2"}},
+	}
+	upgradeJob := func(node, owner string, done bool) *batchv1.Job {
+		j := buildUpgradeJob(node, "v1.32.13", "", stepsFor("", false), pinnedChecksums{})
+		j.Labels[groupUIDLabel] = owner
+		if done {
+			j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		}
+		return j
+	}
+	preflight := buildPreflightJob("w2", "v1.32.13", "node", "")
+	preflight.Labels[groupUIDLabel] = "old"
+
+	for name, tc := range map[string]struct {
+		jobs     []client.Object
+		wantWait bool
+	}{
+		"running for a deleted group":    {jobs: []client.Object{upgradeJob("w2", "old", false)}, wantWait: true},
+		"running for this group":         {jobs: []client.Object{upgradeJob("w2", "new", false)}},
+		"finished for a deleted group":   {jobs: []client.Object{upgradeJob("w2", "old", true)}},
+		"running on a node outside it":   {jobs: []client.Object{upgradeJob("w9", "old", false)}},
+		"a preflight of a deleted group": {jobs: []client.Object{preflight}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			uc := provider.UpgradeContext{Client: newAdapterTestClient(tc.jobs...), Group: group}
+			ready, reason, err := (&Adapter{}).Precheck(ctx, uc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ready == tc.wantWait {
+				t.Fatalf("ready=%v reason=%q, want waiting=%v", ready, reason, tc.wantWait)
+			}
+			if tc.wantWait && !strings.Contains(reason, "w2") {
+				t.Errorf("reason %q does not name the node", reason)
+			}
+		})
+	}
+}
+
 func TestAdapter_Precheck_ControlPlaneGroupRequiresRestConfig(t *testing.T) {
 	c := newAdapterTestClient()
 	a := &Adapter{}

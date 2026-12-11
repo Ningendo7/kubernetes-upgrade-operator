@@ -91,6 +91,15 @@ func (a *Adapter) StagesControlPlane() bool { return true }
 // etcd checks require that quorum survives taking that batch's members
 // down, not merely that a majority is healthy right now.
 func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
+	if job, node, err := foreignUpgradeRunning(ctx, uc); err != nil || job != "" {
+		if err != nil {
+			return false, "", err
+		}
+		return false, fmt.Sprintf(
+			"waiting for upgrade Job %s on node %s, started for a NodeGroupUpgrade that was deleted, to finish",
+			job, node), nil
+	}
+
 	health, err := k8sutil.CheckControlPlaneHealth(ctx, uc.Client)
 	if err != nil {
 		return false, "", err
@@ -415,6 +424,33 @@ func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error
 		uc.Log.Info("Deleted executor Job of the deleted group", "job", job.Name)
 	}
 	return nil
+}
+
+// foreignUpgradeRunning returns a running upgrade Job on one of the group's
+// nodes that another NodeGroupUpgrade started, and its node. Deleting a
+// group leaves its upgrade Job running on a live node (see Abandon), and
+// the group recreated in its place starts again from its first node. A
+// batch dispatched meanwhile would upgrade a second control-plane node
+// while that one's etcd member may be restarting, or more workers than
+// maxUnavailable allows.
+func foreignUpgradeRunning(ctx context.Context, uc provider.UpgradeContext) (job, node string, err error) {
+	if uc.Group == nil {
+		return "", "", nil
+	}
+	var jobs batchv1.JobList
+	if err := uc.Client.List(ctx, &jobs, client.InNamespace(ExecutorNamespace)); err != nil {
+		return "", "", fmt.Errorf("listing executor jobs: %w", err)
+	}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		if readOnlyJob(j) || jobConditionState(j) != jobRunning || j.Labels[groupUIDLabel] == groupUID(uc.Group) {
+			continue
+		}
+		if n := jobNode(j); slices.Contains(uc.Group.Spec.Nodes, n) {
+			return j.Name, n, nil
+		}
+	}
+	return "", "", nil
 }
 
 // readOnlyJob reports whether job is a preflight or etcd health check Job,

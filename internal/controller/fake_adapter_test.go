@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"sync"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -40,6 +42,25 @@ func (f *fakeAdapter) Type() upgradev1alpha1.ProviderType { return f.providerTyp
 
 func (f *fakeAdapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
 	return s == upgradev1alpha1.StrategyInPlace || s == upgradev1alpha1.StrategyReplace
+}
+
+// fakePreflightBusy makes every fake Preflight report its checks still
+// running until a time, as real preflight Jobs do for tens of seconds.
+var fakePreflightBusy struct {
+	sync.Mutex
+	until time.Time
+}
+
+func holdFakePreflight(d time.Duration) {
+	fakePreflightBusy.Lock()
+	defer fakePreflightBusy.Unlock()
+	fakePreflightBusy.until = time.Now().Add(d)
+}
+
+func (f *fakeAdapter) Preflight(_ context.Context, _ provider.UpgradeContext) (bool, string, error) {
+	fakePreflightBusy.Lock()
+	defer fakePreflightBusy.Unlock()
+	return !time.Now().Before(fakePreflightBusy.until), "", nil
 }
 
 func (f *fakeAdapter) Precheck(_ context.Context, _ provider.UpgradeContext) (bool, string, error) {

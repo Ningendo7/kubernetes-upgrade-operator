@@ -124,6 +124,7 @@ var _ = BeforeSuite(func() {
 		DiscoveryClient:   discoveryClient,
 		OperatorNamespace: "default",
 		Recorder:          k8sManager.GetEventRecorder("test"),
+		Adapters:          testAdapters,
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	Expect((&NodeGroupUpgradeReconciler{

@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,15 +45,26 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 		Name:      childName(ku.Name, upgrade.ControlPlaneGroupName),
 	}
 	if err := r.Get(ctx, key, &child); err != nil {
-		if apierrors.IsNotFound(err) {
-			// Shouldn't normally happen - Prechecks only routes here when a
-			// control-plane group was discovered - but don't get stuck.
-			log.Info("no control-plane NodeGroupUpgrade found, skipping to WorkersUpgrade")
-			setKUPhase(ku, upgradev1alpha1.PhaseWorkersUpgrade)
-			return ctrl.Result{}, r.updateStatus(ctx, ku)
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("getting control-plane NodeGroupUpgrade: %w", err)
 		}
-		return ctrl.Result{}, fmt.Errorf("getting control-plane NodeGroupUpgrade: %w", err)
+		if nextPhaseAfterPrechecks(ku.Status.DiscoveredGroups) == upgradev1alpha1.PhaseControlPlaneUpgrade {
+			// Deleted by hand: refreshMembership recreates it once its
+			// nodes pass preflight. Moving on to the workers instead would
+			// give them kubelets newer than the API servers not yet
+			// upgraded.
+			setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, groupRecreatingConditionType, "ChildDeleted",
+				recreatingMessage([]string{key.Name}))
+			if err := r.updateStatus(ctx, ku); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		log.Info("no control-plane NodeGroupUpgrade found, skipping to WorkersUpgrade")
+		setKUPhase(ku, upgradev1alpha1.PhaseWorkersUpgrade)
+		return ctrl.Result{}, r.updateStatus(ctx, ku)
 	}
+	clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, groupRecreatingConditionType)
 
 	if err := clearHold(ctx, r.Client, &child); err != nil {
 		return ctrl.Result{}, fmt.Errorf("clearing hold on control-plane group: %w", err)
@@ -80,6 +93,29 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
+}
+
+// deletedChildren names the NodeGroupUpgrades of the upgrade's discovered
+// groups that do not exist. Only deleting one by hand does that: a group
+// whose nodes all leave keeps its NodeGroupUpgrade. refreshMembership
+// recreates each once its nodes pass preflight, and until then the phase
+// must wait for it rather than finish without it.
+func deletedChildren(ku *upgradev1alpha1.KubernetesUpgrade, children []upgradev1alpha1.NodeGroupUpgrade) []string {
+	var missing []string
+	for _, d := range ku.Status.DiscoveredGroups {
+		if d.ChildRefName == "" {
+			continue
+		}
+		if !slices.ContainsFunc(children, func(c upgradev1alpha1.NodeGroupUpgrade) bool { return c.Name == d.ChildRefName }) {
+			missing = append(missing, d.ChildRefName)
+		}
+	}
+	return missing
+}
+
+func recreatingMessage(names []string) string {
+	return fmt.Sprintf("NodeGroupUpgrade %s was deleted; it is recreated once its nodes pass preflight",
+		strings.Join(names, ", "))
 }
 
 // failOnMembership returns err to be retried, or fails the upgrade with

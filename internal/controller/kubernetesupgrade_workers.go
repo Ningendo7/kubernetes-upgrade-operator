@@ -57,16 +57,26 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 	}
 	stuckChanged := mirrorDrainStuck(ku, workers...)
 
+	// A group whose NodeGroupUpgrade was deleted by hand is upgraded once
+	// it is recreated; finishing without it would leave its nodes behind.
+	allComplete := true
+	var recreatingChanged bool
+	if missing := deletedChildren(ku, children.Items); len(missing) > 0 {
+		allComplete = false
+		recreatingChanged = setStatusMarker(&ku.Status.Conditions, &ku.Status.Message,
+			groupRecreatingConditionType, "ChildDeleted", recreatingMessage(missing))
+	} else {
+		recreatingChanged = clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, groupRecreatingConditionType)
+	}
+
 	// The control-plane group is watched too: a control-plane node that
 	// joins now reopens it, and the upgrade is not done until it is
-	// Complete again.
-	allComplete := true
+	// Complete again. Its hold is cleared here as well, for when it was
+	// deleted and recreated after the control-plane phase released it.
 	for i := range children.Items {
 		child := &children.Items[i]
-		if child.Spec.Role == upgradev1alpha1.RoleWorker {
-			if err := clearHold(ctx, r.Client, child); err != nil {
-				return ctrl.Result{}, fmt.Errorf("clearing hold on worker group: %w", err)
-			}
+		if err := clearHold(ctx, r.Client, child); err != nil {
+			return ctrl.Result{}, fmt.Errorf("clearing hold on group %q: %w", child.Name, err)
 		}
 
 		switch {
@@ -86,7 +96,7 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 	}
 
 	if !allComplete {
-		if stuckChanged || membershipChanged {
+		if stuckChanged || membershipChanged || recreatingChanged {
 			if err := r.updateStatus(ctx, ku); err != nil {
 				return ctrl.Result{}, err
 			}

@@ -92,6 +92,10 @@ const (
 	// waitingForControlPlaneConditionType is set on a worker group while
 	// its next batch waits for a control-plane node to catch up.
 	waitingForControlPlaneConditionType = "WaitingForControlPlane"
+	// groupRecreatingConditionType is True on an upgrade while the
+	// NodeGroupUpgrade of one of its groups, deleted by hand, has not been
+	// recreated yet.
+	groupRecreatingConditionType = "GroupRecreating"
 
 	// kubernetesUpgradeFinalizer ensures Reconcile gets one last chance to
 	// release the mutual-exclusion lease before a KubernetesUpgrade is

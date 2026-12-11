@@ -246,6 +246,19 @@ func dispositionOf(np upgradev1alpha1.NodeProgress) string {
 	}
 }
 
+// parentHasControlPlaneGroup reports whether the upgrade named parent
+// discovered a control-plane group.
+func parentHasControlPlaneGroup(ctx context.Context, c client.Client, namespace, parent string) (bool, error) {
+	var ku upgradev1alpha1.KubernetesUpgrade
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: parent}, &ku); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("getting KubernetesUpgrade %q: %w", parent, err)
+	}
+	return nextPhaseAfterPrechecks(ku.Status.DiscoveredGroups) == upgradev1alpha1.PhaseControlPlaneUpgrade, nil
+}
+
 // controlPlaneBehind returns a reason when any control-plane node is older
 // than targetVersion. Workers must never run a newer kubelet than the
 // control plane they talk to, which a control-plane node that joined (or
@@ -346,9 +359,19 @@ func (r *NodeGroupUpgradeReconciler) waitForControlPlane(ctx context.Context, ng
 			client.MatchingLabels{parentLabelKey: parent}); err != nil {
 			return false, false, fmt.Errorf("listing sibling NodeGroupUpgrades: %w", err)
 		}
-		if slices.ContainsFunc(siblings.Items, func(s upgradev1alpha1.NodeGroupUpgrade) bool {
+		hasControlPlane := slices.ContainsFunc(siblings.Items, func(s upgradev1alpha1.NodeGroupUpgrade) bool {
 			return s.Spec.Role == upgradev1alpha1.RoleControlPlane
-		}) {
+		})
+		if !hasControlPlane {
+			// A control-plane group deleted by hand is missing until the
+			// upgrade recreates it, and its nodes are no less behind
+			// meanwhile, so the upgrade's own record of its groups counts
+			// too.
+			if hasControlPlane, err = parentHasControlPlaneGroup(ctx, r.Client, ng.Namespace, parent); err != nil {
+				return false, false, err
+			}
+		}
+		if hasControlPlane {
 			if reason, err = r.controlPlaneBehind(ctx, ng.Spec.TargetVersion); err != nil {
 				return false, false, err
 			}

@@ -30,6 +30,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -1381,4 +1382,81 @@ var _ = Describe("Node membership changes during an upgrade", func() {
 			})
 		})
 	})
+
+	// A NodeGroupUpgrade deleted by hand is recreated by its upgrade once its
+	// nodes pass preflight. Until then the phase must wait for it: the
+	// control plane must not be skipped and its workers started ahead of it,
+	// and the workers phase must not finish without the group.
+	Context("a node group's NodeGroupUpgrade is deleted by hand", func() {
+		It("for the control plane while it is mid-upgrade, and no worker starts until it is recreated and done", func() {
+			runMembershipScenario(membershipScenario{
+				name: "delete-cp-group", cps: []string{"dcg-cp1", "dcg-cp2"}, ws: []string{"dcg-w1"},
+				trigger: deleteGroupWhen("dcg-cp1", "delete-cp-group", upgrade.ControlPlaneGroupName),
+				verify:  expectRecreatedOnce("delete-cp-group", upgrade.ControlPlaneGroupName),
+			})
+		})
+
+		It("for the workers while one is mid-batch, and the upgrade finishes only once it is recreated and done", func() {
+			runMembershipScenario(membershipScenario{
+				name: "delete-w-group", cps: []string{"dwg-cp1"}, ws: []string{"dwg-w1", "dwg-w2"},
+				trigger: deleteGroupWhen("dwg-w1", "delete-w-group", "workers"),
+				verify:  expectRecreatedOnce("delete-w-group", "workers"),
+			})
+		})
+	})
 })
+
+// deleteGroupWhen returns a trigger that deletes the NodeGroupUpgrade of
+// group once waitFor has been dispatched but not yet upgraded.
+func deleteGroupWhen(waitFor, parent, group string) func(Gomega, *upgradeSim, versions) bool {
+	return func(g Gomega, sim *upgradeSim, _ versions) bool {
+		if !sim.awaitingUpgrade(g, waitFor) {
+			return false
+		}
+		child := &upgradev1alpha1.NodeGroupUpgrade{Name: childName(parent, group), Namespace: "default"}
+		// Recreating the group runs preflight on its nodes, which takes
+		// a while on real nodes; the group is missing all that time.
+		holdFakePreflight(3 * time.Second)
+		g.Expect(k8sClient.Delete(ctx, child)).To(Succeed())
+		sim.frozenUntil = time.Now().Add(5 * time.Second)
+		return true
+	}
+}
+
+// expectRecreatedOnce checks that group's NodeGroupUpgrade exists again, and
+// that the upgrade lists the group once and says it was recreated rather
+// than that it newly appeared.
+func expectRecreatedOnce(parent, group string) func(*upgradeSim, versions) {
+	return func(_ *upgradeSim, _ versions) {
+		var ku upgradev1alpha1.KubernetesUpgrade
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: parent, Namespace: "default"}, &ku)).To(Succeed())
+		count := 0
+		for _, d := range ku.Status.DiscoveredGroups {
+			if d.Name == group {
+				count++
+			}
+		}
+		Expect(count).To(Equal(1), "discoveredGroups: %+v", ku.Status.DiscoveredGroups)
+		Expect(meta.FindStatusCondition(ku.Status.Conditions, groupRecreatingConditionType)).To(BeNil(),
+			"the recreating marker was left behind")
+
+		var child upgradev1alpha1.NodeGroupUpgrade
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: childName(parent, group), Namespace: "default"},
+			&child)).To(Succeed())
+		Expect(child.Status.Phase).To(Equal(upgradev1alpha1.NGComplete))
+
+		// Events are written asynchronously.
+		Eventually(func(g Gomega) {
+			var events corev1.EventList
+			g.Expect(k8sClient.List(ctx, &events, client.InNamespace("default"))).To(Succeed())
+			var reasons []string
+			for _, e := range events.Items {
+				if e.InvolvedObject.Name == parent {
+					reasons = append(reasons, e.Reason)
+				}
+			}
+			g.Expect(reasons).To(ContainElement("GroupRecreated"))
+			g.Expect(reasons).NotTo(ContainElement("GroupDiscovered"))
+		}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+	}
+}
