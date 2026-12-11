@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026.
@@ -20,6 +19,7 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -249,6 +249,9 @@ var _ = Describe("Manager", Ordered, func() {
 			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
 
 			By("creating the curl-metrics pod to access the metrics endpoint")
+			curlLoop := fmt.Sprintf("for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' "+
+				"https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1",
+				token, metricsServiceName, namespace)
 			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
 				"--namespace", namespace,
 				"--image=curlimages/curl:latest",
@@ -259,9 +262,7 @@ var _ = Describe("Manager", Ordered, func() {
 							"name": "curl",
 							"image": "curlimages/curl:latest",
 							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
+							"args": [%q],
 							"securityContext": {
 								"readOnlyRootFilesystem": true,
 								"allowPrivilegeEscalation": false,
@@ -277,7 +278,7 @@ var _ = Describe("Manager", Ordered, func() {
 						}],
 						"serviceAccountName": "%s"
 					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
+				}`, curlLoop, serviceAccountName))
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
 
@@ -400,7 +401,8 @@ spec:
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 			DeferCleanup(func() {
-				_, _ = utils.Run(exec.Command("kubectl", "delete", "kubernetesupgrade", testName, "-n", "default", "--ignore-not-found"))
+				_, _ = utils.Run(exec.Command("kubectl", "delete", "kubernetesupgrade", testName,
+					"-n", "default", "--ignore-not-found"))
 			})
 
 			By("waiting for discovery to classify both synthetic nodes into separate groups")
@@ -441,7 +443,7 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.Fields(childOutput)).To(HaveLen(2))
 
-			By("confirming the safety gate holds: the upgrade never leaves Prechecks, since the synthetic nodes never report Ready")
+			By("confirming the upgrade never leaves Prechecks, since the synthetic nodes never report Ready")
 			Consistently(func(g Gomega) {
 				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName, "-n", "default",
 					"-o", "jsonpath={.status.phase}")
@@ -505,7 +507,7 @@ spec: {targetVersion: "v1.0.0", paused: true}
 			versions, err := kubectl("get", "nodes", "-o", "jsonpath={.items[*].status.nodeInfo.kubeletVersion}")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.Fields(versions)).NotTo(BeEmpty())
-			for _, v := range strings.Fields(versions) {
+			for v := range strings.FieldsSeq(versions) {
 				cmp, err := k8sutil.CompareVersions(v, target)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(cmp).To(BeNumerically("<", 0),
@@ -712,7 +714,7 @@ func serviceAccountToken() (string, error) {
 	var out string
 	verifyTokenCreation := func(g Gomega) {
 		By("executing kubectl command to create the token")
-		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
+		cmd := exec.CommandContext(context.Background(), "kubectl", "create", "--raw", fmt.Sprintf(
 			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
 			namespace,
 			serviceAccountName,
@@ -736,7 +738,7 @@ func serviceAccountToken() (string, error) {
 // getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
 func getMetricsOutput() (string, error) {
 	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
+	cmd := exec.CommandContext(context.Background(), "kubectl", "logs", "curl-metrics", "-n", namespace)
 	return utils.Run(cmd)
 }
 
@@ -750,13 +752,13 @@ type tokenRequest struct {
 
 // kubectl runs kubectl with args and returns its trimmed output.
 func kubectl(args ...string) (string, error) {
-	out, err := utils.Run(exec.Command("kubectl", args...))
+	out, err := utils.Run(exec.CommandContext(context.Background(), "kubectl", args...))
 	return strings.TrimSpace(out), err
 }
 
 // kubectlApply applies a manifest given inline.
 func kubectlApply(manifest string) error {
-	cmd := exec.Command("kubectl", "apply", "-f", "-")
+	cmd := exec.CommandContext(context.Background(), "kubectl", "apply", "-f", "-")
 	cmd.Stdin = strings.NewReader(manifest)
 	_, err := utils.Run(cmd)
 	return err
@@ -874,7 +876,8 @@ func atOrPast(version, target string) bool {
 // quietKubectl runs kubectl without logging the command, with a short
 // request timeout so a restarting API server cannot hang the caller.
 func quietKubectl(args ...string) (string, error) {
-	out, err := exec.Command("kubectl", append([]string{"--request-timeout=5s"}, args...)...).Output()
+	out, err := exec.CommandContext(context.Background(), "kubectl",
+		append([]string{"--request-timeout=5s"}, args...)...).Output()
 	return string(out), err
 }
 

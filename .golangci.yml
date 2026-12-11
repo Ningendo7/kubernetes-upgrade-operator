@@ -1,6 +1,10 @@
 version: "2"
 run:
   allow-parallel-runners: true
+  # The e2e suite sits behind its own build tag; without it the linter never
+  # sees those files.
+  build-tags:
+    - e2e
 linters:
   default: none
   enable:
@@ -112,11 +116,6 @@ linters:
           - dupl
           - gosec
         path: (_test\.go|^test/)
-      # Node membership changes mid-upgrade are written but not yet called
-      # from Reconcile. Remove this once they are wired in.
-      - linters:
-          - unused
-        path: internal/controller/nodegroupupgrade_membership\.go
       # kube-api-linter only applies to CRD types.
       - linters:
           - kubeapilinter
