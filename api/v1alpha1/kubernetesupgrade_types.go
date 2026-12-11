@@ -149,13 +149,6 @@ type SafetyPolicy struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	ControlPlaneHealthTimeoutSeconds *int32 `json:"controlPlaneHealthTimeoutSeconds,omitempty"`
-	// allowDowngrade has no effect. A targetVersion lower than the cluster's
-	// current version always fails the upgrade during discovery, before any
-	// node is touched: node groups are only ever moved to a newer version,
-	// so an accepted downgrade would drain nodes without changing them.
-	// The field is kept so existing objects that set it stay valid.
-	// +optional
-	AllowDowngrade bool `json:"allowDowngrade,omitempty"`
 }
 
 // KubernetesUpgradePhase is the current phase of the top-level state machine.

@@ -588,30 +588,21 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
 			}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
 		}
-		expectFailedWith := func(name, target, wantMessage string, safety *upgradev1alpha1.SafetyPolicy) {
-			expectSpecFailedWith(name, upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: target, Safety: safety}, wantMessage)
+		expectFailedWith := func(name, target, wantMessage string) {
+			expectSpecFailedWith(name, upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: target}, wantMessage)
 		}
 
 		It("fails a downgrade before touching any node", func() {
 			createNodeAtServerVersion("downgrade-node")
 			major, minor, _ := serverMinor()
 			expectFailedWith("downgrade-test", fmt.Sprintf("v%d.%d.0", major, minor-1),
-				"downgrades are not supported", nil)
-		})
-
-		// Accepting one would drain every node, change none, and report the
-		// upgrade complete, since groups are never moved to an older version.
-		It("fails a downgrade even with safety.allowDowngrade set", func() {
-			createNodeAtServerVersion("allowed-downgrade-node")
-			major, minor, _ := serverMinor()
-			expectFailedWith("allowed-downgrade-test", fmt.Sprintf("v%d.%d.0", major, minor-1),
-				"downgrades are not supported", &upgradev1alpha1.SafetyPolicy{AllowDowngrade: true})
+				"downgrades are not supported")
 		})
 
 		It("fails a target implausibly many minor versions ahead", func() {
 			createNodeAtServerVersion("far-ahead-node")
 			major, minor, _ := serverMinor()
-			expectFailedWith("far-ahead-test", fmt.Sprintf("v%d.%d.0", major, minor+6), "minor versions ahead", nil)
+			expectFailedWith("far-ahead-test", fmt.Sprintf("v%d.%d.0", major, minor+6), "minor versions ahead")
 		})
 
 		// The target version ends up in download URLs and in Job labels, and
