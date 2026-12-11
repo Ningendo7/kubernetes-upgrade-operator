@@ -79,7 +79,7 @@ func TestExecutorJobs_HardenedHostAccess(t *testing.T) {
 		},
 		{
 			name:      "preflight",
-			job:       buildPreflightJob("worker-1", "v1.30.0", "node", ""),
+			job:       buildPreflightJob("worker-1", "v1.30.0", "node", "", ""),
 			container: "kubeadm-preflight",
 		},
 	}
@@ -105,7 +105,7 @@ func TestExecutorJobs_LabelsValidForAnyNodeName(t *testing.T) {
 	}
 	jobs := map[string]*batchv1.Job{
 		"upgrade":   buildUpgradeJob(longNodeName, "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
-		"preflight": buildPreflightJob(longNodeName, "v1.30.0", "node", ""),
+		"preflight": buildPreflightJob(longNodeName, "v1.30.0", "node", "", ""),
 		"etcd":      buildEtcdctlHealthCheckJob(longNodeName, testEtcdPod(longNodeName, "3.6.5-0")),
 	}
 	for name, job := range jobs {
@@ -241,7 +241,7 @@ func TestArtifactSources_ReachEveryExecutorJob(t *testing.T) {
 	jobs := func() map[string]*batchv1.Job {
 		return map[string]*batchv1.Job{
 			"upgrade":   buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
-			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", ""),
+			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", "", ""),
 		}
 	}
 
@@ -279,7 +279,7 @@ func TestIgnorePreflightErrors(t *testing.T) {
 	jobs := func() map[string]*batchv1.Job {
 		return map[string]*batchv1.Job{
 			"upgrade":   buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
-			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", ""),
+			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", "", ""),
 		}
 	}
 	for kind, job := range jobs() {
@@ -315,7 +315,7 @@ func TestIgnorePreflightErrors(t *testing.T) {
 }
 
 func TestBuildPreflightJob(t *testing.T) {
-	job := buildPreflightJob("cp-1", "v1.30.0", "apply", "abc123")
+	job := buildPreflightJob("cp-1", "v1.30.0", "apply", "abc123", "")
 	container := job.Spec.Template.Spec.Containers[0]
 
 	if !slices.Equal(container.Command, []string{"/usr/local/bin/preflight.sh"}) {
@@ -335,13 +335,13 @@ func TestBuildPreflightJob(t *testing.T) {
 		t.Errorf("expected node and target labels, got %v", job.Labels)
 	}
 
-	if again := buildPreflightJob("cp-1", "v1.30.0", "node", ""); again.Name != job.Name {
+	if again := buildPreflightJob("cp-1", "v1.30.0", "node", "", ""); again.Name != job.Name {
 		t.Errorf("expected the same (node, version) to produce the same name, got %q and %q", job.Name, again.Name)
 	}
-	if other := buildPreflightJob("cp-2", "v1.30.0", "apply", ""); other.Name == job.Name {
+	if other := buildPreflightJob("cp-2", "v1.30.0", "apply", "", ""); other.Name == job.Name {
 		t.Errorf("expected different nodes to produce different names")
 	}
-	if next := buildPreflightJob("cp-1", "v1.31.0", "apply", ""); next.Name == job.Name {
+	if next := buildPreflightJob("cp-1", "v1.31.0", "apply", "", ""); next.Name == job.Name {
 		t.Errorf("expected different targets to produce different names")
 	}
 	stages := []upgradev1alpha1.UpgradeStage{
@@ -384,7 +384,7 @@ func TestExecutorJobs_RolledBackKubeadmIsNotRetried(t *testing.T) {
 		t.Errorf("%s = %q, want %d", kubeadmRolledBackExitEnv, got, kubeadmRolledBackExit)
 	}
 
-	if p := buildPreflightJob("cp-1", "v1.30.0", "apply", "").Spec.PodFailurePolicy; p != nil {
+	if p := buildPreflightJob("cp-1", "v1.30.0", "apply", "", "").Spec.PodFailurePolicy; p != nil {
 		t.Errorf("expected no pod failure policy on a preflight Job, got %+v", p)
 	}
 }
@@ -630,7 +630,7 @@ func TestExecutorFetch_PreflightOutlastsAStalledDownload(t *testing.T) {
 	if worst != fetchWorstCase {
 		t.Errorf("fetch() as defined can take %s to give up, but fetchWorstCase is %s", worst, fetchWorstCase)
 	}
-	job := buildPreflightJob("w1", "v1.31.0", "node", "")
+	job := buildPreflightJob("w1", "v1.31.0", "node", "", "")
 	deadline := time.Duration(*job.Spec.Template.Spec.ActiveDeadlineSeconds) * time.Second
 	if deadline < worst+2*time.Minute {
 		t.Errorf("preflight pod deadline %s leaves under 2 minutes after a download that gives up at %s", deadline, worst)
@@ -910,6 +910,142 @@ func TestExecutorRunKubeadm(t *testing.T) {
 			if got := explainingLine(string(out)); tc.wantLine != "" &&
 				(got == "" || !strings.HasPrefix(tc.wantLine, strings.TrimSuffix(got, "..."))) {
 				t.Errorf("explaining line is\n%s\nwant\n%s", got, tc.wantLine)
+			}
+		})
+	}
+}
+
+// TestExecutorPreflight_PullsControlPlaneImages runs the image pull at the
+// end of preflight.sh, its waits shortened, against a stand-in kubeadm and
+// crictl. A control-plane node pulls the images the target kubeadm lists
+// from the cluster's ClusterConfiguration at the target version, through
+// the kubelet's container runtime, and skips the ones it already has. One
+// it cannot pull fails the check as kubeadm's own ImagePull check would,
+// unless that check is ignored.
+func TestExecutorPreflight_PullsControlPlaneImages(t *testing.T) {
+	script := executorScripts(t)["preflight.sh"]
+	start := strings.Index(script, "\n[ -n \"${CLUSTER_CONFIGURATION}\" ] || exit 0\n")
+	end := strings.LastIndex(script, "\n'")
+	if start < 0 || end < start {
+		t.Fatal("preflight.sh has no image pull section")
+	}
+	section := script[start:end]
+
+	const target = "v1.31.14"
+	images := []string{
+		"mirror.example.com/k8s/kube-apiserver:" + target, "mirror.example.com/k8s/kube-controller-manager:" + target,
+		"mirror.example.com/k8s/kube-scheduler:" + target, "mirror.example.com/k8s/etcd:3.5.24-0",
+	}
+	etcd := images[3]
+	cases := []struct {
+		name        string
+		config      string // CLUSTER_CONFIGURATION
+		ignore      string // KUBEADM_IGNORE_PREFLIGHT_ERRORS
+		budget      string // IMAGE_PULL_BUDGET_SECONDS
+		present     []string
+		unreachable []string
+		wantOK      bool
+		wantPulls   map[string]int
+		wantLine    string // what explainingLine picks from a failure
+	}{
+		{name: "a worker pulls nothing", wantOK: true},
+		{name: "every image pulled", config: testClusterConfiguration, budget: "60", wantOK: true,
+			wantPulls: map[string]int{images[0]: 1, images[1]: 1, images[2]: 1, etcd: 1}},
+		{name: "images already present are not pulled", config: testClusterConfiguration, budget: "60",
+			present: images[:3], wantOK: true, wantPulls: map[string]int{etcd: 1}},
+		{name: "an image that cannot be pulled fails the check", config: testClusterConfiguration, budget: "60",
+			unreachable: []string{etcd}, wantPulls: map[string]int{images[0]: 1, images[1]: 1, images[2]: 1, etcd: 3},
+			wantLine: "[ERROR ImagePull]: 1 of 4 control-plane images of " + target + " could not be pulled; " + etcd +
+				`: failed to resolve image: failed to do request: Head "https://mirror.example.com/v2/": ` +
+				"dial tcp 127.0.0.1:443: connect: connection refused"},
+		{name: "unless ImagePull is ignored", config: testClusterConfiguration, budget: "60",
+			ignore: "SystemVerification,imagepull", unreachable: []string{etcd}, wantOK: true,
+			wantPulls: map[string]int{images[0]: 1, images[1]: 1, images[2]: 1, etcd: 3}},
+		{name: "no time left to pull", config: testClusterConfiguration, budget: "0",
+			wantLine: "[ERROR ImagePull]: 4 of 4 control-plane images of " + target + " could not be pulled; " +
+				images[0] + ": no time left of the 0s for pulling images"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := filepath.Join(dir, "calls")
+			// Lists the images of whatever version the config it is given has.
+			write("kubeadm", fmt.Sprintf(`#!/bin/sh
+echo "kubeadm $*" >> %[1]q
+[ "$1 $2 $3 $4" = "config images list --config" ] || exit 2
+v="$(sed -n "s/^kubernetesVersion: //p" "$5")"
+for c in kube-apiserver kube-controller-manager kube-scheduler; do echo "mirror.example.com/k8s/$c:$v"; done
+echo %[2]q
+`, calls, etcd))
+			write("present", strings.Join(tc.present, "\n")+"\n")
+			write("unreachable", strings.Join(tc.unreachable, "\n")+"\n")
+			write("crictl", fmt.Sprintf(`#!/bin/sh
+echo "crictl $*" >> %[1]q
+case "$2" in
+  inspecti) grep -qxF "$3" %[2]q ;;
+  pull) if grep -qxF "$3" %[3]q; then
+          printf "%%s\n" "time=\"2026-12-11T06:56:43-05:00\" level=fatal msg=\"pulling image: failed to pull and \
+unpack image \\\"$3\\\": failed to resolve image: failed to do request: Head \\\"https://mirror.example.com/v2/\\\": \
+dial tcp 127.0.0.1:443: connect: connection refused\"" >&2
+          exit 1
+        fi ;;
+  *) exit 2 ;;
+esac
+`, calls, filepath.Join(dir, "present"), filepath.Join(dir, "unreachable")))
+			// The host's timeout(1), minus the limit, which the budget
+			// cases test through the script's own arithmetic.
+			write("timeout", "#!/bin/sh\nshift\nexec \"$@\"\n")
+			write("config.yaml",
+				"kind: KubeletConfiguration\ncontainerRuntimeEndpoint: unix:///run/containerd/containerd.sock\n")
+
+			body := strings.NewReplacer("sleep 5", "sleep 0",
+				"/var/lib/kubelet/config.yaml", filepath.Join(dir, "config.yaml"),
+				"/var/lib/kubelet/kubeadm-flags.env", filepath.Join(dir, "kubeadm-flags.env")).Replace(section)
+			cmd := exec.CommandContext(t.Context(), "sh", "-c",
+				"set -eu\nWORKDIR=\"$1\"\nKUBEADM=\"$1/kubeadm\"\n"+body, "sh", dir)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":/usr/bin:/bin", "TARGET_VERSION="+target,
+				clusterConfigurationEnv+"="+tc.config, imagePullBudgetEnv+"="+tc.budget,
+				"KUBEADM_IGNORE_PREFLIGHT_ERRORS="+tc.ignore)
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("succeeded=%v, want %v; output:\n%s", err == nil, tc.wantOK, out)
+			}
+
+			got, _ := os.ReadFile(calls)
+			pulls := map[string]int{}
+			for line := range strings.Lines(string(got)) {
+				fields := strings.Fields(line)
+				if len(fields) == 4 && fields[0] == "crictl" && fields[2] == "pull" {
+					pulls[fields[3]]++
+				}
+				if fields[0] == "crictl" && fields[1] != "--runtime-endpoint=unix:///run/containerd/containerd.sock" {
+					t.Errorf("crictl not pointed at the kubelet's runtime: %s", strings.TrimSpace(line))
+				}
+			}
+			if len(pulls) != len(tc.wantPulls) {
+				t.Errorf("pulled %v, want %v", pulls, tc.wantPulls)
+			}
+			for image, n := range tc.wantPulls {
+				if pulls[image] != n {
+					t.Errorf("pulled %s %d times, want %d; all pulls %v", image, pulls[image], n, pulls)
+				}
+			}
+			if tc.config == "" && len(got) > 0 {
+				t.Errorf("a node without a ClusterConfiguration ran:\n%s", got)
+			}
+			// explainingLine cuts a long line short.
+			if line := explainingLine(string(out)); tc.wantLine != "" &&
+				(line == "" || !strings.HasPrefix(tc.wantLine, strings.TrimSuffix(line, "..."))) {
+				t.Errorf("explaining line is\n%s\nwant\n%s", line, tc.wantLine)
+			}
+			if tc.ignore != "" && !strings.Contains(string(out), "[WARNING ImagePull]: failed to pull image "+etcd) {
+				t.Errorf("an ignored pull failure is not reported as a warning; output:\n%s", out)
 			}
 		})
 	}

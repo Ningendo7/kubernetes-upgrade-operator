@@ -3,9 +3,10 @@ set -eu
 
 : "${TARGET_VERSION:?TARGET_VERSION must be set}"
 : "${PREFLIGHT_MODE:?PREFLIGHT_MODE must be set (apply or node)}"
-# Runs the target kubeadm's own preflight checks on this node and changes
-# nothing, so a node that would refuse the upgrade is found before any
-# node is touched. PREFLIGHT_MODE matches the kubeadm command the upgrade
+# Runs the target kubeadm's own preflight checks on this node, so a node
+# that would refuse the upgrade is found before any node is touched. On a
+# control-plane node it also pulls the target control-plane images (see
+# the end); that adds images and changes nothing else. PREFLIGHT_MODE matches the kubeadm command the upgrade
 # will run here: "apply" on the first control-plane node of a hop, "node"
 # everywhere else. The two run different checks.
 case "${PREFLIGHT_MODE}" in
@@ -20,6 +21,11 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Checks the cluster admin chose to ignore, the same ones upgrade.sh
 # ignores, so preflight passes exactly when the upgrade's checks will.
 export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
+# Set only on a control-plane node: the ClusterConfiguration from the
+# cluster's kubeadm-config, from which the target control-plane images are
+# listed and pulled (see below), and how long pulling them may take.
+export CLUSTER_CONFIGURATION="${CLUSTER_CONFIGURATION:-}"
+export IMAGE_PULL_BUDGET_SECONDS="${IMAGE_PULL_BUDGET_SECONDS:-360}"
 
 # Runs against the host's own namespaces, as the upgrade does, so the
 # checks see the same host the upgrade will. The body is single-quoted so
@@ -104,4 +110,102 @@ if ! "${KUBEADM}" "$@" >"${OUT}" 2>&1; then
   exit 1
 fi
 echo "kubeadm ${TARGET_VERSION} preflight (${PREFLIGHT_MODE}) passed on $(hostname)"
+
+# The upgrade pulls the target control-plane images on each control-plane
+# node only when it reaches that node, after earlier ones already run the
+# target. A node that cannot pull them, from a full disk or its own
+# registry, mirror or proxy settings, would then stop the upgrade with the
+# control plane split across versions. So they are pulled here, before any
+# node is touched. They are listed by the target kubeadm from the cluster
+# ClusterConfiguration at the target version, so a custom image
+# repository or etcd image is pulled from where the upgrade will pull it,
+# and through the container runtime, with its registry settings, as the
+# kubelet pulls them. An image already present is not pulled again, as
+# kubeadm does by default, so images loaded by hand without a registry
+# pass. This adds images and changes nothing else on the node. Ignoring the
+# ImagePull check turns a failure into a warning, as it does for kubeadm.
+[ -n "${CLUSTER_CONFIGURATION}" ] || exit 0
+
+printf "%s\n" "${CLUSTER_CONFIGURATION}" |
+  sed "s/^kubernetesVersion: .*/kubernetesVersion: ${TARGET_VERSION}/" > "${WORKDIR}/cluster.yaml"
+if ! IMAGES="$("${KUBEADM}" config images list --config "${WORKDIR}/cluster.yaml" 2>"${WORKDIR}/list.err")"; then
+  echo "could not list the control-plane images of ${TARGET_VERSION}:" >&2
+  tail -n 5 "${WORKDIR}/list.err" >&2
+  exit 1
+fi
+if ! printf "%s\n" "${IMAGES}" | grep -q "/kube-apiserver:${TARGET_VERSION}$"; then
+  echo "the images listed for ${TARGET_VERSION} are not those of ${TARGET_VERSION}: ${IMAGES}" >&2
+  exit 1
+fi
+if ! command -v crictl >/dev/null 2>&1; then
+  echo "crictl, which kubeadm needs, is not installed" >&2
+  exit 1
+fi
+# The runtime the kubelet uses, where kubeadm recorded it; without one,
+# crictl finds it by itself.
+ENDPOINT="$(sed -n "s/^containerRuntimeEndpoint: *//p" /var/lib/kubelet/config.yaml 2>/dev/null | tr -d "\"")"
+if [ -z "${ENDPOINT}" ]; then
+  ENDPOINT="$(sed -n "s/.*--container-runtime-endpoint=\([^ \"]*\).*/\1/p" /var/lib/kubelet/kubeadm-flags.env 2>/dev/null)"
+fi
+CRI_FLAG=""
+[ -z "${ENDPOINT}" ] || CRI_FLAG="--runtime-endpoint=${ENDPOINT}"
+
+# Each pull is tried 3 times, 5 seconds apart, and all of them together
+# stop at the budget, so a stalled registry fails this Job with a reason
+# before its deadline.
+PULL_DEADLINE=$(( $(date +%s) + IMAGE_PULL_BUDGET_SECONDS ))
+pull_image() {
+  attempt=1
+  while :; do
+    left=$(( PULL_DEADLINE - $(date +%s) ))
+    if [ "${left}" -le 0 ]; then
+      echo "no time left of the ${IMAGE_PULL_BUDGET_SECONDS}s for pulling images" > "${WORKDIR}/pull.err"
+      return 1
+    fi
+    if timeout "${left}" crictl ${CRI_FLAG} pull "$1" >/dev/null 2>"${WORKDIR}/pull.err"; then
+      return 0
+    fi
+    [ -s "${WORKDIR}/pull.err" ] || echo "no answer within the ${IMAGE_PULL_BUDGET_SECONDS}s for pulling images" > "${WORKDIR}/pull.err"
+    [ "${attempt}" -lt 3 ] || return 1
+    attempt=$((attempt + 1))
+    sleep 5
+  done
+}
+case ",$(printf "%s" "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" | tr "[:upper:]" "[:lower:]")," in
+  *,imagepull,*) PULL_IGNORED=true ;;
+  *) PULL_IGNORED=false ;;
+esac
+
+# Only the end of the output reaches the upgrade status, cut short, so a
+# failure ends with one line that names the first image and why it failed,
+# without the wrapping crictl adds around the runtime error.
+TOTAL=0
+FAILED=0
+FIRST=""
+for image in ${IMAGES}; do
+  TOTAL=$((TOTAL + 1))
+  if crictl ${CRI_FLAG} inspecti "${image}" >/dev/null 2>&1; then
+    echo "${image} is already present"
+    continue
+  fi
+  echo "pulling ${image}"
+  if pull_image "${image}"; then
+    continue
+  fi
+  reason="$(grep -v "^ *$" "${WORKDIR}/pull.err" | tail -1 | sed \
+    -e "s/^time=\"[^\"]*\" level=[a-z]* msg=\"//" -e "s/\"\$//" -e "s/\\\\\"/\"/g" \
+    -e "s/^pulling image: //" -e "s/^failed to pull and unpack image \"[^\"]*\": //")"
+  if [ "${PULL_IGNORED}" = "true" ]; then
+    echo "[WARNING ImagePull]: failed to pull image ${image}: ${reason}"
+    continue
+  fi
+  echo "failed to pull image ${image}: ${reason}" >&2
+  FAILED=$((FAILED + 1))
+  [ -n "${FIRST}" ] || FIRST="${image}: ${reason}"
+done
+if [ "${FAILED}" -gt 0 ]; then
+  echo "[ERROR ImagePull]: ${FAILED} of ${TOTAL} control-plane images of ${TARGET_VERSION} could not be pulled; ${FIRST}" >&2
+  exit 1
+fi
+echo "control-plane images of ${TARGET_VERSION} present on $(hostname)"
 '

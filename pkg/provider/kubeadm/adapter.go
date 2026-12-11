@@ -204,6 +204,8 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 		applyNode = nodes[0].Name
 	}
 	owner := groupUID(uc.Group)
+	isControlPlane := uc.Group.Spec.Role == upgradev1alpha1.RoleControlPlane
+	clusterConfig, configRead := "", false
 
 	pending := 0
 	var finished []batchv1.Job
@@ -224,7 +226,14 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			if node.Name == applyNode {
 				mode = "apply"
 			}
-			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums.kubeadm)
+			if isControlPlane && !configRead {
+				cfg, refusal, cfgErr := clusterConfiguration(ctx, uc)
+				if cfgErr != nil || refusal != "" {
+					return refusal != "", refusal, cfgErr
+				}
+				clusterConfig, configRead = cfg, true
+			}
+			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums.kubeadm, clusterConfig)
 			if owner != "" {
 				newJob.Labels[groupUIDLabel] = owner
 			}
@@ -237,8 +246,9 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			return false, "", fmt.Errorf("getting preflight job for node %q: %w", node.Name, getErr)
 		}
 
-		// A preflight Job changes nothing, so one made for another group can
-		// be deleted even while it runs, and this group's created next pass.
+		// A preflight Job changes nothing but the images on its node, so one
+		// made for another group can be deleted even while it runs, and this
+		// group's created next pass.
 		if owner != "" && job.Labels[groupUIDLabel] != owner {
 			uid := job.UID
 			if delErr := uc.Client.Delete(ctx, &job, client.Preconditions{UID: &uid},
@@ -271,6 +281,39 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 		failures = append(failures, fmt.Sprintf("node %s: %s", jobNode(job), detail))
 	}
 	return true, strings.Join(failures, "; "), nil
+}
+
+// kubeadm keeps the cluster's ClusterConfiguration in this ConfigMap, and
+// kubeadm upgrade reads it from there. The operator may read only this one
+// ConfigMap (see config/executor/kubeadm_config_reader.yaml).
+const (
+	kubeadmConfigNamespace = "kube-system"
+	kubeadmConfigName      = "kubeadm-config"
+)
+
+// clusterConfiguration returns the cluster's ClusterConfiguration, from
+// which a control-plane node's preflight lists the target images to pull.
+// A refusal is a reason the upgrade cannot go ahead, which retrying will
+// not change; an error is one that might.
+func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (config, refusal string, err error) {
+	var cm corev1.ConfigMap
+	err = uc.Reader().Get(ctx, client.ObjectKey{Namespace: kubeadmConfigNamespace, Name: kubeadmConfigName}, &cm)
+	switch {
+	case apierrors.IsNotFound(err):
+		return "", fmt.Sprintf("%s/%s does not exist; kubeadm upgrade reads the cluster configuration from it",
+			kubeadmConfigNamespace, kubeadmConfigName), nil
+	case apierrors.IsForbidden(err):
+		return "", fmt.Sprintf("cannot read %s/%s to list the control-plane images to pull; "+
+			"its Role and RoleBinding are installed with config/executor: %v",
+			kubeadmConfigNamespace, kubeadmConfigName, err), nil
+	case err != nil:
+		return "", "", fmt.Errorf("getting %s/%s: %w", kubeadmConfigNamespace, kubeadmConfigName, err)
+	}
+	config = cm.Data["ClusterConfiguration"]
+	if strings.TrimSpace(config) == "" {
+		return "", fmt.Sprintf("%s/%s has no ClusterConfiguration", kubeadmConfigNamespace, kubeadmConfigName), nil
+	}
+	return config, "", nil
 }
 
 // nodesBelowTarget returns the named nodes, in order, whose kubelet is

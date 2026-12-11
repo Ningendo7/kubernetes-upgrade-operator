@@ -18,6 +18,8 @@ package kubeadm
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
@@ -46,10 +49,14 @@ func testNode(name string) corev1.Node {
 }
 
 func newAdapterTestClient(objs ...client.Object) client.Client {
+	return fake.NewClientBuilder().WithScheme(adapterTestScheme()).WithObjects(objs...).Build()
+}
+
+func adapterTestScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
-	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	return scheme
 }
 
 func jobUpgradeMode(t *testing.T, c client.Client, nodeName, targetVersion string) string {
@@ -117,7 +124,7 @@ func TestAdapter_Precheck_WaitsForAnUpgradeJobOfADeletedGroup(t *testing.T) {
 		}
 		return j
 	}
-	preflight := buildPreflightJob("w2", "v1.32.13", "node", "")
+	preflight := buildPreflightJob("w2", "v1.32.13", "node", "", "")
 	preflight.Labels[groupUIDLabel] = "old"
 
 	for name, tc := range map[string]struct {
@@ -732,7 +739,7 @@ func TestAdapter_Abandon(t *testing.T) {
 		"on a live node":   job("live", "mine", ""),
 		"of another group": job("other", "theirs", batchv1.JobFailed),
 	}
-	preflight := buildPreflightJob("live", "v1.32.13", "node", "")
+	preflight := buildPreflightJob("live", "v1.32.13", "node", "", "")
 	preflight.Labels[groupUIDLabel] = "mine"
 	jobs["preflight on a live node"] = preflight
 	etcdCheck := buildEtcdctlHealthCheckJob("live", testEtcdPod("live", "3.5.24-0"))
@@ -741,7 +748,7 @@ func TestAdapter_Abandon(t *testing.T) {
 	// A node name may be longer than a label value, so its Jobs' labels
 	// cannot carry it whole.
 	jobs["on a live node with a long name"] = job(longNodeName, "mine", "")
-	longPreflight := buildPreflightJob(longNodeName, "v1.32.13", "node", "")
+	longPreflight := buildPreflightJob(longNodeName, "v1.32.13", "node", "", "")
 	longPreflight.Labels[groupUIDLabel] = "mine"
 	jobs["preflight on a live node with a long name"] = longPreflight
 	wantKept := map[string]bool{"on a live node": true, "of another group": true, "on a live node with a long name": true}
@@ -940,7 +947,7 @@ func finishPreflightJob(t *testing.T, c client.Client, nodeName string, cond bat
 func TestAdapter_Preflight_ChecksEveryNodeBelowTargetAtOnce(t *testing.T) {
 	const target = preflightTarget
 	c := newAdapterTestClient(
-		nodeAt("cp-1", "v1.30.14"), nodeAt("cp-2", "v1.30.14"), nodeAt("cp-3", target),
+		nodeAt("cp-1", "v1.30.14"), nodeAt("cp-2", "v1.30.14"), nodeAt("cp-3", target), kubeadmConfig(),
 	)
 	group := preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-3", "cp-1", "gone", "cp-2")
 	uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: target}
@@ -1027,7 +1034,7 @@ func TestAdapter_Preflight_ModeForEachNode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newAdapterTestClient(nodeAt("n-1", "v1.30.14"), nodeAt("n-2", "v1.30.14"))
+			c := newAdapterTestClient(nodeAt("n-1", "v1.30.14"), nodeAt("n-2", "v1.30.14"), kubeadmConfig())
 			uc := provider.UpgradeContext{Client: c, Group: tc.group, TargetVersion: target, PreflightNodes: tc.joined}
 			if _, _, err := (&Adapter{}).Preflight(context.Background(), uc); err != nil {
 				t.Fatal(err)
@@ -1045,6 +1052,83 @@ func TestAdapter_Preflight_ModeForEachNode(t *testing.T) {
 				if got := envValue(job.Spec.Template.Spec.Containers[0], "PREFLIGHT_MODE"); got != want {
 					t.Errorf("%s PREFLIGHT_MODE = %q, want %q", node, got, want)
 				}
+			}
+		})
+	}
+}
+
+// testClusterConfiguration stands in for the ClusterConfiguration kubeadm
+// keeps in kube-system/kubeadm-config.
+const testClusterConfiguration = "apiServer: {}\napiVersion: kubeadm.k8s.io/v1beta4\n" +
+	"imageRepository: mirror.example.com/k8s\nkind: ClusterConfiguration\nkubernetesVersion: v1.30.14\n"
+
+func kubeadmConfig() *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		Name: kubeadmConfigName, Namespace: kubeadmConfigNamespace,
+		Data: map[string]string{"ClusterConfiguration": testClusterConfiguration},
+	}
+}
+
+// TestAdapter_Preflight_PullsControlPlaneImages: a control-plane node's
+// preflight gets the cluster's ClusterConfiguration, from which it lists
+// and pulls the target images before any node is touched; a worker's does
+// not. Without a ClusterConfiguration to read, the upgrade cannot go ahead,
+// and says why.
+func TestAdapter_Preflight_PullsControlPlaneImages(t *testing.T) {
+	const target = preflightTarget
+	t.Run("control plane and workers", func(t *testing.T) {
+		c := newAdapterTestClient(nodeAt("cp-1", "v1.30.14"), nodeAt("w-1", "v1.30.14"), kubeadmConfig())
+		for node, role := range map[string]upgradev1alpha1.NodeGroupRole{
+			"cp-1": upgradev1alpha1.RoleControlPlane, "w-1": upgradev1alpha1.RoleWorker,
+		} {
+			uc := provider.UpgradeContext{Client: c, Group: preflightGroup(role, node), TargetVersion: target}
+			if _, failure, err := (&Adapter{}).Preflight(context.Background(), uc); err != nil || failure != "" {
+				t.Fatalf("%s: got (%q, %v)", node, failure, err)
+			}
+		}
+		cp, _ := getPreflightJob(t, c, "cp-1", target)
+		container := cp.Spec.Template.Spec.Containers[0]
+		if got := envValue(container, clusterConfigurationEnv); got != testClusterConfiguration {
+			t.Errorf("control-plane %s = %q, want the cluster's ClusterConfiguration", clusterConfigurationEnv, got)
+		}
+		if got := envValue(container, imagePullBudgetEnv); got != strconv.Itoa(int(imagePullBudget/time.Second)) {
+			t.Errorf("%s = %q, want %s in seconds", imagePullBudgetEnv, got, imagePullBudget)
+		}
+		w, _ := getPreflightJob(t, c, "w-1", target)
+		for _, name := range []string{clusterConfigurationEnv, imagePullBudgetEnv} {
+			if got := envValue(w.Spec.Template.Spec.Containers[0], name); got != "" {
+				t.Errorf("worker preflight has %s=%q; workers pull no control-plane images", name, got)
+			}
+		}
+	})
+
+	forbidden := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+		obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*corev1.ConfigMap); ok {
+			return apierrors.NewForbidden(corev1.Resource("configmaps"), key.Name, errors.New("no RBAC"))
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}}
+	for _, tc := range []struct {
+		name   string
+		client client.Client
+		want   string
+	}{
+		{"no kubeadm-config", newAdapterTestClient(nodeAt("cp-1", "v1.30.14")), "kube-system/kubeadm-config does not exist"},
+		{"not allowed to read it", fake.NewClientBuilder().WithScheme(adapterTestScheme()).
+			WithObjects(nodeAt("cp-1", "v1.30.14"), kubeadmConfig()).WithInterceptorFuncs(forbidden).Build(),
+			"cannot read kube-system/kubeadm-config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uc := provider.UpgradeContext{
+				Client: tc.client, Group: preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-1"), TargetVersion: target,
+			}
+			done, failure, err := (&Adapter{}).Preflight(context.Background(), uc)
+			if err != nil || !done || !strings.Contains(failure, tc.want) {
+				t.Fatalf("got (%v, %q, %v), want a finished refusal containing %q", done, failure, err, tc.want)
+			}
+			if _, ok := getPreflightJob(t, tc.client, "cp-1", target); ok {
+				t.Errorf("expected no preflight job without a ClusterConfiguration")
 			}
 		})
 	}
@@ -1090,7 +1174,7 @@ func TestAdapter_Preflight_ReportsWhichNodeRefusedAndWhy(t *testing.T) {
 // result says nothing about the node now.
 func TestAdapter_Preflight_ReplacesAnotherUpgradesJob(t *testing.T) {
 	const target = preflightTarget
-	old := buildPreflightJob("w-1", target, "node", "")
+	old := buildPreflightJob("w-1", target, "node", "", "")
 	old.Labels[groupUIDLabel] = "old-group"
 	old.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
 	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), old)

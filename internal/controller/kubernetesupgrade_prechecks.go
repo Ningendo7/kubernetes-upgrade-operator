@@ -121,11 +121,11 @@ const (
 	preflightConditionType = "Preflight"
 	preflightPollInterval  = 10 * time.Second
 	// preflightTimeout bounds the wait for every group's preflight. It is
-	// longer than a kubeadm preflight Job can run (two pods of 10 minutes),
+	// longer than a kubeadm preflight Job can run (two pods of 16 minutes),
 	// so a Job that fails reports its own reason first, and reaching this
 	// means checks that could not even start, such as a Job pod that never
 	// schedules.
-	preflightTimeout = 25 * time.Minute
+	preflightTimeout = 35 * time.Minute
 )
 
 // preflightGroups runs each discovered group's adapter preflight (see

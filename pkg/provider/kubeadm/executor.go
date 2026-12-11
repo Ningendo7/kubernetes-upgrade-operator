@@ -337,10 +337,24 @@ func buildUpgradeJob(
 // below 1 KB/s, with 5 seconds between them.
 const fetchWorstCase = 4*time.Minute + 3*5*time.Second
 
+// imagePullBudget bounds how long a control-plane node's preflight spends
+// pulling the target control-plane images, all attempts together, so a
+// stalled registry fails the pod with a reason before its deadline. A
+// control plane's images are a few hundred MB.
+const imagePullBudget = 6 * time.Minute
+
 // preflightJobDeadline bounds one preflight pod. It leaves room for a
 // stalled kubeadm download to give up by itself and report why, which a
-// pod killed at its deadline cannot, and then for kubeadm's checks.
-const preflightJobDeadline = 10 * time.Minute
+// pod killed at its deadline cannot, then for kubeadm's checks, and then
+// for the image pulls.
+const preflightJobDeadline = 10*time.Minute + imagePullBudget
+
+// Environment of a control-plane node's preflight Job for the image pulls
+// (see images/kubeadm-executor/preflight.sh).
+const (
+	clusterConfigurationEnv = "CLUSTER_CONFIGURATION"
+	imagePullBudgetEnv      = "IMAGE_PULL_BUDGET_SECONDS"
+)
 
 // preflightJobName names the preflight Job for a node and target, the same
 // way jobNameFor does for upgrade Jobs.
@@ -351,13 +365,21 @@ func preflightJobName(nodeName, targetVersion string) string {
 }
 
 // buildPreflightJob constructs the Job that runs the target kubeadm's
-// preflight checks on nodeName without changing anything (see
-// images/kubeadm-executor/preflight.sh). It runs in the same pod as an
-// upgrade Job, so its checks see what the upgrade will see: a check that
-// passes for a more privileged process could still fail the upgrade.
-// mode is the kubeadm command the upgrade will run on the node, "apply"
-// or "node".
-func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA string) *batchv1.Job {
+// preflight checks on nodeName (see images/kubeadm-executor/preflight.sh).
+// It runs in the same pod as an upgrade Job, so its checks see what the
+// upgrade will see: a check that passes for a more privileged process could
+// still fail the upgrade. mode is the kubeadm command the upgrade will run
+// on the node, "apply" or "node". clusterConfig, the cluster's
+// ClusterConfiguration, is given for a control-plane node only, and has the
+// Job pull the target control-plane images; it changes nothing else.
+func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA, clusterConfig string) *batchv1.Job {
+	var pullEnv []corev1.EnvVar
+	if clusterConfig != "" {
+		pullEnv = []corev1.EnvVar{
+			{Name: clusterConfigurationEnv, Value: clusterConfig},
+			{Name: imagePullBudgetEnv, Value: strconv.Itoa(int(imagePullBudget / time.Second))},
+		}
+	}
 	return newExecutorJob(executorJobSpec{
 		name:          preflightJobName(nodeName, targetVersion),
 		nodeName:      nodeName,
@@ -375,7 +397,7 @@ func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA string) *batchv
 			{Name: "PREFLIGHT_MODE", Value: mode},
 			{Name: "KUBEADM_SHA256", Value: kubeadmSHA},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
-		}, ignorePreflightEnv()...),
+		}, append(ignorePreflightEnv(), pullEnv...)...),
 	})
 }
 
