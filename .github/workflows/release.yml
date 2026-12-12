@@ -163,6 +163,7 @@ jobs:
     needs: [build-and-push-manager, build-and-push-executor]
     permissions:
       contents: read
+      packages: read # GHCR creates a package private, so a first release's images need a login
     name: Scan both images
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -179,6 +180,8 @@ jobs:
         env:
           MANAGER_DIGEST: ${{ needs.build-and-push-manager.outputs.digest }}
           EXECUTOR_DIGEST: ${{ needs.build-and-push-executor.outputs.digest }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: |
           for ref in "$IMAGE@$MANAGER_DIGEST" "$EXECUTOR@$EXECUTOR_DIGEST"; do
             for platform in linux/amd64 linux/arm64; do
@@ -227,6 +230,8 @@ jobs:
       # so the push is retried.
       - name: Push the chart to GHCR as an OCI artifact
         id: push
+        # pipefail, so a failed push is not hidden behind tee's success.
+        shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
           for attempt in 1 2 3 4 5; do
