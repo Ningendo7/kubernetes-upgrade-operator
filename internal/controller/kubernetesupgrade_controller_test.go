@@ -728,7 +728,12 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				mutate(ku)
 				err := k8sClient.Create(ctx, ku)
 				if err == nil {
+					// Names are reused, and the controller's finalizer keeps a
+					// deleted upgrade until it has been reconciled.
 					Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+					Eventually(func() bool {
+						return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
+					}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
 				}
 				return err
 			}
