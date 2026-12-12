@@ -152,7 +152,9 @@ jobs:
           done
           [[ "$phase" == Complete ]] || { echo "not complete after 40m: $phase"; exit 1; }
           kubectl get nodes
-          [[ -z "$(kubectl get nodes -o jsonpath='{.items[*].status.nodeInfo.kubeletVersion}' | tr ' ' '\n' | grep -vx "$target")" ]]
+          if kubectl get nodes -o jsonpath='{.items[*].status.nodeInfo.kubeletVersion}' | tr ' ' '\n' | grep -qvx "$target"; then
+            echo "a kubelet is not at $target"; exit 1
+          fi
 
       # The upgrade carries a finalizer only the running operator removes.
       - name: Uninstall the chart

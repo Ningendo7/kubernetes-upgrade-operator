@@ -31,3 +31,22 @@ jobs:
         run: make shellcheck
       - name: Check for known vulnerabilities
         run: make vulncheck
+
+  # The release workflows run only on a tag, so this is what checks them
+  # before a release does.
+  workflows:
+    permissions:
+      contents: read
+    name: Check the workflow files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint
+        run: hack/install-tool.sh actionlint
+
+      - name: Check the workflow files
+        run: actionlint

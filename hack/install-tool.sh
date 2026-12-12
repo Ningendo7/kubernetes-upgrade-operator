@@ -18,7 +18,7 @@
 # cannot change what runs in a job that holds a registry login.
 #
 # Usage: hack/install-tool.sh <tool> [<dest dir>]   (default /usr/local/bin)
-# Tools: helm kind trivy
+# Tools: helm kind actionlint trivy
 #
 # To bump a tool, change its version and take the new checksums from the
 # publisher's own checksum file (named in the comment on each tool); never
@@ -72,6 +72,18 @@ select_tool() {
 		linux_arm64) sha256=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2 ;;
 		darwin_amd64) sha256=5a99f26f57246dc9319dd294803313197a0f34d33c525b3ea8b655db5916ece0 ;;
 		darwin_arm64) sha256=0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f ;;
+		esac
+		;;
+	actionlint)
+		# actionlint_<version>_checksums.txt on the GitHub release
+		version=1.7.12
+		url="https://github.com/rhysd/actionlint/releases/download/v${version}/actionlint_${version}_${os}_${arch}.tar.gz"
+		member="actionlint"
+		case "$platform" in
+		linux_amd64) sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 ;;
+		linux_arm64) sha256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6 ;;
+		darwin_amd64) sha256=5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644 ;;
+		darwin_arm64) sha256=aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f ;;
 		esac
 		;;
 	trivy)
