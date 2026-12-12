@@ -1,0 +1,18 @@
+{{- /*
+  rbac.namespaced would grant the manager a Role in the release namespace,
+  but it watches nodes and two cluster-scoped kinds, so it could not run.
+
+  The executor Jobs run in kubernetes-upgrade-operator-executor, which this
+  chart creates under that name, and kubeadm keeps its configuration in
+  kube-system. Moving either Role elsewhere through rbac.roleNamespaces would
+  leave the manager without the access it needs.
+*/ -}}
+{{- if .Values.rbac.namespaced }}
+{{- fail "rbac.namespaced is not supported: the manager needs cluster-wide access, so a namespaced Role cannot work. Remove the value." }}
+{{- end }}
+{{- range $role, $namespace := dict "executor-jobs-role" "kubernetes-upgrade-operator-executor" "executor-jobs-rolebinding" "kubernetes-upgrade-operator-executor" "kubeadm-config-reader-role" "kube-system" "kubeadm-config-reader-rolebinding" "kube-system" }}
+{{- $set := index $.Values.rbac.roleNamespaces $role | default $namespace }}
+{{- if ne $set $namespace }}
+{{- fail (printf "rbac.roleNamespaces.%s must be %s, not %s." $role $namespace $set) }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,52 @@
+name: Manifests Drift
+
+# Catches two related failure modes in one job: a kubebuilder marker
+# (+kubebuilder:validation, +kubebuilder:rbac, ...) changed in Go source
+# without make manifests generate being run again, so config/ and the
+# generated deepcopy code are stale; and config/ changed without the Helm
+# chart being regenerated from it, which the chart cannot notice by itself.
+# Regenerating both and diffing against what is committed is the only way to
+# know neither happened.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+# A newer push to the same pull request supersedes the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  drift:
+    permissions:
+      contents: read
+    name: Manifests drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Regenerate manifests, deepcopy code, and the Helm chart
+        run: make manifests generate helm-generate
+
+      - name: Fail if regenerating changed anything
+        run: |
+          if ! git diff --quiet || [ -n "$(git status --porcelain)" ]; then
+            echo "::error::config/, generated Go code, or charts/chart/ are out of date." \
+              "Run 'make manifests generate helm-generate' locally and commit the result."
+            git status --porcelain
+            git diff
+            exit 1
+          fi

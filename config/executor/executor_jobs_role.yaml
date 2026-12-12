@@ -1,5 +1,5 @@
 # Lets the operator run its executor Jobs (preflight, upgrade, etcd health
-# check) in this namespace and nowhere else. A Job's pod can run as any
+# check, etcd snapshot) in this namespace and nowhere else. A Job's pod can run as any
 # ServiceAccount of its namespace, so the right to create Jobs everywhere
 # would carry the permissions of every ServiceAccount in the cluster. The
 # ServiceAccounts here have none. Written out here rather than generated
@@ -12,7 +12,7 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: kubernetes-upgrade-operator-executor-jobs
+  name: kubernetes-upgrade-operator-executor-jobs-role
   namespace: kubernetes-upgrade-operator-executor
   labels:
     app.kubernetes.io/name: kubernetes-upgrade-operator
@@ -29,7 +29,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: kubernetes-upgrade-operator-executor-jobs
+  name: kubernetes-upgrade-operator-executor-jobs-rolebinding
   namespace: kubernetes-upgrade-operator-executor
   labels:
     app.kubernetes.io/name: kubernetes-upgrade-operator
@@ -38,7 +38,7 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: kubernetes-upgrade-operator-executor-jobs
+  name: kubernetes-upgrade-operator-executor-jobs-role
 subjects:
 - kind: ServiceAccount
   name: kubernetes-upgrade-operator-controller-manager

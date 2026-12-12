@@ -1,0 +1,12 @@
+
+## Executor image, for the Jobs the operator runs on nodes: preflight, the
+## upgrade itself, the etcd health check and the etcd snapshot. They run in
+## the kubernetes-upgrade-operator-executor namespace, which this chart
+## creates.
+##
+executor:
+  image:
+    repository: docker.io/ningendo7/k8s-upgrade-operator-executor
+    ## Image tag (defaults to the manager's, so both come from one release)
+    ##
+    # tag: ""

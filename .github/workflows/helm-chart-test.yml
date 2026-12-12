@@ -1,0 +1,119 @@
+name: Helm Chart Test
+
+# make helm-generate deletes the test-chart.yml the Helm plugin writes, which
+# points at a chart in dist/; this is the workflow for the chart in charts/.
+
+on:
+  push:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  test-chart:
+    permissions:
+      contents: read
+    name: Run on Ubuntu
+    runs-on: ubuntu-latest
+    env:
+      IMG: controller:latest
+      SA: system:serviceaccount:kubernetes-upgrade-operator-system:kubernetes-upgrade-operator-controller-manager
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      # The same pinned and verified kind as the e2e workflow.
+      - name: Install kind
+        env:
+          KIND_VERSION: v0.33.0
+          KIND_SHA256_AMD64: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+          KIND_SHA256_ARM64: 20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+        run: |
+          ARCH=$(go env GOARCH)
+          case "${ARCH}" in
+            amd64) SUM="${KIND_SHA256_AMD64}" ;;
+            arm64) SUM="${KIND_SHA256_ARM64}" ;;
+            *) echo "no pinned kind checksum for ${ARCH}"; exit 1 ;;
+          esac
+          curl -fsSLo ./kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-${ARCH}"
+          echo "${SUM}  ./kind" | sha256sum -c -
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+
+      - name: Install Helm
+        run: make install-helm
+
+      - name: Lint Helm Chart
+        run: helm lint ./charts/chart
+
+      - name: The executor namespace and ServiceAccount render as in config/executor
+        run: |
+          out=$(helm template t ./charts/chart -n kubernetes-upgrade-operator-system -s templates/executor/executor.yaml)
+          grep -q "pod-security.kubernetes.io/enforce: privileged" <<<"$out"
+          grep -q "automountServiceAccountToken: false" <<<"$out"
+
+      - name: The executor image follows the manager's tag
+        run: |
+          helm template t ./charts/chart --set manager.image.tag=v9.9.9 \
+            | grep -q '"docker.io/ningendo7/k8s-upgrade-operator-executor:v9.9.9"'
+          helm template t ./charts/chart --set manager.image.tag=v9.9.9 --set executor.image.tag=v1.0.0 \
+            | grep -q '"docker.io/ningendo7/k8s-upgrade-operator-executor:v1.0.0"'
+          helm template t ./charts/chart | grep -q '"docker.io/ningendo7/k8s-upgrade-operator-executor:latest"'
+
+      # set -e ignores a command negated with !, so each refusal is checked
+      # by hand.
+      - name: Settings the manager cannot run with are refused
+        run: |
+          refused() {
+            if helm template t ./charts/chart "$@" >/dev/null; then echo "rendered with $*"; exit 1; fi
+          }
+          refused --set rbac.namespaced=true
+          refused --set 'rbac.roleNamespaces.executor-jobs-role=default'
+          refused --set 'rbac.roleNamespaces.kubeadm-config-reader-role=default'
+
+      - name: Create kind cluster
+        run: kind create cluster
+
+      - name: Prepare kubernetes-upgrade-operator
+        run: |
+          go mod tidy
+          make docker-build
+          kind load docker-image "$IMG"
+
+      - name: Deploy manager via Helm
+        run: make helm-deploy
+
+      - name: Check Helm release status
+        run: make helm-status
+
+      # What the manager's ServiceAccount may do, as the API server decides it
+      # for the RBAC the chart installed.
+      - name: The manager has the access it needs, and no more
+        run: |
+          allowed() { [ "$(kubectl auth can-i "$@" --as="$SA")" = yes ] || { echo "denied: $*"; exit 1; }; }
+          denied() { [ "$(kubectl auth can-i "$@" --as="$SA")" = no ] || { echo "allowed: $*"; exit 1; }; }
+          allowed create jobs -n kubernetes-upgrade-operator-executor
+          allowed get pods/log -n kubernetes-upgrade-operator-executor
+          allowed get configmap/kubeadm-config -n kube-system
+          allowed patch nodes
+          allowed update leases -n kubernetes-upgrade-operator-system
+          denied create jobs -n kube-system
+          denied create jobs -n default
+          denied get configmap/kube-proxy -n kube-system
+          denied update leases -n kube-node-lease
+
+      - name: The manager runs without a forbidden request
+        run: |
+          kubectl -n kubernetes-upgrade-operator-system wait --for=condition=Available \
+            deployment/kubernetes-upgrade-operator-controller-manager --timeout=120s
+          sleep 20
+          logs=$(kubectl -n kubernetes-upgrade-operator-system logs deployment/kubernetes-upgrade-operator-controller-manager)
+          if grep -i forbidden <<<"$logs"; then exit 1; fi
+          grep -q "became leader" <<<"$logs"

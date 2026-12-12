@@ -1,0 +1,514 @@
+{{- if .Values.crd.enabled }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: kubernetesupgrades.upgrade.k8s-upgrade-operator
+spec:
+  group: upgrade.k8s-upgrade-operator
+  names:
+    kind: KubernetesUpgrade
+    listKind: KubernetesUpgradeList
+    plural: kubernetesupgrades
+    singular: kubernetesupgrade
+  scope: Cluster
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: KubernetesUpgrade is the Schema for the kubernetesupgrades API
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of KubernetesUpgrade
+            properties:
+              defaults:
+                description: |-
+                  defaults are cluster-wide fallbacks inherited by every discovered
+                  NodeGroupUpgrade child unless overridden per-group.
+                properties:
+                  batchSize:
+                    description: |-
+                      batchSize is how many nodes of a worker group are upgraded at once.
+                      Takes precedence over maxUnavailable.
+                    format: int32
+                    type: integer
+                  drainTimeoutSeconds:
+                    description: |-
+                      drainTimeoutSeconds is how long draining a node may be blocked, for
+                      example by a PodDisruptionBudget, before forceDrainAfterTimeout decides
+                      what happens next.
+                    format: int32
+                    type: integer
+                  forceDrainAfterTimeout:
+                    description: |-
+                      forceDrainAfterTimeout deletes the pods still blocking a drain once
+                      drainTimeoutSeconds passes. When false, the drain keeps retrying and
+                      the upgrade reports it with a DrainStuck condition naming the
+                      blocking pods, until whatever blocks them is relaxed.
+                    type: boolean
+                  maxUnavailable:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      maxUnavailable is how many nodes of a worker group may be upgraded at
+                      once, as a count or a percentage of the group, rounded down but never
+                      below one node. Ignored when batchSize is set. Control-plane groups
+                      always upgrade one node at a time.
+                    x-kubernetes-int-or-string: true
+                  nodeReadyTimeoutSeconds:
+                    description: |-
+                      nodeReadyTimeoutSeconds bounds how long each upgraded batch may take
+                      to come back healthy (Ready at the target version, system pods
+                      running) before its group fails. Defaults to 600 on every group.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              groupOverrides:
+                description: |-
+                  groupOverrides lets you tweak a specific *discovered* node group
+                  (matched by groupName) without hand-authoring the whole child object.
+                  At most one override per group.
+                items:
+                  description: NodeGroupOverride overrides discovery-computed settings
+                    for one named node group.
+                  properties:
+                    batchSize:
+                      description: batchSize overrides spec.defaults.batchSize for
+                        this group.
+                      format: int32
+                      type: integer
+                    groupName:
+                      description: groupName must match a group name produced by discovery.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxUnavailable:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: maxUnavailable overrides spec.defaults.maxUnavailable
+                        for this group.
+                      x-kubernetes-int-or-string: true
+                    pause:
+                      description: pause halts only this group, leaving others to
+                        proceed.
+                      type: boolean
+                    skip:
+                      description: skip excludes this group from the current upgrade
+                        run entirely.
+                      type: boolean
+                    strategy:
+                      description: |-
+                        strategy overrides how the group's nodes are upgraded. Setting it also
+                        confirms a group whose provider was only guessed (heuristic=true).
+                        A strategy the group's provider cannot carry out, or Replace for the
+                        control plane, fails the upgrade before any node is touched.
+                      enum:
+                      - InPlace
+                      - Replace
+                      type: string
+                  required:
+                  - groupName
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - groupName
+                x-kubernetes-list-type: map
+              paused:
+                description: paused halts all reconciliation for this upgrade when
+                  true.
+                type: boolean
+              safety:
+                description: safety holds cluster-wide guardrails for the upgrade.
+                properties:
+                  controlPlaneHealthTimeoutSeconds:
+                    description: |-
+                      controlPlaneHealthTimeoutSeconds bounds how long the control-plane
+                      health and etcd quorum checks may keep failing before a batch starts,
+                      after which the group fails instead of waiting forever. Defaults to
+                      900 on every group.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  skipEtcdSnapshot:
+                    description: |-
+                      skipEtcdSnapshot turns off the etcd snapshot taken on each
+                      control-plane node before a hop upgrades the control plane (see
+                      status.etcdSnapshots). Set it only when etcd is backed up another
+                      way, or a node has no room for a snapshot.
+                    type: boolean
+                type: object
+              scope:
+                description: |-
+                  scope narrows which nodes are considered part of this upgrade.
+                  A nil scope means "every node in the cluster".
+                properties:
+                  nodeSelector:
+                    description: nodeSelector limits which nodes are in scope. Nil
+                      selects all nodes.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                type: object
+              targetVersion:
+                description: |-
+                  targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
+                  It cannot be changed: the upgrade plan is fixed when the upgrade starts, so an
+                  edit would be silently ignored. Create a new KubernetesUpgrade instead.
+                  The leading "v" is optional; a prerelease such as "v1.31.0-rc.1" is
+                  allowed, build metadata is not, since no release is published under it.
+                  Versions the cluster cannot reach from where it is (a downgrade, or too
+                  many minor versions ahead) fail the upgrade before any node is touched,
+                  with the reason in status.message.
+                maxLength: 64
+                minLength: 1
+                pattern: ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$
+                type: string
+                x-kubernetes-validations:
+                - message: targetVersion is immutable; create a new KubernetesUpgrade
+                    to change it
+                  rule: self == oldSelf
+            required:
+            - targetVersion
+            type: object
+          status:
+            description: status defines the observed state of KubernetesUpgrade
+            properties:
+              conditions:
+                description: conditions represent the current state of the KubernetesUpgrade
+                  resource.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              controlPlane:
+                description: controlPlane summarizes the control-plane group during
+                  this hop.
+                properties:
+                  currentNode:
+                    description: currentNode is the control-plane node being upgraded,
+                      if any.
+                    type: string
+                  totalNodes:
+                    description: totalNodes is the number of control-plane nodes.
+                    format: int32
+                    type: integer
+                  upgradedNodes:
+                    description: upgradedNodes is how many of them finished the current
+                      pass.
+                    format: int32
+                    type: integer
+                  version:
+                    description: version is the version the control plane is being
+                      upgraded to.
+                    type: string
+                type: object
+              currentStepIndex:
+                description: currentStepIndex is the index in stepPlan of the hop
+                  in progress.
+                format: int32
+                type: integer
+              discoveredGroups:
+                description: |-
+                  discoveredGroups lists the node groups found in this hop, one per
+                  NodeGroupUpgrade child, with each child's phase.
+                items:
+                  description: DiscoveredGroupStatus is a rollup of one discovered
+                    NodeGroupUpgrade child.
+                  properties:
+                    childRefName:
+                      description: childRefName is the name of the group's NodeGroupUpgrade.
+                      type: string
+                    heuristic:
+                      description: |-
+                        heuristic is true when this group's provider classification is a
+                        best-effort guess rather than a confident signal (e.g. a node with an
+                        AWS providerID but no EKS node-group label could be a self-managed
+                        ASG or a manually kubeadm-joined instance on AWS hardware). Review
+                        groups with heuristic=true and consider the
+                        upgrade.k8s-upgrade-operator/provider-override annotation if the
+                        guessed provider is wrong for your environment.
+                      type: boolean
+                    name:
+                      description: name is the group name discovery produced; groupOverrides
+                        match on it.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    nodeCount:
+                      description: nodeCount is the number of nodes in the group.
+                      format: int32
+                      type: integer
+                    phase:
+                      description: phase mirrors the child NodeGroupUpgrade's status.phase.
+                      type: string
+                    provider:
+                      description: provider is the provider the group's nodes were
+                        classified as.
+                      enum:
+                      - Kubeadm
+                      - AWSEKSManagedNodeGroup
+                      - AWSAutoScalingGroup
+                      - LinodeLKE
+                      - Generic
+                      type: string
+                    role:
+                      description: role says whether the group holds control-plane
+                        or worker nodes.
+                      enum:
+                      - ControlPlane
+                      - Worker
+                      type: string
+                    strategy:
+                      description: strategy is how the group's nodes are upgraded.
+                      enum:
+                      - InPlace
+                      - Replace
+                      type: string
+                  required:
+                  - name
+                  - provider
+                  - role
+                  - strategy
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              etcdSnapshots:
+                description: |-
+                  etcdSnapshots lists the etcd snapshots taken before each hop upgraded
+                  the control plane, one per control-plane node, to restore from if an
+                  upgrade goes wrong.
+                items:
+                  description: |-
+                    EtcdSnapshot is one etcd snapshot taken before a hop upgraded the
+                    control plane, kept on the node it was taken from.
+                  properties:
+                    node:
+                      description: |-
+                        node is the control-plane node whose etcd member the snapshot was
+                        taken from, and which holds the file.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    path:
+                      description: path is the snapshot file on that node.
+                      maxLength: 4096
+                      minLength: 1
+                      type: string
+                    revision:
+                      description: revision is the etcd revision the snapshot holds.
+                      format: int64
+                      type: integer
+                    sizeBytes:
+                      description: sizeBytes is the size of the snapshot file.
+                      format: int64
+                      type: integer
+                    takenAt:
+                      description: takenAt is when the snapshot was finished.
+                      format: date-time
+                      type: string
+                    toVersion:
+                      description: toVersion is the version of the hop the snapshot
+                        was taken before.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                  required:
+                  - node
+                  - path
+                  - takenAt
+                  - toVersion
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              message:
+                description: |-
+                  message explains the current phase in a sentence, including why the
+                  upgrade failed or paused.
+                type: string
+              observedGeneration:
+                description: observedGeneration is the spec generation the upgrade
+                  started from.
+                format: int64
+                type: integer
+              phase:
+                description: |-
+                  phase is where the upgrade is in its state machine. Conditions carry
+                  the detail; phase is the one-word summary shown by kubectl get.
+                enum:
+                - Pending
+                - Discovering
+                - Prechecks
+                - ControlPlaneUpgrade
+                - WorkersUpgrade
+                - Postchecks
+                - Complete
+                - Failed
+                - Paused
+                type: string
+              startingVersion:
+                description: startingVersion is captured once, at first reconcile,
+                  as the baseline for stepPlan.
+                type: string
+              stepPlan:
+                description: |-
+                  stepPlan is the computed sequence of single-minor-version hops needed to
+                  reach targetVersion, persisted for idempotency/resumability.
+                items:
+                  description: UpgradeStep is one single-minor-version hop in the
+                    overall upgrade.
+                  properties:
+                    completedAt:
+                      description: completedAt is when every group reached toVersion.
+                      format: date-time
+                      type: string
+                    fromVersion:
+                      description: fromVersion is the version the cluster is on when
+                        this hop starts.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    toVersion:
+                      description: toVersion is the version this hop upgrades to.
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                  required:
+                  - fromVersion
+                  - toVersion
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: 'name must be no more than 63 characters: it is the value of a
+            label on the upgrade''s NodeGroupUpgrades'
+          rule: size(self.metadata.name) <= 63
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

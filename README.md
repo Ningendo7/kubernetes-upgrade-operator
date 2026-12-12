@@ -22,6 +22,23 @@ Two CRDs, two controllers, one provider-adapter interface: a top-level `Kubernet
 
 See **[docs/architecture.md](docs/architecture.md)** for the full state machines, the discovery mechanism that keeps the CR small, and the safety mechanics (control-plane sequencing, the etcd health check, drain policy, mutual exclusion). See **[SECURITY.md](SECURITY.md)** for the reasoning behind the executor Job — this operator's single highest-risk operation — including alternatives considered and why they weren't chosen.
 
+## Installing
+
+Install the operator with its Helm chart:
+
+```sh
+helm install kubernetes-upgrade-operator ./charts/chart \
+  --namespace kubernetes-upgrade-operator-system --create-namespace
+```
+
+The chart installs the two CRDs, the manager and its RBAC. It also creates the `kubernetes-upgrade-operator-executor` namespace, where the operator runs the Jobs that check and upgrade nodes. That namespace runs at the `privileged` Pod Security Standard, and the operator may create Jobs only there (see [SECURITY.md](SECURITY.md)). The chart also adds a Role in `kube-system` that lets the operator read the `kubeadm-config` ConfigMap and nothing else there. Uninstalling keeps the CRDs, and with them every upgrade's record.
+
+- **Images:** `manager.image` sets the manager and `executor.image` the executor. The executor's tag follows the manager's unless set, so both come from one release. The chart in the repository is version `0.0.0-dev` and defaults both to `latest`.
+- **Settings:** `manager.envOverrides` sets the manager's environment, for example `KUBEADM_IGNORE_PREFLIGHT_ERRORS` or the download mirrors described in SECURITY.md.
+- **Without Helm:** `kustomize build config/executor` and `kustomize build config/default` produce the same objects; apply both.
+
+The chart is generated from `config/` by `make helm-generate`, which also reapplies what the chart adds. CI fails when the committed chart differs from a fresh one.
+
 ## Provider support
 
 | Provider | Strategy default | Status |

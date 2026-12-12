@@ -1,0 +1,19 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/component: executor
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "executor-jobs-rolebinding" "context" $) }}
+  namespace: {{ index .Values.rbac.roleNamespaces "executor-jobs-rolebinding" | default "kubernetes-upgrade-operator-executor" }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "executor-jobs-role" "context" $) }}
+subjects:
+- kind: ServiceAccount
+  name: {{ include "kubernetes-upgrade-operator.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}

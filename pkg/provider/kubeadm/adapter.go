@@ -308,7 +308,7 @@ func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (conf
 			kubeadmConfigNamespace, kubeadmConfigName), nil
 	case apierrors.IsForbidden(err):
 		return "", fmt.Sprintf("cannot read %s/%s to list the control-plane images to pull; "+
-			"its Role and RoleBinding are installed with config/executor: %v",
+			"its Role and RoleBinding are installed by the Helm chart, or with config/executor: %v",
 			kubeadmConfigNamespace, kubeadmConfigName, err), nil
 	case err != nil:
 		return "", "", fmt.Errorf("getting %s/%s: %w", kubeadmConfigNamespace, kubeadmConfigName, err)

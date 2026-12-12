@@ -1,0 +1,36 @@
+{{- /*
+  The namespace the executor Jobs run in, and the ServiceAccount they run as,
+  as in config/executor. The plugin that generates the rest of this chart
+  leaves Namespaces out, and this ServiceAccount with them, so they are
+  written here.
+
+  The namespace runs at the "privileged" Pod Security Standard: the Jobs
+  re-enter the host's namespaces to upgrade it. Nothing else runs here.
+
+  The ServiceAccount has no RoleBinding anywhere and mounts no token: the
+  Jobs never talk to the Kubernetes API.
+*/ -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubernetes-upgrade-operator-executor
+  labels:
+    app.kubernetes.io/component: executor
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubernetes-upgrade-operator-executor
+  namespace: kubernetes-upgrade-operator-executor
+  labels:
+    app.kubernetes.io/component: executor
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+automountServiceAccountToken: false

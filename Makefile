@@ -253,6 +253,7 @@ CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 GOVULNCHECK ?= $(LOCALBIN)/govulncheck
+KUBEBUILDER ?= $(LOCALBIN)/kubebuilder
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.8.1
@@ -271,6 +272,8 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
 GOLANGCI_LINT_VERSION ?= v2.15.0
 GOVULNCHECK_VERSION ?= v1.10.0
 SHELLCHECK_VERSION ?= v0.11.0
+# The version in PROJECT (cliVersion), which kubebuilder rewrites to its own.
+KUBEBUILDER_VERSION ?= v4.15.0
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)
@@ -298,6 +301,11 @@ $(ENVTEST): $(LOCALBIN)
 govulncheck: $(GOVULNCHECK) ## Download govulncheck locally if necessary.
 $(GOVULNCHECK): $(LOCALBIN)
 	$(call go-install-tool,$(GOVULNCHECK),golang.org/x/vuln/cmd/govulncheck,$(GOVULNCHECK_VERSION))
+
+.PHONY: kubebuilder
+kubebuilder: $(KUBEBUILDER) ## Download kubebuilder locally if necessary.
+$(KUBEBUILDER): $(LOCALBIN)
+	$(call go-install-tool,$(KUBEBUILDER),sigs.k8s.io/kubebuilder/v4,$(KUBEBUILDER_VERSION))
 
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
@@ -328,3 +336,78 @@ endef
 define gomodver
 $(shell go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' $(1) 2>/dev/null)
 endef
+
+##@ Helm Deployment
+
+## Helm binary to use for deploying the chart
+HELM ?= helm
+## Namespace to deploy the Helm release
+HELM_NAMESPACE ?= kubernetes-upgrade-operator-system
+## Name of the Helm release
+HELM_RELEASE ?= kubernetes-upgrade-operator
+## Path to the Helm chart directory
+HELM_CHART_DIR ?= charts/chart
+## Additional arguments to pass to helm commands
+HELM_EXTRA_ARGS ?=
+
+.PHONY: helm-generate
+helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in charts/ from config/, then reapply what the chart adds. Manifests Drift CI fails when the committed chart differs from this.
+	@# The plugin runs make build-installer, which pins IMG into
+	@# config/manager/kustomization.yaml. That file is put back as it was.
+	@cp config/manager/kustomization.yaml "$(LOCALBIN)/kustomization.yaml.keep"
+	@"$(KUBEBUILDER)" edit --plugins=helm/v2-alpha --output-dir=charts --force; \
+		s=$$?; mv "$(LOCALBIN)/kustomization.yaml.keep" config/manager/kustomization.yaml; exit $$s
+	@# The plugin writes a workflow for a chart in dist/, whatever the output
+	@# directory. helm-chart-test.yml is the one this chart is tested by.
+	rm -f .github/workflows/test-chart.yml
+	@# manager.image: the plugin's "controller" cannot be pulled. A release
+	@# packages the chart at its own version and tags the images
+	@# v<version>; the chart in the repository is 0.0.0-dev and takes latest.
+	sed -i 's|^    repository: controller$$|    repository: docker.io/ningendo7/k8s-upgrade-operator|' charts/chart/values.yaml
+	sed -i 's@## Image tag (defaults to Chart.appVersion if not set)@## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)@' charts/chart/values.yaml
+	sed -i 's@{{ .Values.manager.image.tag | default .Chart.AppVersion }}@{{ include "kubernetes-upgrade-operator.imageTag" . }}@' charts/chart/templates/manager/manager.yaml
+	@# EXECUTOR_IMAGE: from executor.image, at the manager's tag unless one
+	@# is set, so a release never pairs its manager with another release's
+	@# executor. It is always set, so env is never empty.
+	sed -i '/^    - name: EXECUTOR_IMAGE$$/,+1d' charts/chart/values.yaml
+	sed -i '/^        env:$$/r hack/helm/manager-executor-env.yaml' charts/chart/templates/manager/manager.yaml
+	sed -i '/^          \[\]$$/d' charts/chart/templates/manager/manager.yaml
+	cat hack/helm/values-executor.yaml >> charts/chart/values.yaml
+	@# rbac.namespaced: a Role in the release namespace cannot work, as the
+	@# operator watches nodes and two cluster-scoped kinds. The value is
+	@# dropped; templates/validate.yaml fails a release that sets it.
+	sed -i '/^  ## RBAC resource scope$$/,/^$$/d' charts/chart/values.yaml
+
+.PHONY: install-helm
+install-helm: ## Install the latest version of Helm.
+	@command -v $(HELM) >/dev/null 2>&1 || { \
+		echo "Installing Helm..." && \
+		curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash; \
+	}
+
+.PHONY: helm-deploy
+helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
+	$(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
+		--namespace $(HELM_NAMESPACE) \
+		--create-namespace \
+		--set manager.image.repository=$${IMG%:*} \
+		--set manager.image.tag=$${IMG##*:} \
+		--wait \
+		--timeout 5m \
+		$(HELM_EXTRA_ARGS)
+
+.PHONY: helm-uninstall
+helm-uninstall: ## Uninstall the Helm release from the K8s cluster.
+	$(HELM) uninstall $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-status
+helm-status: ## Show Helm release status.
+	$(HELM) status $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-history
+helm-history: ## Show Helm release history.
+	$(HELM) history $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-rollback
+helm-rollback: ## Rollback to previous Helm release.
+	$(HELM) rollback $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)

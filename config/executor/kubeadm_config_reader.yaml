@@ -1,13 +1,13 @@
 # Lets the operator read the one ConfigMap in which kubeadm keeps the
 # cluster's ClusterConfiguration. A control-plane node's preflight lists the
 # target control-plane images from it and pulls them before any node is
-# touched. Written out here rather than generated from a +kubebuilder:rbac
+# touched, and checks the certificates in its certificatesDir. Written out here rather than generated from a +kubebuilder:rbac
 # marker: config/default puts everything it builds in the operator's own
 # namespace, and this Role has to be in kube-system.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: kubernetes-upgrade-operator-kubeadm-config-reader
+  name: kubernetes-upgrade-operator-kubeadm-config-reader-role
   namespace: kube-system
   labels:
     app.kubernetes.io/name: kubernetes-upgrade-operator
@@ -21,7 +21,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: kubernetes-upgrade-operator-kubeadm-config-reader
+  name: kubernetes-upgrade-operator-kubeadm-config-reader-rolebinding
   namespace: kube-system
   labels:
     app.kubernetes.io/name: kubernetes-upgrade-operator
@@ -29,7 +29,7 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: kubernetes-upgrade-operator-kubeadm-config-reader
+  name: kubernetes-upgrade-operator-kubeadm-config-reader-role
 subjects:
 - kind: ServiceAccount
   name: kubernetes-upgrade-operator-controller-manager

@@ -1,0 +1,93 @@
+apiVersion: rbac.authorization.k8s.io/v1
+{{- if .Values.rbac.namespaced }}
+kind: Role
+{{- else }}
+kind: ClusterRole
+{{- end }}
+metadata:
+{{- if .Values.rbac.namespaced }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "manager-role" "context" $) }}
+rules:
+- nonResourceURLs:
+  - /healthz/etcd
+  - /version
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/eviction
+  verbs:
+  - create
+- apiGroups:
+  - apps
+  resources:
+  - daemonsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - upgrade.k8s-upgrade-operator
+  resources:
+  - kubernetesupgrades
+  - nodegroupupgrades
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - upgrade.k8s-upgrade-operator
+  resources:
+  - kubernetesupgrades/finalizers
+  - nodegroupupgrades/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - upgrade.k8s-upgrade-operator
+  resources:
+  - kubernetesupgrades/status
+  - nodegroupupgrades/status
+  verbs:
+  - get
+  - patch
+  - update

@@ -28,3 +28,6 @@ go.work
 
 # Kubeconfig might contain secrets
 *.kubeconfig
+
+# Written by make build-installer, which make helm-generate runs.
+/dist/
