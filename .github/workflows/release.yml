@@ -1,0 +1,347 @@
+name: Release
+
+# Triggered by pushing a semver tag (e.g. v0.2.0), never by a branch push:
+# cutting a release is a deliberate step, separate from merging to main.
+# Only plain vX.Y.Z tags match; a release candidate such as v1.0.0-rc.1 does
+# not start one. The tagged commit must be on main, and every other check on
+# it must have passed, before anything is built.
+#
+# Two images are released: the manager, and the executor that the manager's
+# Jobs run on nodes. Both are tagged with the release tag, which the chart
+# released with them selects by default. After the images and the chart are
+# pushed, smoke-release.yml installs them as a user would and runs a real
+# upgrade; only if that passes is :latest moved and the Release created.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/ningendo7/kubernetes-upgrade-operator
+  EXECUTOR: ghcr.io/ningendo7/kubernetes-upgrade-operator-executor
+  CHART_OCI: oci://ghcr.io/ningendo7/charts
+  CHART_REF: ghcr.io/ningendo7/charts/kubernetes-upgrade-operator
+
+jobs:
+  wait-for-ci:
+    permissions:
+      checks: read
+      statuses: read
+      contents: read
+    name: Check the tag, then wait for CI on this commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Clone the code with all branches
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Refuse a tag that is not on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main. Releases are cut from main only."
+            exit 1
+          fi
+
+      # The e2e upgrades real Kind clusters and takes the longest.
+      - name: Wait for every other check on this commit to pass
+        uses: lewagon/wait-on-check-action@369769072fe522a3a8a85c03c96af1e5242a1994 # v1.9.1
+        with:
+          ref: ${{ github.sha }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-interval: 30
+          allowed-conclusions: success
+          running-workflow-name: Check the tag, then wait for CI on this commit
+
+  build-and-push-manager:
+    needs: wait-for-ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing with this workflow's own identity
+    name: Build, push and sign the manager image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Built with provenance and an SBOM attached to the image in the registry.
+      - name: Build and push the multi-platform manager image
+        env:
+          TAG: ${{ github.ref_name }}
+        run: make docker-buildx IMG="$IMAGE:$TAG"
+
+      - name: Read the digest that was pushed
+        id: digest
+        run: echo "digest=$(jq -r '."containerimage.digest"' dist/image-metadata.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.3
+
+      - name: Sign the image by digest
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+  build-and-push-executor:
+    needs: wait-for-ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing with this workflow's own identity
+    name: Build, push and sign the executor image
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # The executor image installs packages for each platform it is built
+      # for, which runs that platform's binaries.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the multi-platform executor image
+        env:
+          TAG: ${{ github.ref_name }}
+        run: make docker-buildx-executor EXECUTOR_IMG="$EXECUTOR:$TAG"
+
+      - name: Read the digest that was pushed
+        id: digest
+        run: echo "digest=$(jq -r '."containerimage.digest"' dist/executor-image-metadata.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.3
+
+      - name: Sign the image by digest
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+        run: cosign sign --yes "$EXECUTOR@$DIGEST"
+
+  # The images are in the registry under this tag but nothing points at them
+  # yet (:latest and the Release come after the smoke test), so a finding
+  # here leaves an unreferenced tag to fix forward. Every published platform
+  # of both images is scanned; the executor runs privileged on every node.
+  scan-images:
+    needs: [build-and-push-manager, build-and-push-executor]
+    permissions:
+      contents: read
+    name: Scan both images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        run: hack/install-tool.sh trivy
+
+      - name: Fail on a fixable high or critical vulnerability
+        env:
+          MANAGER_DIGEST: ${{ needs.build-and-push-manager.outputs.digest }}
+          EXECUTOR_DIGEST: ${{ needs.build-and-push-executor.outputs.digest }}
+        run: |
+          for ref in "$IMAGE@$MANAGER_DIGEST" "$EXECUTOR@$EXECUTOR_DIGEST"; do
+            for platform in linux/amd64 linux/arm64; do
+              trivy image --no-progress --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+                --platform "$platform" "$ref"
+            done
+          done
+
+  build-and-release-chart:
+    needs: wait-for-ci
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless signing with this workflow's own identity
+    name: Package, push and sign the Helm chart
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # The pinned, checksum-verified Helm, not whatever the runner has.
+      - name: Install Helm
+        run: hack/install-tool.sh helm
+
+      # The chart's version and appVersion are the tag without its "v"; the
+      # chart prepends it again to select both images.
+      - name: Package the chart, versioned from this tag
+        run: |
+          mkdir -p dist/chart
+          helm package charts/chart \
+            --version "${GITHUB_REF_NAME#v}" \
+            --app-version "${GITHUB_REF_NAME#v}" \
+            --destination dist/chart
+
+      - name: Log in to GHCR for the OCI chart push
+        env:
+          ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | helm registry login ghcr.io --username "$ACTOR" --password-stdin
+
+      # The first push to a new OCI repository on GHCR can be followed by a
+      # GET that 404s before the registry has indexed it (helm/helm#31348),
+      # so the push is retried.
+      - name: Push the chart to GHCR as an OCI artifact
+        id: push
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for attempt in 1 2 3 4 5; do
+            if helm push "dist/chart/kubernetes-upgrade-operator-${version}.tgz" "$CHART_OCI" 2>&1 | tee "$RUNNER_TEMP/push.log"; then
+              digest=$(sed -n 's/^Digest: //p' "$RUNNER_TEMP/push.log")
+              if [ -z "$digest" ]; then
+                echo "::error::helm push did not report a digest"
+                exit 1
+              fi
+              echo "digest=$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "helm push attempt $attempt failed, retrying in 10s..."
+            sleep 10
+          done
+          exit 1
+
+      # cosign reads the Docker credential store, which helm's login does not write.
+      - name: Log in to GHCR for signing
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.3
+
+      - name: Sign the chart by digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$CHART_REF@$DIGEST"
+
+      - name: Upload the packaged chart for the release step
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chart-package
+          path: dist/chart/*.tgz
+          retention-days: 7
+
+  # Between publishing and advertising: the images and the chart are in the
+  # registry under this tag, but nothing points users at them yet. A failure
+  # here leaves an unreferenced tag to fix forward, not a broken release
+  # people have already pulled.
+  smoke-test:
+    needs: [build-and-push-manager, build-and-push-executor, build-and-release-chart, scan-images]
+    permissions:
+      contents: read
+    name: Smoke-test the published artifacts
+    uses: ./.github/workflows/smoke-release.yml
+    with:
+      version: ${{ github.ref_name }}
+
+  alias-latest:
+    needs: smoke-test
+    permissions:
+      contents: read
+      packages: write
+    name: Point :latest at this release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Alias :latest to this release's images, without rebuilding
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$TAG"
+          docker buildx imagetools create --tag "$EXECUTOR:latest" "$EXECUTOR:$TAG"
+
+  create-release:
+    needs: [smoke-test, alias-latest]
+    permissions:
+      contents: write
+    name: Create the GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      # Both images at this release's tag: EXECUTOR_IMG follows IMG's tag.
+      - name: Build the consolidated install.yaml for this release's images
+        env:
+          TAG: ${{ github.ref_name }}
+        run: make build-installer IMG="$IMAGE:$TAG"
+
+      - name: Download the packaged chart
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chart-package
+          path: dist/chart
+
+      - name: Create the GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          generate_release_notes: true
+          files: |
+            dist/install.yaml
+            dist/chart/*.tgz

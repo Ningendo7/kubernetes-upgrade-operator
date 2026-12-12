@@ -132,10 +132,12 @@ var _ = Describe("Manager", Ordered, func() {
 	AfterEach(func() {
 		specReport := CurrentSpecReport()
 		if specReport.Failed() {
-			// By Deployment, not the pod name seen earlier: the upgrade
-			// spec replaces the pod, and the kubelet upgrade restarts it.
+			// By label, not the pod name seen earlier: the upgrade spec
+			// replaces the pods, the kubelet upgrade restarts them, and
+			// either replica can hold the lease.
 			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", "deployment/"+managerDeployment, "-n", namespace, "--tail=500")
+			cmd := exec.Command("kubectl", "logs", "-l", "control-plane=controller-manager", "-n", namespace,
+				"--prefix", "--tail=500")
 			controllerLogs, err := utils.Run(cmd)
 			if err == nil {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
@@ -192,18 +194,24 @@ var _ = Describe("Manager", Ordered, func() {
 				podOutput, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod information")
 				podNames := utils.GetNonEmptyLines(podOutput)
-				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
+				replicas, err := kubectl("-n", namespace, "get", "deployment", managerDeployment,
+					"-o", "jsonpath={.spec.replicas}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(fmt.Sprint(len(podNames))).To(Equal(replicas), "expected one pod per replica")
+				// Any of them serves metrics: only the reconcilers wait for the lease.
 				controllerPodName = podNames[0]
 				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
 
-				By("validating the pod's status")
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
+				By("validating the pods' status")
+				for _, name := range podNames {
+					cmd = exec.Command("kubectl", "get",
+						"pods", name, "-o", "jsonpath={.status.phase}",
+						"-n", namespace,
+					)
+					output, err := utils.Run(cmd)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
+				}
 			}
 			Eventually(verifyControllerUp).Should(Succeed())
 		})

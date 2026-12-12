@@ -62,15 +62,15 @@ spec:
       {{- with .Values.manager.tolerations }}
       tolerations: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.affinity }}
-      affinity: {{ toYaml . | nindent 10 }}
-      {{- end }}
       {{- with .Values.manager.nodeSelector }}
       nodeSelector: {{ toYaml . | nindent 10 }}
       {{- end }}
       {{- with .Values.manager.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.manager.affinity }}
+      affinity: {{ toYaml . | nindent 10 }}
       {{- end }}
       containers:
       - args:

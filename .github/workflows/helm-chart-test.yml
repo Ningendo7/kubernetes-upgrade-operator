@@ -29,26 +29,12 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # The same pinned and verified kind as the e2e workflow.
       - name: Install kind
-        env:
-          KIND_VERSION: v0.33.0
-          KIND_SHA256_AMD64: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
-          KIND_SHA256_ARM64: 20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
-        run: |
-          ARCH=$(go env GOARCH)
-          case "${ARCH}" in
-            amd64) SUM="${KIND_SHA256_AMD64}" ;;
-            arm64) SUM="${KIND_SHA256_ARM64}" ;;
-            *) echo "no pinned kind checksum for ${ARCH}"; exit 1 ;;
-          esac
-          curl -fsSLo ./kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-${ARCH}"
-          echo "${SUM}  ./kind" | sha256sum -c -
-          chmod +x ./kind
-          sudo mv ./kind /usr/local/bin/kind
+        run: hack/install-tool.sh kind
 
+      # The pinned, checksum-verified Helm the release uses, not the runner's.
       - name: Install Helm
-        run: make install-helm
+        run: hack/install-tool.sh helm
 
       - name: Lint Helm Chart
         run: helm lint ./charts/chart
@@ -62,10 +48,10 @@ jobs:
       - name: The executor image follows the manager's tag
         run: |
           helm template t ./charts/chart --set manager.image.tag=v9.9.9 \
-            | grep -q '"docker.io/ningendo7/k8s-upgrade-operator-executor:v9.9.9"'
+            | grep -q '"ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:v9.9.9"'
           helm template t ./charts/chart --set manager.image.tag=v9.9.9 --set executor.image.tag=v1.0.0 \
-            | grep -q '"docker.io/ningendo7/k8s-upgrade-operator-executor:v1.0.0"'
-          helm template t ./charts/chart | grep -q '"docker.io/ningendo7/k8s-upgrade-operator-executor:latest"'
+            | grep -q '"ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:v1.0.0"'
+          helm template t ./charts/chart | grep -q '"ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:latest"'
 
       # set -e ignores a command negated with !, so each refusal is checked
       # by hand.
@@ -114,6 +100,36 @@ jobs:
           kubectl -n kubernetes-upgrade-operator-system wait --for=condition=Available \
             deployment/kubernetes-upgrade-operator-controller-manager --timeout=120s
           sleep 20
-          logs=$(kubectl -n kubernetes-upgrade-operator-system logs deployment/kubernetes-upgrade-operator-controller-manager)
+          logs=$(kubectl -n kubernetes-upgrade-operator-system logs -l control-plane=controller-manager \
+            --prefix --tail=-1)
           if grep -i forbidden <<<"$logs"; then exit 1; fi
           grep -q "became leader" <<<"$logs"
+
+      # Every node is cordoned first, so the leader's replacement stays
+      # Pending and only the standby can take the lease.
+      - name: The standby takes the lease when the leader goes
+        run: |
+          ns=kubernetes-upgrade-operator-system
+          holder() { kubectl -n "$ns" get lease e6f48364.k8s-upgrade-operator \
+            -o jsonpath='{.spec.holderIdentity}' | cut -d_ -f1; }
+          pods=$(kubectl -n "$ns" get pods -l control-plane=controller-manager \
+            -o jsonpath='{.items[*].metadata.name}')
+          [ "$(wc -w <<<"$pods")" -eq 2 ] || { echo "want 2 manager pods, got: $pods"; exit 1; }
+          leader=$(holder)
+          grep -qw "$leader" <<<"$pods" || { echo "lease holder $leader is not a manager pod"; exit 1; }
+          standby=$(tr ' ' '\n' <<<"$pods" | grep -vx "$leader")
+          nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}')
+          # shellcheck disable=SC2086
+          kubectl cordon $nodes
+          kubectl -n "$ns" delete pod "$leader" --wait=false
+          for _ in $(seq 30); do
+            if [ "$(holder)" = "$standby" ]; then
+              echo "lease moved from $leader to $standby"
+              # shellcheck disable=SC2086
+              kubectl uncordon $nodes
+              kubectl -n "$ns" rollout status deployment/kubernetes-upgrade-operator-controller-manager --timeout=120s
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "the standby $standby did not take the lease from $leader"; exit 1

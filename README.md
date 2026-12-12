@@ -24,18 +24,20 @@ See **[docs/architecture.md](docs/architecture.md)** for the full state machines
 
 ## Installing
 
-Install the operator with its Helm chart:
+Install a release of the operator with its Helm chart:
 
 ```sh
-helm install kubernetes-upgrade-operator ./charts/chart \
+helm install kubernetes-upgrade-operator oci://ghcr.io/ningendo7/charts/kubernetes-upgrade-operator \
+  --version <version> \
   --namespace kubernetes-upgrade-operator-system --create-namespace
 ```
 
 The chart installs the two CRDs, the manager and its RBAC. It also creates the `kubernetes-upgrade-operator-executor` namespace, where the operator runs the Jobs that check and upgrade nodes. That namespace runs at the `privileged` Pod Security Standard, and the operator may create Jobs only there (see [SECURITY.md](SECURITY.md)). The chart also adds a Role in `kube-system` that lets the operator read the `kubeadm-config` ConfigMap and nothing else there. Uninstalling keeps the CRDs, and with them every upgrade's record.
 
-- **Images:** `manager.image` sets the manager and `executor.image` the executor. The executor's tag follows the manager's unless set, so both come from one release. The chart in the repository is version `0.0.0-dev` and defaults both to `latest`.
+- **Images:** a release's chart runs that release's images, `ghcr.io/ningendo7/kubernetes-upgrade-operator` and `ghcr.io/ningendo7/kubernetes-upgrade-operator-executor`, both tagged `v<version>`. `manager.image` sets the manager and `executor.image` the executor. The executor's tag follows the manager's unless set, so both come from one release. The chart in the repository (`./charts/chart`) is version `0.0.0-dev` and defaults both to `latest`.
+- **Verifying a release:** the release workflow signs both images and the chart with cosign, keyless, and attaches provenance and an SBOM to each image. To check one: `cosign verify ghcr.io/ningendo7/kubernetes-upgrade-operator:v<version> --certificate-identity https://github.com/Ningendo7/kubernetes-upgrade-operator/.github/workflows/release.yml@refs/tags/v<version> --certificate-oidc-issuer https://token.actions.githubusercontent.com`.
 - **Settings:** `manager.envOverrides` sets the manager's environment, for example `KUBEADM_IGNORE_PREFLIGHT_ERRORS` or the download mirrors described in SECURITY.md.
-- **Without Helm:** `kustomize build config/executor` and `kustomize build config/default` produce the same objects; apply both.
+- **Without Helm:** each GitHub Release attaches `install.yaml`, the same objects with that release's images: `kubectl apply -f install.yaml`. From a checkout, `kustomize build config/executor` and `kustomize build config/default` produce them; apply both.
 
 The chart is generated from `config/` by `make helm-generate`, which also reapplies what the chart adds. CI fails when the committed chart differs from a fresh one.
 
@@ -82,7 +84,10 @@ make manifests generate   # regenerate CRD YAML + deepcopy after editing api/v1a
 make test                 # fmt, vet, manifests, generate, then unit + envtest suites
 make lint                 # golangci-lint, matches CI
 make run                  # run the manager against your current kubeconfig
+make helm-generate        # regenerate charts/chart from config/
 ```
+
+**Releasing.** Pushing a `vX.Y.Z` tag on `main` runs `.github/workflows/release.yml`. It waits for every other check on that commit to pass. It then builds both images for amd64 and arm64, signs and scans them, and publishes the chart as an OCI artifact. `smoke-release.yml` installs the published chart anonymously and upgrades a Kind cluster with it. Only after that does the workflow move `:latest` and create the GitHub Release. GHCR makes a new package private. After the first release's push, make `kubernetes-upgrade-operator`, `kubernetes-upgrade-operator-executor` and `charts/kubernetes-upgrade-operator` public in the packages' settings, then re-run the failed jobs.
 
 ## Status
 
@@ -106,8 +111,8 @@ This project is under active development. Current progress:
 - [x] envtest integration coverage for both controllers, including a full multi-hop upgrade cycle
 - [x] Kubeadm executor image source (`images/kubeadm-executor/`) — hardened per [SECURITY.md](SECURITY.md)
 - [x] A pinned, version-checksummed table for the kubeadm and kubelet fetches (`pkg/checksums`, see [SECURITY.md](SECURITY.md))
-- [x] The executor image built and published (`docker.io/ningendo7/k8s-upgrade-operator-executor`) — currently a mutable `:test` tag, not yet pinned by digest (see below)
-- [ ] `ExecutorImage`/the manager image pinned to a digest rather than a mutable tag (currently `:test`, acceptable for the active testing phase this project is still in, not for a real deployment)
+- [x] Release pipeline: both images built for amd64 and arm64, tagged with the release, signed with cosign, with provenance and an SBOM, and scanned; the chart released alongside them selects them by tag, and a release is smoke-tested by a real upgrade before it is advertised
+- [ ] The chart selecting both images by digest rather than by release tag
 - [x] End-to-end testing against real multi-control-plane kubeadm clusters (InPlace worker upgrades, control-plane upgrades with real etcd quorum via both the apiserver-proxy and real-`etcdctl` checks, multi-minor-hop upgrades, patch-only upgrades, and failure injection: etcd member loss, operator crashes, node reboots and permanent node loss mid-upgrade; preflight refusals and unpinned targets stopped before any node changed; two upgrades at once, with the active one deleted mid-preflight)
 - [x] Nodes joining or leaving mid-upgrade: a joined worker or control-plane node is upgraded in the same run (or left alone if already at the target), a node in a new group gets its own group, and a node deleted mid-batch is dropped so the rest still finish. Workers never move past a control-plane node that joined behind (see [docs/architecture.md](docs/architecture.md))
 - [x] Prometheus metrics beyond controller-runtime's reconcile metrics, all prefixed `kuo_`: phase and phase start time, nodes per group phase, adapter operations and their duration, executor Jobs, etcd quorum health, upgrade lease acquisition and blocked drains (see [pkg/observability/metrics.go](pkg/observability/metrics.go))

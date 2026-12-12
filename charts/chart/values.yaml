@@ -13,10 +13,10 @@ manager:
   ##
   enabled: true
 
-  replicas: 1
+  replicas: 2
 
   image:
-    repository: docker.io/ningendo7/k8s-upgrade-operator
+    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator
     ## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)
     ##
     # tag: ""
@@ -81,7 +81,16 @@ manager:
 
   ## Manager pod's affinity
   ##
-  affinity: {}
+  affinity:
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: kubernetes-upgrade-operator
+              control-plane: controller-manager
+          topologyKey: kubernetes.io/hostname
+        weight: 100
 
   ## Manager pod's node selector
   ##
@@ -208,7 +217,7 @@ networkPolicy:
 ##
 executor:
   image:
-    repository: docker.io/ningendo7/k8s-upgrade-operator-executor
+    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator-executor
     ## Image tag (defaults to the manager's, so both come from one release)
     ##
     # tag: ""

@@ -1,5 +1,8 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+# Image of the executor Jobs that check and upgrade nodes. Its tag follows
+# IMG's, as in the Helm chart, so the two always come from one build.
+EXECUTOR_IMG ?= ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:$(lastword $(subst :, ,$(IMG)))
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -186,22 +189,50 @@ docker-build: ## Build docker image with the manager.
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
 
+.PHONY: docker-build-executor
+docker-build-executor: ## Build docker image with the executor.
+	$(CONTAINER_TOOL) build -t ${EXECUTOR_IMG} images/kubeadm-executor
+
 # PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
 # architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
 # - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/
 # - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
 # - be able to push the image to your registry (i.e. if you do not set a valid value via IMG=<myregistry/image:<tag>> then the export will fail)
 # To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
-PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
+# The executor fetches kubeadm and the kubelet for amd64 and arm64 only, so
+# neither image is built for anything else.
+PLATFORMS ?= linux/arm64,linux/amd64
+# Writes each image's SBOM attestation. Pinned by digest, as it reads the
+# whole image being released.
+SBOM_SCANNER ?= docker/buildkit-syft-scanner@sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name kubernetes-upgrade-operator-builder
 	$(CONTAINER_TOOL) buildx use kubernetes-upgrade-operator-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross .
+	@# Not prefixed with "-": a failed build or push has to fail this target,
+	@# or a release is published with no image behind it.
+	mkdir -p dist
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} \
+		--attest type=provenance,mode=max \
+		--attest type=sbom,generator=$(SBOM_SCANNER) \
+		--metadata-file dist/image-metadata.json -f Dockerfile.cross .
 	- $(CONTAINER_TOOL) buildx rm kubernetes-upgrade-operator-builder
 	rm Dockerfile.cross
+
+# The executor image installs packages for each platform it is built for,
+# so a cross-platform build needs QEMU (docker/setup-qemu-action in CI).
+.PHONY: docker-buildx-executor
+docker-buildx-executor: ## Build and push docker image for the executor for cross-platform support
+	- $(CONTAINER_TOOL) buildx create --name kubernetes-upgrade-operator-builder
+	$(CONTAINER_TOOL) buildx use kubernetes-upgrade-operator-builder
+	mkdir -p dist
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${EXECUTOR_IMG} \
+		--attest type=provenance,mode=max \
+		--attest type=sbom,generator=$(SBOM_SCANNER) \
+		--metadata-file dist/executor-image-metadata.json images/kubeadm-executor
+	- $(CONTAINER_TOOL) buildx rm kubernetes-upgrade-operator-builder
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
@@ -209,7 +240,8 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/executor > dist/install.yaml
 	echo "---" >> dist/install.yaml
-	"$(KUSTOMIZE)" build config/default >> dist/install.yaml
+	"$(KUSTOMIZE)" build config/default | \
+		sed '/- name: EXECUTOR_IMAGE$$/{n;s|value: .*|value: ${EXECUTOR_IMG}|;}' >> dist/install.yaml
 
 ##@ Deployment
 
@@ -360,10 +392,12 @@ helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in ch
 	@# The plugin writes a workflow for a chart in dist/, whatever the output
 	@# directory. helm-chart-test.yml is the one this chart is tested by.
 	rm -f .github/workflows/test-chart.yml
+	@# manager.replicas: the plugin writes 1 whatever the Deployment sets.
+	sed -i "s|^  replicas: [0-9]*$$|  replicas: $$(awk '/^  replicas:/ {print $$2; exit}' config/manager/manager.yaml)|" charts/chart/values.yaml
 	@# manager.image: the plugin's "controller" cannot be pulled. A release
 	@# packages the chart at its own version and tags the images
 	@# v<version>; the chart in the repository is 0.0.0-dev and takes latest.
-	sed -i 's|^    repository: controller$$|    repository: docker.io/ningendo7/k8s-upgrade-operator|' charts/chart/values.yaml
+	sed -i 's|^    repository: controller$$|    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator|' charts/chart/values.yaml
 	sed -i 's@## Image tag (defaults to Chart.appVersion if not set)@## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)@' charts/chart/values.yaml
 	sed -i 's@{{ .Values.manager.image.tag | default .Chart.AppVersion }}@{{ include "kubernetes-upgrade-operator.imageTag" . }}@' charts/chart/templates/manager/manager.yaml
 	@# EXECUTOR_IMAGE: from executor.image, at the manager's tag unless one

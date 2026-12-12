@@ -6,7 +6,7 @@
 ##
 executor:
   image:
-    repository: docker.io/ningendo7/k8s-upgrade-operator-executor
+    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator-executor
     ## Image tag (defaults to the manager's, so both come from one release)
     ##
     # tag: ""

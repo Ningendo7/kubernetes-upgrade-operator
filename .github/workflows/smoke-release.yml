@@ -1,0 +1,186 @@
+name: Release Smoke Test
+
+# Installs what a release published, the way a user would: the OCI chart and
+# the install.yaml bundle, pulled anonymously, with no image override. It
+# then upgrades a Kind cluster for real with them, so the published executor
+# image runs preflight, the etcd snapshot and the upgrade on real nodes. The
+# e2e suite builds both images locally and installs with kustomize, so it
+# never touches any of this.
+#
+# Called by release.yml between publishing and advertising (the :latest
+# alias and the GitHub Release), so a broken artifact stops there. Also
+# runnable by hand against any version already published:
+#   Actions -> Release Smoke Test -> Run workflow -> version v0.1.0
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release tag to test, for example v0.1.0
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag to test, for example v0.1.0
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: Install the published chart and upgrade a cluster with it
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: ghcr.io/ningendo7/kubernetes-upgrade-operator
+      EXECUTOR: ghcr.io/ningendo7/kubernetes-upgrade-operator-executor
+      CHART: oci://ghcr.io/ningendo7/charts/kubernetes-upgrade-operator
+      NAMESPACE: kubernetes-upgrade-operator-system
+      DEPLOYMENT: kubernetes-upgrade-operator-controller-manager
+      KUBECONFIG: ${{ github.workspace }}/bin/kind-e2e.kubeconfig
+    steps:
+      - name: Check the version looks like a release tag
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "version must look like v1.2.3, got: $VERSION"
+            exit 1
+          fi
+
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install kind
+        run: hack/install-tool.sh kind
+
+      - name: Install Helm
+        run: hack/install-tool.sh helm
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.3
+
+      # Signed by release.yml's own identity for this tag, so a copy pushed
+      # from anywhere else does not pass.
+      - name: Verify the image and chart signatures
+        run: |
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${VERSION}"
+          for ref in "$IMAGE:$VERSION" "$EXECUTOR:$VERSION" "${CHART#oci://}:${VERSION#v}"; do
+            cosign verify "$ref" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          done
+
+      # Provenance and an SBOM are attached to each image index as one
+      # attestation manifest per platform.
+      - name: Check both images carry provenance and an SBOM
+        run: |
+          for image in "$IMAGE:$VERSION" "$EXECUTOR:$VERSION"; do
+            raw=$(docker buildx imagetools inspect --raw "$image")
+            platforms=$(jq '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == null)] | length' <<<"$raw")
+            attestations=$(jq '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length' <<<"$raw")
+            echo "$image: platforms: $platforms, attestation manifests: $attestations"
+            [[ "$platforms" -eq 2 && "$attestations" -eq "$platforms" ]]
+            for digest in $(jq -r '.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest' <<<"$raw"); do
+              docker buildx imagetools inspect --raw "${image%:*}@$digest" |
+                jq -e '[.layers[].annotations["in-toto.io/predicate-type"]] | (index("https://spdx.dev/Document") != null) and (any(.[]; . != null and startswith("https://slsa.dev/provenance")))' >/dev/null
+            done
+          done
+
+      # See test-e2e.yml: the runner's defaults are too low for the kubelets
+      # in the Kind nodes.
+      - name: Raise inotify limits
+        run: sudo sysctl -w fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512
+
+      # The e2e cluster: a control-plane node and a worker, a minor below the
+      # e2e's target version.
+      - name: Create kind cluster
+        run: make setup-test-e2e
+
+      # The README's own install command, no registry login and no image
+      # override: the chart's default tags must resolve to both published
+      # images.
+      - name: Install the published chart
+        run: |
+          helm install kubernetes-upgrade-operator "$CHART" \
+            --version "${VERSION#v}" \
+            --namespace "$NAMESPACE" \
+            --create-namespace \
+            --wait --timeout 5m
+
+      - name: Check the manager runs the published images
+        run: |
+          image=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          executor=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" \
+            -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="EXECUTOR_IMAGE")].value}')
+          echo "manager: $image, executor: $executor"
+          [[ "$image" == "$IMAGE:$VERSION" ]]
+          [[ "$executor" == "$EXECUTOR:$VERSION" ]]
+
+      # Every node, control plane first, through the published executor's
+      # Jobs: preflight, the etcd snapshot, kubeadm and the kubelet.
+      - name: A real upgrade completes
+        run: |
+          target=$(awk -F' [?]= ' '/^E2E_TARGET_VERSION /{print $2}' Makefile)
+          kubectl apply -f - <<EOF
+          apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+          kind: KubernetesUpgrade
+          metadata:
+            name: smoke
+          spec:
+            targetVersion: "$target"
+          EOF
+          for _ in $(seq 1 240); do
+            phase=$(kubectl get kubernetesupgrade smoke -o jsonpath='{.status.phase}')
+            case "$phase" in
+              Complete) break ;;
+              Failed) kubectl get kubernetesupgrade smoke -o yaml; exit 1 ;;
+            esac
+            sleep 10
+          done
+          [[ "$phase" == Complete ]] || { echo "not complete after 40m: $phase"; exit 1; }
+          kubectl get nodes
+          [[ -z "$(kubectl get nodes -o jsonpath='{.items[*].status.nodeInfo.kubeletVersion}' | tr ' ' '\n' | grep -vx "$target")" ]]
+
+      # The upgrade carries a finalizer only the running operator removes.
+      - name: Uninstall the chart
+        run: |
+          kubectl delete kubernetesupgrade smoke --wait --timeout=3m
+          helm uninstall kubernetes-upgrade-operator --namespace "$NAMESPACE" --wait --timeout 3m
+          kubectl delete namespace "$NAMESPACE" --wait --timeout=3m
+
+      # Built exactly the way release.yml builds the asset it attaches.
+      - name: Install the install.yaml bundle
+        run: |
+          make build-installer IMG="$IMAGE:$VERSION"
+          kubectl apply -f dist/install.yaml
+          kubectl -n "$NAMESPACE" rollout status deployment/"$DEPLOYMENT" --timeout=5m
+          image=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          executor=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" \
+            -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="EXECUTOR_IMAGE")].value}')
+          echo "manager: $image, executor: $executor"
+          [[ "$image" == "$IMAGE:$VERSION" ]]
+          [[ "$executor" == "$EXECUTOR:$VERSION" ]]
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get nodes -o wide || true
+          kubectl get pods -A -o wide || true
+          kubectl get kubernetesupgrades,nodegroupupgrades -o yaml || true
+          kubectl logs -n "$NAMESPACE" -l control-plane=controller-manager --prefix --tail=300 || true
+          kubectl logs -n kubernetes-upgrade-operator-executor --all-containers --prefix --tail=100 \
+            -l upgrade.k8s-upgrade-operator/node || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -60 || true
