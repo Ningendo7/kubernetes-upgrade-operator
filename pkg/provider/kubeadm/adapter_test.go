@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -715,8 +716,9 @@ func TestAdapter_PollBatch_ReleasesPodStrandedByNodeRestart(t *testing.T) {
 
 // TestAdapter_Abandon: deleting a group stops its Jobs that can no longer
 // do useful work, and leaves an upgrade Job running on a live node to
-// finish. A running preflight or etcd health check Job is stopped even
-// there: neither changes anything on the node.
+// finish, returning its node, which must stay cordoned until then. A
+// running preflight or etcd health check Job is stopped even there:
+// neither changes anything on the node.
 func TestAdapter_Abandon(t *testing.T) {
 	ctx := context.Background()
 	job := func(node, owner string, cond batchv1.JobConditionType) *batchv1.Job {
@@ -765,8 +767,13 @@ func TestAdapter_Abandon(t *testing.T) {
 	}
 	c := newAdapterTestClient(objs...)
 	uc := provider.UpgradeContext{Client: c, Group: workerGroup("mine")}
-	if err := (&Adapter{}).Abandon(ctx, uc); err != nil {
+	running, err := (&Adapter{}).Abandon(ctx, uc)
+	if err != nil {
 		t.Fatal(err)
+	}
+	slices.Sort(running)
+	if want := []string{"live", longNodeName}; !slices.Equal(running, want) {
+		t.Errorf("running = %v, want the live nodes whose upgrade Jobs were left %v", running, want)
 	}
 	for name, j := range jobs {
 		err := c.Get(ctx, client.ObjectKeyFromObject(j), &batchv1.Job{})

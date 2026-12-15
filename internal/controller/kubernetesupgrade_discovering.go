@@ -174,12 +174,35 @@ func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.Kubernetes
 		if skipped(ku.Spec.GroupOverrides, group.Name) {
 			continue
 		}
+		if msg := r.noAdapter(group); msg != "" {
+			return msg
+		}
 		override := findOverride(ku.Spec.GroupOverrides, group.Name)
 		if msg := r.unsupportedStrategy(group, override); msg != "" {
 			return msg
 		}
 	}
 	return ""
+}
+
+// noAdapter returns why group cannot be upgraded when no adapter for its
+// provider is registered, or "". The manager registers only the providers
+// it can upgrade; a group of any other would otherwise be cordoned and
+// drained before failing, or wait forever.
+func (r *KubernetesUpgradeReconciler) noAdapter(group upgrade.DiscoveredGroup) string {
+	if r.Adapters == nil {
+		return ""
+	}
+	if _, ok := r.Adapters.Get(group.Provider); ok {
+		return ""
+	}
+	msg := fmt.Sprintf("node group %q is %s, which this operator cannot upgrade yet. Leave it out with "+
+		"spec.groupOverrides (skip: true) or spec.scope.nodeSelector", group.Name, group.Provider)
+	if group.Provider == upgradev1alpha1.ProviderAWSAutoScalingGroup {
+		msg += fmt.Sprintf(". If kubeadm set up its nodes, annotate each with %s=%s",
+			upgrade.ProviderOverrideAnnotation, upgradev1alpha1.ProviderKubeadm)
+	}
+	return msg
 }
 
 // unsupportedStrategy returns why group cannot be upgraded with the

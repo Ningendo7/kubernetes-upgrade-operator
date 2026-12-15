@@ -748,6 +748,150 @@ func TestCordon_NodeCordonedBeforeTheUpgradeStaysCordoned(t *testing.T) {
 	}
 }
 
+// abandoningSimAdapter is a stagedSimAdapter whose Abandon reports an
+// upgrade still running on the nodes in running.
+type abandoningSimAdapter struct {
+	stagedSimAdapter
+	running []string
+}
+
+func (a *abandoningSimAdapter) Abandon(context.Context, provider.UpgradeContext) ([]string, error) {
+	return a.running, nil
+}
+
+// holdingSimAdapter is a stagedSimAdapter whose upgrades keep running, as
+// a real one does for minutes, until hold is cleared.
+type holdingSimAdapter struct {
+	stagedSimAdapter
+	hold bool
+}
+
+func (h *holdingSimAdapter) PollBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) ([]provider.NodeResult, error) {
+	if !h.hold {
+		return h.stagedSimAdapter.PollBatch(ctx, uc, batch)
+	}
+	results := make([]provider.NodeResult, 0, len(batch))
+	for _, n := range batch {
+		results = append(results, provider.NodeResult{NodeName: n.Name, Phase: provider.NodePhaseInProgress})
+	}
+	return results, nil
+}
+
+// TestFinalize_KeepsANodeCordonedWhileItsUpgradeRuns: deleting a group
+// leaves an upgrade Job running on a live node to finish (see
+// provider.Abandoner). That node must stay cordoned, and the group with
+// it, until the upgrade ends: workloads scheduled there now would be
+// stopped again when its kubelet is replaced.
+func TestFinalize_KeepsANodeCordonedWhileItsUpgradeRuns(t *testing.T) {
+	ctx := context.Background()
+	adapter := &abandoningSimAdapter{running: []string{"upgrading"}}
+	adapter.target, adapter.components = "v1.31.0", map[string]bool{}
+	cordoned := func(name string) *corev1.Node {
+		n := readyNode(name, "v1.30.14")
+		n.Spec.Unschedulable = true
+		n.Annotations = map[string]string{k8sutil.CordonedByAnnotation: "control-plane"}
+		return n
+	}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, cordoned("upgrading"), cordoned("drained"))
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	cordonedNow := func(name string) bool {
+		t.Helper()
+		node, err := k8sutil.GetNode(ctx, r.Client, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return node.Spec.Unschedulable
+	}
+
+	result, err := r.Reconcile(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cordonedNow("upgrading") || cordonedNow("drained") {
+		t.Errorf("upgrading cordoned=%v, drained cordoned=%v; want only the node still upgrading kept cordoned",
+			cordonedNow("upgrading"), cordonedNow("drained"))
+	}
+	if err := r.Get(ctx, req.NamespacedName, ng); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("group gone or not requeued (err %v, result %+v) while an upgrade still runs on its node", err, result)
+	}
+
+	adapter.running = nil
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if cordonedNow("upgrading") {
+		t.Error("upgrading still cordoned after its upgrade ended")
+	}
+	if err := r.Get(ctx, req.NamespacedName, ng); !apierrors.IsNotFound(err) {
+		t.Errorf("group still present after its last upgrade ended (err %v)", err)
+	}
+}
+
+// TestMembership_NodeLeavingMidUpgradeStaysUntilVerified: a node that
+// leaves the group, by a label change or a scope edit, after its upgrade
+// was dispatched has that upgrade running on the host. It must not be
+// uncordoned then, nor dropped unverified: it stays in its batch until the
+// upgrade is checked, and is uncordoned as usual after.
+func TestMembership_NodeLeavingMidUpgradeStaysUntilVerified(t *testing.T) {
+	ctx := context.Background()
+	adapter := &holdingSimAdapter{hold: true}
+	adapter.target, adapter.components = "v1.31.0", map[string]bool{}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
+		readyNode("leaving", "v1.30.14"), readyNode("staying", "v1.30.14"))
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handedOver := func() bool {
+		idx := findNodeProgress(ng.Status.NodeProgress, "leaving")
+		return idx != -1 && ng.Status.NodeProgress[idx].Phase == progressUpgrading
+	}
+	for i := 0; !handedOver(); i++ {
+		if i == 50 {
+			t.Fatalf("leaving's upgrade never began; phase %q, events %v", ng.Status.Phase, adapter.events)
+		}
+		reconcile()
+	}
+	if node, err := k8sutil.GetNode(ctx, r.Client, "leaving"); err != nil || node.Status.NodeInfo.KubeletVersion != "v1.30.14" {
+		t.Fatalf("leaving's upgrade should still be running (err %v)", err)
+	}
+
+	ng.Spec.Nodes = []string{"staying"}
+	if err := r.Update(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if node, err := k8sutil.GetNode(ctx, r.Client, "leaving"); err != nil || !node.Spec.Unschedulable {
+		t.Fatalf("leaving uncordoned while its upgrade was running (err %v)", err)
+	}
+
+	adapter.hold = false
+	ng = reconcileUntilDone(t, r, ng)
+	if ng.Status.Phase != upgradev1alpha1.NGComplete {
+		t.Fatalf("phase %q: %s", ng.Status.Phase, ng.Status.Message)
+	}
+	node, err := k8sutil.GetNode(ctx, r.Client, "leaving")
+	if err != nil || node.Spec.Unschedulable || node.Status.NodeInfo.KubeletVersion != "v1.31.0" {
+		t.Errorf("leaving: err %v, cordoned %v, kubelet %s; want its upgrade seen through and the node uncordoned",
+			err, node.Spec.Unschedulable, node.Status.NodeInfo.KubeletVersion)
+	}
+}
+
 // TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes: deleting a group
 // mid-upgrade (typically a Failed one) releases the nodes it cordoned and
 // leaves alone nodes that were cordoned by someone else or by another

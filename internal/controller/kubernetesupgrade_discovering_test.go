@@ -85,6 +85,35 @@ func TestUnsupportedStrategy_RefusesWhatTheProviderCannotDo(t *testing.T) {
 	}
 }
 
+// TestNoAdapter_RefusesProvidersTheManagerCannotUpgrade: the manager
+// registers only the providers it can upgrade. A group of any other must
+// stop the upgrade before any node is touched, saying how to leave it out,
+// rather than be drained and then fail or wait forever.
+func TestNoAdapter_RefusesProvidersTheManagerCannotUpgrade(t *testing.T) {
+	registry := provider.NewRegistry()
+	registry.Register(&fakeAdapter{providerType: upgradev1alpha1.ProviderKubeadm})
+	r := &KubernetesUpgradeReconciler{Adapters: registry}
+	for _, p := range []upgradev1alpha1.ProviderType{
+		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+		upgradev1alpha1.ProviderAWSAutoScalingGroup,
+		upgradev1alpha1.ProviderLinodeLKE,
+	} {
+		group := upgrade.DiscoveredGroup{Name: "pool", Role: upgradev1alpha1.RoleWorker, Provider: p}
+		got := r.noAdapter(group)
+		if !strings.Contains(got, string(p)+", which this operator cannot upgrade yet") ||
+			!strings.Contains(got, "skip: true") {
+			t.Errorf("%s: got %q, want a refusal saying how to leave the group out", p, got)
+		}
+		if wantHint := p == upgradev1alpha1.ProviderAWSAutoScalingGroup; strings.Contains(got,
+			upgrade.ProviderOverrideAnnotation) != wantHint {
+			t.Errorf("%s: %q, want the provider-override hint only for Auto Scaling Groups", p, got)
+		}
+	}
+	if got := r.noAdapter(upgrade.DiscoveredGroup{Name: "workers", Provider: upgradev1alpha1.ProviderKubeadm}); got != "" {
+		t.Errorf("refused a provider with an adapter: %q", got)
+	}
+}
+
 // TestChildName_AlwaysAValidName: group names come from node labels, which
 // allow characters an object name does not (an EKS node group may be named
 // "batch_pool"), and the API server refuses to create a child named after

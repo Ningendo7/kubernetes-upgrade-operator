@@ -91,6 +91,6 @@ func (a *Adapter) SnapshotEtcd(ctx context.Context, uc provider.UpgradeContext, 
 func (a *Adapter) StagesControlPlane() bool { return a.inPlace.StagesControlPlane() }
 
 // Abandon stops the group's executor Jobs.
-func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error {
+func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) ([]string, error) {
 	return a.inPlace.Abandon(ctx, uc)
 }

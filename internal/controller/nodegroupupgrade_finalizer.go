@@ -19,9 +19,12 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -35,41 +38,52 @@ import (
 // provider.Abandoner), uncordons every node this group cordoned, then lets
 // the group be deleted. Nodes are found by their CordonedByAnnotation rather than
 // from the group's status, so a node that has since left spec.nodes is
-// still released, and a node someone else cordoned is not.
-func (r *NodeGroupUpgradeReconciler) reconcileDelete(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) error {
+// still released, and a node someone else cordoned is not. A node whose
+// upgrade the adapter left running stays cordoned, and the group with it,
+// until that upgrade ends: workloads scheduled there now would be stopped
+// again when its kubelet is replaced.
+func (r *NodeGroupUpgradeReconciler) reconcileDelete(ctx context.Context,
+	ng *upgradev1alpha1.NodeGroupUpgrade) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(ng, nodeGroupUpgradeFinalizer) {
-		return nil
+		return ctrl.Result{}, nil
 	}
+	log := logf.FromContext(ctx)
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes); err != nil {
-		return fmt.Errorf("listing nodes to uncordon: %w", err)
+		return ctrl.Result{}, fmt.Errorf("listing nodes to uncordon: %w", err)
 	}
+	var running []string
 	if adapter, ok := r.adapterFor(ng); ok {
 		uc := provider.UpgradeContext{
-			Client: r.Client, Log: logf.FromContext(ctx), Group: ng,
+			Client: r.Client, Log: log, Group: ng,
 			TargetVersion: ng.Spec.TargetVersion, RestConfig: r.RestConfig, APIReader: r.APIReader,
 		}
-		if err := provider.Abandon(ctx, adapter, uc); err != nil {
-			return err
+		var err error
+		if running, err = provider.Abandon(ctx, adapter, uc); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	owner := cordonOwner(ng)
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
-		if node.Annotations[k8sutil.CordonedByAnnotation] != owner {
+		if node.Annotations[k8sutil.CordonedByAnnotation] != owner || slices.Contains(running, node.Name) {
 			continue
 		}
 		if _, err := k8sutil.UncordonNode(ctx, r.Client, node, owner); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			return err
+			return ctrl.Result{}, err
 		}
-		logf.FromContext(ctx).Info("Uncordoned Node on deletion of its upgrade", "node", node.Name)
+		log.Info("Uncordoned Node on deletion of its upgrade", "node", node.Name)
+	}
+	if len(running) > 0 {
+		log.Info("Keeping Nodes cordoned until the upgrades left running on them end", "nodes", running)
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 	}
 	patch := client.MergeFromWithOptions(ng.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	controllerutil.RemoveFinalizer(ng, nodeGroupUpgradeFinalizer)
-	return r.Patch(ctx, ng, patch)
+	return ctrl.Result{}, r.Patch(ctx, ng, patch)
 }
 
 // cordonOwner is the value a group records in k8sutil.CordonedByAnnotation

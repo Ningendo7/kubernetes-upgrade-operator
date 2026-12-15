@@ -100,6 +100,12 @@ func (r *NodeGroupUpgradeReconciler) seedNodeProgress(ctx context.Context, names
 	return progress, nil
 }
 
+// handedToAdapter reports whether a node's upgrade has been handed to its
+// adapter and not yet verified, so it may be running on the host.
+func handedToAdapter(np upgradev1alpha1.NodeProgress) bool {
+	return np.Phase == progressUpgrading || np.Phase == progressUpgraded
+}
+
 // tracksMembership reports whether a group has a progress list that must
 // follow changes to its membership: anywhere from its first batch through
 // Complete. Pending seeds the list from scratch; Failed and Paused wait for
@@ -124,8 +130,11 @@ func tracksMembership(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
 //     group reopens so its next batch picks the node up.
 //   - A removed node's entry is dropped. If it was mid-batch it is
 //     uncordoned (if it still exists) so it is not left unschedulable.
-//     Under Replace, deleting the node is how the upgrade happens, so an
-//     in-flight entry is kept for PollBatch to see the deletion.
+//     Once its adapter has it, though, its upgrade may be running on the
+//     host, so the entry is kept until the batch ends and the node is
+//     verified and uncordoned as usual. Under Replace, deleting the node
+//     is how the upgrade happens, so an in-flight entry is kept for
+//     PollBatch to see the deletion.
 //   - An unfinished node that no longer exists is dropped too, even before
 //     spec.nodes catches up, so its batch does not error on it forever.
 //   - A control-plane node that joins once the components stage is over
@@ -165,20 +174,18 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 			kept = append(kept, np)
 			continue
 		}
+		// Its upgrade is already running on the host. Dropping it now
+		// would uncordon a node about to have its kubelet replaced, and
+		// leave the upgrade unverified; it stays until its batch ends.
+		if inFlight && exists && handedToAdapter(np) {
+			kept = append(kept, np)
+			continue
+		}
 
 		changed = true
-		log.Info("Node left the group, dropping it from this pass", "node", np.Name, "inFlight", inFlight, "exists", exists)
-		if inFlight && exists {
-			if _, err := k8sutil.Uncordon(ctx, r.Client, np.Name, cordonOwner(ng)); err != nil {
-				return false, fmt.Errorf("uncordoning node %q that left the group: %w", np.Name, err)
-			}
+		if err := r.dropNode(ctx, ng, np.Name, inFlight, exists); err != nil {
+			return false, err
 		}
-		how := "left the group"
-		if !exists {
-			how = "was deleted"
-		}
-		r.event(ng, corev1.EventTypeNormal, "NodeLeftGroup", "SyncMembership",
-			"Node %s %s during the upgrade and was dropped from it", np.Name, how)
 	}
 
 	tracked := make(map[string]bool, len(kept))
@@ -231,6 +238,24 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 		ng.Status.Phase = upgradev1alpha1.NGDraining
 	}
 	return true, nil
+}
+
+// dropNode records a node leaving the group's pass. One that was mid-batch
+// and still exists is uncordoned, so it is not left unschedulable.
+func (r *NodeGroupUpgradeReconciler) dropNode(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade, name string, inFlight, exists bool) error {
+	logf.FromContext(ctx).Info("Node left the group, dropping it from this pass", "node", name, "inFlight", inFlight, "exists", exists)
+	if inFlight && exists {
+		if _, err := k8sutil.Uncordon(ctx, r.Client, name, cordonOwner(ng)); err != nil {
+			return fmt.Errorf("uncordoning node %q that left the group: %w", name, err)
+		}
+	}
+	how := "left the group"
+	if !exists {
+		how = "was deleted"
+	}
+	r.event(ng, corev1.EventTypeNormal, "NodeLeftGroup", "SyncMembership",
+		"Node %s %s during the upgrade and was dropped from it", name, how)
+	return nil
 }
 
 func dispositionOf(np upgradev1alpha1.NodeProgress) string {

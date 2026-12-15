@@ -183,15 +183,17 @@ func SnapshotEtcd(ctx context.Context, a Adapter, uc UpgradeContext, name string
 // when the group is deleted. It must stop work that can no longer finish
 // or that nobody is waiting for, without interrupting work still running
 // on a live node: killing a host upgrade halfway is worse than letting it
-// complete.
+// complete. running names the nodes where it left such work running; they
+// stay cordoned until it ends, so nothing is scheduled onto a node about
+// to have its kubelet replaced and restarted.
 type Abandoner interface {
-	Abandon(ctx context.Context, uc UpgradeContext) error
+	Abandon(ctx context.Context, uc UpgradeContext) (running []string, err error)
 }
 
 // Abandon calls a's Abandon if it has one.
-func Abandon(ctx context.Context, a Adapter, uc UpgradeContext) error {
+func Abandon(ctx context.Context, a Adapter, uc UpgradeContext) ([]string, error) {
 	if ab, ok := a.(Abandoner); ok {
 		return ab.Abandon(ctx, uc)
 	}
-	return nil
+	return nil, nil
 }

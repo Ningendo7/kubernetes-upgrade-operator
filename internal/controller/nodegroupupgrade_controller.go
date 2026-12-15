@@ -147,7 +147,7 @@ func (r *NodeGroupUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Req
 	ctx = withPassStatus(ctx, *ng.Status.DeepCopy())
 
 	if !ng.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, r.reconcileDelete(ctx, &ng)
+		return r.reconcileDelete(ctx, &ng)
 	}
 	if added, err := r.ensureFinalizer(ctx, &ng); err != nil || added {
 		return ctrl.Result{}, err

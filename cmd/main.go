@@ -48,11 +48,8 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/internal/controller"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
-	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/awsasg"
-	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/awseks"
 	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/generic"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/kubeadm"
-	_ "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/linodelke"
 	// +kubebuilder:scaffold:imports
 )
 

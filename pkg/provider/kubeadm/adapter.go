@@ -458,16 +458,17 @@ func createOrClaimJob(ctx context.Context, uc provider.UpgradeContext, job *batc
 // returns, on a node the deleted group has already uncordoned and no one
 // is watching. A Job still running on a Ready node is left to finish,
 // since killing kubeadm or a package install halfway can leave the host
-// broken; an upgrade created again for the node adopts it.
-func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error {
+// broken; an upgrade created again for the node adopts it. Its node is
+// returned in running.
+func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) (running []string, err error) {
 	owner := groupUID(uc.Group)
 	if owner == "" {
-		return nil
+		return nil, nil
 	}
 	var jobs batchv1.JobList
 	if err := uc.Client.List(ctx, &jobs,
 		client.InNamespace(ExecutorNamespace), client.MatchingLabels{groupUIDLabel: owner}); err != nil {
-		return fmt.Errorf("listing executor jobs of the deleted group: %w", err)
+		return nil, fmt.Errorf("listing executor jobs of the deleted group: %w", err)
 	}
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
@@ -479,20 +480,21 @@ func (a *Adapter) Abandon(ctx context.Context, uc provider.UpgradeContext) error
 			var node corev1.Node
 			err := uc.Client.Get(ctx, client.ObjectKey{Name: jobNode(job)}, &node)
 			if err != nil && !apierrors.IsNotFound(err) {
-				return fmt.Errorf("getting node of job %s: %w", job.Name, err)
+				return nil, fmt.Errorf("getting node of job %s: %w", job.Name, err)
 			}
 			if err == nil && k8sutil.IsNodeReady(&node) {
 				uc.Log.Info("Leaving upgrade Job running on a Ready node to finish", "job", job.Name, "node", node.Name)
+				running = append(running, node.Name)
 				continue
 			}
 		}
 		if err := uc.Client.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)); err != nil &&
 			!apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting executor job %s: %w", job.Name, err)
+			return nil, fmt.Errorf("deleting executor job %s: %w", job.Name, err)
 		}
 		uc.Log.Info("Deleted executor Job of the deleted group", "job", job.Name)
 	}
-	return nil
+	return running, nil
 }
 
 // foreignUpgradeRunning returns a running upgrade Job on one of the group's

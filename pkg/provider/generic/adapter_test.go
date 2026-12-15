@@ -113,7 +113,7 @@ func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
 		if done || countJobs(c) != 1 {
 			t.Fatalf("expected a running preflight job, got done=%v jobs=%d", done, countJobs(c))
 		}
-		if err := provider.Abandon(ctx, a, uc); err != nil {
+		if _, err := provider.Abandon(ctx, a, uc); err != nil {
 			t.Fatal(err)
 		}
 		if n := countJobs(c); n != 0 {

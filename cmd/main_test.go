@@ -31,6 +31,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+
+	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
 // TestRequestTimeout_RetryDialsAgain: a request that hangs is cut off at
@@ -161,5 +164,28 @@ func TestSetMemoryLimit(t *testing.T) {
 				t.Errorf("memory limit = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestManagerRegistersOnlyProvidersItCanUpgrade: discovery refuses a group
+// whose provider has no adapter, before any node is touched. A placeholder
+// adapter registered here would instead let such a group be drained and
+// then wait forever.
+func TestManagerRegistersOnlyProvidersItCanUpgrade(t *testing.T) {
+	for _, p := range []upgradev1alpha1.ProviderType{
+		upgradev1alpha1.ProviderKubeadm, upgradev1alpha1.ProviderGeneric,
+	} {
+		if _, ok := provider.DefaultRegistry.Get(p); !ok {
+			t.Errorf("%s is not registered", p)
+		}
+	}
+	for _, p := range []upgradev1alpha1.ProviderType{
+		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+		upgradev1alpha1.ProviderAWSAutoScalingGroup,
+		upgradev1alpha1.ProviderLinodeLKE,
+	} {
+		if _, ok := provider.DefaultRegistry.Get(p); ok {
+			t.Errorf("%s is registered, but its adapter is a placeholder", p)
+		}
 	}
 }

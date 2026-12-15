@@ -45,13 +45,13 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 |---|---|---|
 | Kubeadm (on-prem / bare-metal) | `InPlace` | Implemented |
 | Generic (unrecognized infrastructure) | `InPlace` | Implemented, for clusters set up with kubeadm |
-| AWS EKS-managed node group | `Replace` (not overridable) | Interface-conformant, not yet implemented |
-| AWS self-managed Auto Scaling Group | `Replace` (overridable to `InPlace`) | Interface-conformant, not yet implemented |
-| Linode LKE node pool | `Replace` (not overridable) | Interface-conformant, not yet implemented |
+| AWS EKS-managed node group | `Replace` (not overridable) | Not yet implemented |
+| AWS self-managed Auto Scaling Group | `Replace` (overridable to `InPlace`) | Not yet implemented |
+| Linode LKE node pool | `Replace` (not overridable) | Not yet implemented |
 
 ## What does not work yet
 
-- AWS EKS, AWS Auto Scaling Groups and Linode LKE: see the table above.
+- AWS EKS, AWS Auto Scaling Groups and Linode LKE. An upgrade that finds a node group of one fails before touching any node, unless that group is skipped or outside `spec.scope`.
 - Kubeadm clusters on AWS that run the AWS cloud provider: their nodes look like Auto Scaling Group nodes, so each one needs the `upgrade.k8s-upgrade-operator/provider-override: Kubeadm` annotation.
 - etcd that does not run on the control-plane nodes (external etcd): the control-plane upgrade never starts.
 - API servers on a port other than 6443, or reached over IPv6.

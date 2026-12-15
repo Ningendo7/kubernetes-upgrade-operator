@@ -64,7 +64,7 @@ func (i *instrumentedAdapter) StagesControlPlane() bool { return StagesControlPl
 
 // Abandon passes the optional Abandoner capability through, for the same
 // reason.
-func (i *instrumentedAdapter) Abandon(ctx context.Context, uc UpgradeContext) error {
+func (i *instrumentedAdapter) Abandon(ctx context.Context, uc UpgradeContext) ([]string, error) {
 	return Abandon(ctx, i.inner, uc)
 }
 

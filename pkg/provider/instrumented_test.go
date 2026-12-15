@@ -19,6 +19,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -163,23 +164,26 @@ type abandoningStubAdapter struct {
 	abandoned bool
 }
 
-func (s *abandoningStubAdapter) Abandon(context.Context, UpgradeContext) error {
+func (s *abandoningStubAdapter) Abandon(context.Context, UpgradeContext) ([]string, error) {
 	s.abandoned = true
-	return nil
+	return []string{"n1"}, nil
 }
 
 // TestInstrumentedAdapter_PassesAbandonThrough: a wrapped adapter's cleanup
 // must still run when its group is deleted.
 func TestInstrumentedAdapter_PassesAbandonThrough(t *testing.T) {
 	inner := &abandoningStubAdapter{}
-	if err := Abandon(context.Background(), instrument(inner), UpgradeContext{}); err != nil {
+	running, err := Abandon(context.Background(), instrument(inner), UpgradeContext{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !inner.abandoned {
-		t.Error("expected the wrapper to call the inner adapter's Abandon")
+	if !inner.abandoned || !slices.Equal(running, []string{"n1"}) {
+		t.Errorf("abandoned=%v running=%v; want the inner adapter's Abandon called and its nodes passed on",
+			inner.abandoned, running)
 	}
-	if err := Abandon(context.Background(), instrument(&stubAdapter{}), UpgradeContext{}); err != nil {
-		t.Errorf("an adapter without Abandon should be a no-op, got %v", err)
+	if running, err := Abandon(context.Background(), instrument(&stubAdapter{}), UpgradeContext{}); err != nil ||
+		running != nil {
+		t.Errorf("an adapter without Abandon should be a no-op, got %v, %v", running, err)
 	}
 }
 
