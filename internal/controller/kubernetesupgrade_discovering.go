@@ -118,10 +118,10 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	discovered := make([]upgradev1alpha1.DiscoveredGroupStatus, 0, len(groups))
 
 	for _, group := range groups {
-		override := findOverride(ku.Spec.GroupOverrides, group.Name)
-		if override != nil && override.Skip != nil && *override.Skip {
+		if skipped(ku.Spec.GroupOverrides, group.Name) {
 			continue
 		}
+		override := findOverride(ku.Spec.GroupOverrides, group.Name)
 
 		targetVersion, err := groupTarget(nodes.Items, group, hopTarget)
 		if err != nil {
@@ -171,10 +171,10 @@ func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.Kubernetes
 		return msg
 	}
 	for _, group := range groups {
-		override := findOverride(ku.Spec.GroupOverrides, group.Name)
-		if override != nil && override.Skip != nil && *override.Skip {
+		if skipped(ku.Spec.GroupOverrides, group.Name) {
 			continue
 		}
+		override := findOverride(ku.Spec.GroupOverrides, group.Name)
 		if msg := r.unsupportedStrategy(group, override); msg != "" {
 			return msg
 		}
@@ -221,7 +221,7 @@ func nothingToUpgrade(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.Di
 		return "the cluster has no nodes to upgrade"
 	}
 	for _, g := range groups {
-		if o := findOverride(ku.Spec.GroupOverrides, g.Name); o == nil || o.Skip == nil || !*o.Skip {
+		if !skipped(ku.Spec.GroupOverrides, g.Name) {
 			return ""
 		}
 	}
@@ -258,7 +258,7 @@ func workersPastControlPlane(nodes []corev1.Node, groups []upgrade.DiscoveredGro
 	overrides []upgradev1alpha1.NodeGroupOverride, hopTarget string) (string, error) {
 	var workers []upgrade.DiscoveredGroup
 	for _, g := range groups {
-		if o := findOverride(overrides, g.Name); o != nil && o.Skip != nil && *o.Skip {
+		if skipped(overrides, g.Name) {
 			continue
 		}
 		if g.Role == upgradev1alpha1.RoleControlPlane {
@@ -376,10 +376,10 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
 	changed = false
 	for _, group := range groups {
-		override := findOverride(ku.Spec.GroupOverrides, group.Name)
-		if override != nil && override.Skip != nil && *override.Skip {
+		if skipped(ku.Spec.GroupOverrides, group.Name) {
 			continue
 		}
+		override := findOverride(ku.Spec.GroupOverrides, group.Name)
 
 		if child, ok := byGroup[truncateLabelValue(group.Name)]; ok {
 			joined := slices.DeleteFunc(slices.Clone(group.Nodes), func(n string) bool { return slices.Contains(child.Spec.Nodes, n) })
@@ -502,6 +502,13 @@ func (r *KubernetesUpgradeReconciler) preflightJoined(ctx context.Context, group
 func childComplete(child *upgradev1alpha1.NodeGroupUpgrade) bool {
 	return child.Status.Phase == upgradev1alpha1.NGComplete &&
 		child.Status.ObservedGeneration == child.Generation
+}
+
+// skipped reports whether spec.groupOverrides leaves groupName out of the
+// upgrade.
+func skipped(overrides []upgradev1alpha1.NodeGroupOverride, groupName string) bool {
+	o := findOverride(overrides, groupName)
+	return o != nil && o.Skip != nil && *o.Skip
 }
 
 func findOverride(overrides []upgradev1alpha1.NodeGroupOverride, groupName string) *upgradev1alpha1.NodeGroupOverride {

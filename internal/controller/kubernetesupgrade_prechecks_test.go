@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -166,6 +167,21 @@ func TestAcquireLease_ClockStepDoesNotStealAnActiveLease(t *testing.T) {
 	}
 }
 
+// TestRateLimiter_RetriesWellWithinTheLeaseDuration: a reconcile that
+// keeps failing is retried often enough that its upgrade renews the lease
+// before it runs out, or a queued upgrade could take it.
+func TestRateLimiter_RetriesWellWithinTheLeaseDuration(t *testing.T) {
+	limiter := rateLimiter()
+	req := ctrl.Request{Name: "up"}
+	var longest time.Duration
+	for range 30 {
+		longest = max(longest, limiter.When(req))
+	}
+	if longest > leaseDuration/2 {
+		t.Errorf("retry delay reached %s after 30 failures; want at most half of leaseDuration (%s)", longest, leaseDuration)
+	}
+}
+
 func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 	r := newLeaseTestReconciler()
 	ctx := context.Background()
@@ -187,6 +203,59 @@ func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 	key := client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}
 	if err := r.Get(ctx, key, &deleted); err == nil {
 		t.Errorf("expected lease to be deleted after the actual owner released it")
+	}
+}
+
+// TestFailedUpgrade_KeepsTheLeaseWhileABatchIsUnderWay: a failed upgrade's
+// other groups finish the batches they have under way (see
+// haltBeforeNextBatch), so no other upgrade may start on the cluster
+// until they are done.
+func TestFailedUpgrade_KeepsTheLeaseWhileABatchIsUnderWay(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = coordinationv1.AddToScheme(scheme)
+	_ = upgradev1alpha1.AddToScheme(scheme)
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "up", UID: "uid-up", Finalizers: []string{kubernetesUpgradeFinalizer},
+		Spec:   upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+		Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseFailed},
+	}
+	started := metav1.Now()
+	child := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "up-workers",
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase:        upgradev1alpha1.NGUpgrading,
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: "w-1", StartedAt: &started}},
+		},
+	}
+	setParent(child, ku)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku, child).
+		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}, &upgradev1alpha1.NodeGroupUpgrade{}).
+		Build()
+	r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns"}
+	ctx := context.Background()
+	if acquired, err := r.acquireLease(ctx, ku.Name); err != nil || !acquired {
+		t.Fatalf("acquire: acquired=%v err=%v", acquired, err)
+	}
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ku)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reconcile()
+	if lease := getLease(t, r); ptr.Deref(lease.Spec.HolderIdentity, "") != ku.Name {
+		t.Fatalf("lease held by %q while w-1's batch is under way, want %q", ptr.Deref(lease.Spec.HolderIdentity, ""), ku.Name)
+	}
+
+	child.Status.NodeProgress[0].CompletedAt = ptr.To(metav1.Now())
+	if err := r.Status().Update(ctx, child); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	var lease coordinationv1.Lease
+	if err := r.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}, &lease); err == nil {
+		t.Errorf("lease still held by %q after the last batch finished", ptr.Deref(lease.Spec.HolderIdentity, ""))
 	}
 }
 
@@ -358,6 +427,107 @@ func TestPrechecks_WaitsVisiblyForNotReadyNodesOfTheUpgrade(t *testing.T) {
 	}
 }
 
+// setNodeReady sets node name's Ready condition in the test client.
+func setNodeReady(t *testing.T, c client.Client, name string, status corev1.ConditionStatus) {
+	t.Helper()
+	var n corev1.Node
+	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, &n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status, Reason: "KubeletNotReady"}}
+	if err := c.Status().Update(context.Background(), &n); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestNodeReadyWait_EndsAfterATimeout: before upgrading and after each hop,
+// the upgrade waits for its own nodes to be Ready, but not forever: it
+// holds the lease all the while, so every other upgrade waits with it.
+// Postchecks, like Prechecks, ignores a node the upgrade leaves alone.
+func TestNodeReadyWait_EndsAfterATimeout(t *testing.T) {
+	for _, phase := range []upgradev1alpha1.KubernetesUpgradePhase{
+		upgradev1alpha1.PhasePrechecks, upgradev1alpha1.PhasePostchecks,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			r, ku := newPreflightTestReconciler(t, &preflightingAdapter{done: true})
+			ctx := context.Background()
+			ku.Status.Phase = phase
+			ku.Status.StepPlan = []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.30.14", ToVersion: "v1.31.14"}}
+			if err := r.Status().Update(ctx, ku); err != nil {
+				t.Fatal(err)
+			}
+			pass := func() *upgradev1alpha1.KubernetesUpgrade {
+				t.Helper()
+				var got upgradev1alpha1.KubernetesUpgrade
+				if err := r.Get(ctx, client.ObjectKey{Name: "up"}, &got); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if phase == upgradev1alpha1.PhasePrechecks {
+					_, err = r.reconcilePrechecks(ctx, &got)
+				} else {
+					_, err = r.reconcilePostchecks(ctx, &got)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Get(ctx, client.ObjectKey{Name: "up"}, &got); err != nil {
+					t.Fatal(err)
+				}
+				return &got
+			}
+
+			setNodeReady(t, r.Client, "w-1", corev1.ConditionFalse)
+			pass()
+			got := pass()
+			cond := meta.FindStatusCondition(got.Status.Conditions, waitingConditionType)
+			if got.Status.Phase != phase || cond == nil || cond.Reason != nodeNotReadyReason ||
+				!strings.Contains(got.Status.Message, "w-1") {
+				t.Fatalf("phase=%s waiting=%+v message=%q; want %s, waiting on w-1", got.Status.Phase, cond, got.Status.Message, phase)
+			}
+			// The lease check before every phase must not restart the wait.
+			if clearWaitingCondition(got) {
+				t.Errorf("the lease check cleared the wait for a NotReady node")
+			}
+
+			advanceKUClock(r, nodeNotReadyTimeout+time.Minute)
+			got = pass()
+			if got.Status.Phase != upgradev1alpha1.PhaseFailed || !strings.Contains(got.Status.Message, "w-1") {
+				t.Fatalf("phase=%s message=%q; want Failed naming w-1", got.Status.Phase, got.Status.Message)
+			}
+		})
+	}
+
+	t.Run("Postchecks ignores a node outside the upgrade", func(t *testing.T) {
+		r, ku := newPreflightTestReconciler(t, &preflightingAdapter{done: true})
+		ctx := context.Background()
+		outside := &corev1.Node{Name: "dead-outside-scope"}
+		if err := r.Create(ctx, outside); err != nil {
+			t.Fatal(err)
+		}
+		setNodeReady(t, r.Client, outside.Name, corev1.ConditionUnknown)
+		for _, n := range []string{"cp-1", "w-1"} {
+			upgradeKubelet(t, r.Client, n)
+		}
+		ku.Status.Phase = upgradev1alpha1.PhasePostchecks
+		ku.Status.StepPlan = []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.30.14", ToVersion: "v1.31.14"}}
+		if err := r.Status().Update(ctx, ku); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.reconcilePostchecks(ctx, ku); err != nil {
+			t.Fatal(err)
+		}
+		var got upgradev1alpha1.KubernetesUpgrade
+		if err := r.Get(ctx, client.ObjectKey{Name: "up"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != upgradev1alpha1.PhaseComplete {
+			t.Errorf("phase=%s message=%q; want Complete with only a node outside the upgrade NotReady",
+				got.Status.Phase, got.Status.Message)
+		}
+	})
+}
+
 // TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode: the upgrade
 // fails with the adapter's reason and its children stay held.
 func TestPrechecks_PreflightFailureFailsTheUpgradeBeforeAnyNode(t *testing.T) {
@@ -499,14 +669,15 @@ func TestPrechecks_PreflightTimesOut(t *testing.T) {
 	}
 }
 
-// setKubeletVersion moves node name to version in the test client.
-func setKubeletVersion(t *testing.T, c client.Client, name, version string) {
+// upgradeKubelet moves node name to v1.31.14, the target of these
+// tests, in the test client.
+func upgradeKubelet(t *testing.T, c client.Client, name string) {
 	t.Helper()
 	var node corev1.Node
 	if err := c.Get(context.Background(), client.ObjectKey{Name: name}, &node); err != nil {
 		t.Fatal(err)
 	}
-	node.Status.NodeInfo.KubeletVersion = version
+	node.Status.NodeInfo.KubeletVersion = "v1.31.14"
 	if err := c.Status().Update(context.Background(), &node); err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +689,7 @@ func setKubeletVersion(t *testing.T, c client.Client, name, version string) {
 func TestPrechecks_SkipsGroupsWithNothingToUpgrade(t *testing.T) {
 	adapter := &preflightingAdapter{done: true}
 	r, _ := newPreflightTestReconciler(t, adapter)
-	setKubeletVersion(t, r.Client, "cp-1", "v1.31.14")
+	upgradeKubelet(t, r.Client, "cp-1")
 
 	reconcilePrechecksOnce(t, r)
 	ku := reconcilePrechecksOnce(t, r)
@@ -530,7 +701,7 @@ func TestPrechecks_SkipsGroupsWithNothingToUpgrade(t *testing.T) {
 	}
 
 	adapter.asked = nil
-	setKubeletVersion(t, r.Client, "w-1", "v1.31.14")
+	upgradeKubelet(t, r.Client, "w-1")
 	ku.Status.Phase = upgradev1alpha1.PhasePrechecks
 	ku.Status.Conditions = nil
 	if err := r.Status().Update(context.Background(), ku); err != nil {
@@ -720,7 +891,7 @@ func TestPrechecks_EtcdSnapshotNotTaken(t *testing.T) {
 		}},
 		{name: "control plane already upgraded", reason: "NothingToUpgrade",
 			setup: func(t *testing.T, r *KubernetesUpgradeReconciler, _ *snapshottingAdapter) {
-				setKubeletVersion(t, r.Client, "cp-1", "v1.31.14")
+				upgradeKubelet(t, r.Client, "cp-1")
 			}},
 		{name: "external etcd", reason: "NothingToSave", asked: true,
 			setup: func(_ *testing.T, _ *KubernetesUpgradeReconciler, a *snapshottingAdapter) { a.snapDone = true }},

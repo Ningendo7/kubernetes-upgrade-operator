@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -50,7 +51,19 @@ type EtcdQuorumStatus struct {
 	// healthy, so ToleratesLosing can tell which members a batch would
 	// take down.
 	HealthyNodes []string
+	// OtherMembers names the voting etcd members that no healthy
+	// control-plane node runs and that are not named after one, such as a
+	// member left behind by a removed node. They count toward
+	// TotalMembers.
+	OtherMembers []string
 	Reason       string
+}
+
+// OtherMembersNote says which members EtcdQuorumStatus.OtherMembers names,
+// and what to do about one that no longer exists.
+func OtherMembersNote(others []string) string {
+	return fmt.Sprintf("etcd also counts members no healthy control-plane node runs: %s. "+
+		"Remove one that no longer exists with etcdctl member remove", strings.Join(others, ", "))
 }
 
 // ToleratesLosing reports whether etcd keeps its quorum while the members
@@ -91,7 +104,7 @@ func (s EtcdQuorumStatus) ToleratesLosing(nodes []string) (bool, string) {
 	}
 	healthy := append([]string(nil), s.HealthyNodes...)
 	slices.Sort(healthy)
-	return false, fmt.Sprintf(
+	why := fmt.Sprintf(
 		"upgrading %v would leave %d/%d etcd members healthy (healthy now: %v), need at least %d to keep quorum",
 		nodes,
 		remaining,
@@ -99,6 +112,10 @@ func (s EtcdQuorumStatus) ToleratesLosing(nodes []string) (bool, string) {
 		healthy,
 		quorum,
 	)
+	if len(s.OtherMembers) > 0 {
+		why += "; " + OtherMembersNote(s.OtherMembers)
+	}
+	return false, why
 }
 
 // CannotKeepQuorum reports whether restarting any single member loses
@@ -115,8 +132,8 @@ func (s EtcdQuorumStatus) CannotKeepQuorum() bool {
 // unrelated Node conditions - but it's still a proxy for genuine
 // cross-member quorum: it reflects "does this apiserver's local etcd
 // connection look healthy," not a raft-level view of the whole etcd
-// cluster (see the README for the tradeoff and the deferred, more
-// thorough etcdctl-based alternative).
+// cluster (see docs/architecture.md for how it and the etcdctl check
+// complement each other).
 func CheckEtcdQuorumViaAPIServers(
 	ctx context.Context,
 	cfg *rest.Config,

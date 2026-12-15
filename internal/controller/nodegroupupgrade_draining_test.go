@@ -338,6 +338,9 @@ func newGroupHarness(t *testing.T, adapter provider.Adapter, role upgradev1alpha
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := coordinationv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	batchSize := int32(1)
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
 		Name: "control-plane",
@@ -382,6 +385,131 @@ func reconcileUntilDone(t *testing.T, r *NodeGroupUpgradeReconciler, ng *upgrade
 	}
 	t.Fatalf("group never finished; phase %q stage %q progress %+v", ng.Status.Phase, ng.Status.Stage, ng.Status.NodeProgress)
 	return nil
+}
+
+// TestFailedUpgrade_HaltsItsOtherGroups: once the upgrade, or another of
+// its groups, has failed, a group finishes the batch it has under way, so
+// those nodes are not left drained and cordoned partway, but starts no
+// other: a failure the target version causes would otherwise go on to
+// every remaining node.
+func TestFailedUpgrade_HaltsItsOtherGroups(t *testing.T) {
+	for _, failed := range []string{"the upgrade", "another group"} {
+		t.Run(failed, func(t *testing.T) {
+			adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+			r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
+				readyNode("w1", "v1.30.14"), readyNode("w2", "v1.30.14"), readyNode("w3", "v1.30.14"))
+			ctx := context.Background()
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+			reconcile := func() {
+				t.Helper()
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; len(adapter.events) == 0; i++ {
+				if i == 50 {
+					t.Fatalf("no batch began; phase %q", ng.Status.Phase)
+				}
+				reconcile()
+			}
+
+			var parent upgradev1alpha1.KubernetesUpgrade
+			if err := r.Get(ctx, client.ObjectKey{Name: "upgrade-of-" + ng.Name}, &parent); err != nil {
+				t.Fatal(err)
+			}
+			if failed == "the upgrade" {
+				parent.Status.Phase = upgradev1alpha1.PhaseFailed
+				parent.Status.Message = "Worker group \"other\" failed"
+				if err := r.Update(ctx, &parent); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				other := &upgradev1alpha1.NodeGroupUpgrade{Name: "other"}
+				setParent(other, &parent)
+				if err := r.Create(ctx, other); err != nil {
+					t.Fatal(err)
+				}
+				other.Status.Phase = upgradev1alpha1.NGFailed
+				other.Status.Message = "kubelet did not start"
+				if err := r.Status().Update(ctx, other); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for range 50 {
+				reconcile()
+			}
+			if len(adapter.events) != 1 {
+				t.Errorf("batches begun = %v, want only the one under way when the upgrade failed", adapter.events)
+			}
+			if got := activeBatch(ng.Status.NodeProgress); len(got) != 0 {
+				t.Errorf("batch under way never finished: %v", got)
+			}
+			first := strings.TrimPrefix(adapter.events[0], string(ng.Status.Stage)+":")
+			if node, err := k8sutil.GetNode(ctx, r.Client, first); err != nil || node.Spec.Unschedulable {
+				t.Errorf("%s left cordoned after its batch finished (err %v)", first, err)
+			}
+			cond := meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType)
+			if ng.Status.Phase == upgradev1alpha1.NGComplete || cond == nil || cond.Status != metav1.ConditionTrue {
+				t.Errorf("phase %q halted %+v; want the group halted short of Complete", ng.Status.Phase, cond)
+			}
+		})
+	}
+}
+
+// TestGroup_StartsNoBatchWithoutItsUpgradesLease: the upgrade lease keeps
+// two upgrades off the cluster at once, so a group whose upgrade does not
+// hold it, for example after another upgrade took it while this one's
+// reconciles kept failing, waits rather than change another node.
+func TestGroup_StartsNoBatchWithoutItsUpgradesLease(t *testing.T) {
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, readyNode("w1", "v1.30.14"))
+	r.OperatorNamespace = "operator-ns"
+	ctx := context.Background()
+	lease := &coordinationv1.Lease{
+		Name: upgradeLeaseName, Namespace: r.OperatorNamespace,
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("another-upgrade")},
+	}
+	if err := r.Create(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	reconcile := func() {
+		t.Helper()
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for range 10 {
+		reconcile()
+	}
+	cond := meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType)
+	if len(adapter.events) != 0 || cond == nil || cond.Reason != "LeaseNotHeld" ||
+		!strings.Contains(cond.Message, "another-upgrade") {
+		t.Fatalf("batches %v, halted %+v; want no batch and a LeaseNotHeld halt naming the holder", adapter.events, cond)
+	}
+	if node, err := k8sutil.GetNode(ctx, r.Client, "w1"); err != nil || node.Spec.Unschedulable {
+		t.Errorf("w1 cordoned while the group waited for the lease (err %v)", err)
+	}
+
+	lease.Spec.HolderIdentity = ptr.To("upgrade-of-" + ng.Name)
+	if err := r.Update(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	ng = reconcileUntilDone(t, r, ng)
+	if ng.Status.Phase != upgradev1alpha1.NGComplete || len(adapter.events) != 1 {
+		t.Errorf("phase %q batches %v; want Complete once the upgrade holds the lease", ng.Status.Phase, adapter.events)
+	}
+	if meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType) != nil {
+		t.Errorf("Halted left on the group after it went on: %+v", ng.Status.Conditions)
+	}
 }
 
 // TestStagedControlPlane_AllComponentsBeforeAnyKubelet: a kubelet must never

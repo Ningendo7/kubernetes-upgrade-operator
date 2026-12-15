@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -93,6 +94,9 @@ const (
 	// orphanedConditionType is True on a group that no KubernetesUpgrade
 	// owns, which is therefore not run; see parentOf.
 	orphanedConditionType = "Orphaned"
+	// haltedConditionType is True on a group that starts no further batch;
+	// see haltBeforeNextBatch.
+	haltedConditionType = "Halted"
 
 	// kubernetesUpgradeFinalizer ensures Reconcile gets one last chance to
 	// release the mutual-exclusion lease before a KubernetesUpgrade is
@@ -157,6 +161,12 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 
 	switch ku.Status.Phase {
 	case upgradev1alpha1.PhaseComplete, upgradev1alpha1.PhaseFailed, upgradev1alpha1.PhasePaused:
+		if hold, err := r.holdLeaseForBatchesUnderWay(ctx, &ku, holderID); err != nil || hold {
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
 		if err := r.releaseLease(ctx, holderID); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -197,5 +207,6 @@ func (r *KubernetesUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&upgradev1alpha1.KubernetesUpgrade{}).
 		Owns(&upgradev1alpha1.NodeGroupUpgrade{}).
 		Named("kubernetesupgrade").
+		WithOptions(controller.Options{RateLimiter: rateLimiter()}).
 		Complete(r)
 }

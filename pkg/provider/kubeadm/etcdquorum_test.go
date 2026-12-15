@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -71,8 +72,41 @@ func etcdStatusOutput(size, inUse, quota int64) string {
 	return out + "}}]\n"
 }
 
-// roomyEtcd reports every member's database far below its quota.
-func roomyEtcd(context.Context, *batchv1.Job, string) (string, error) {
+// testMemberID is the etcd member ID of the member on node in these
+// tests.
+func testMemberID(node string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(node))
+	return h.Sum64()
+}
+
+// etcdMembersOutput is what etcdctl member list --write-out=json prints on
+// node, listing members by name. A name starting with "learner:" is a
+// learner; an empty one is a member that never started, which has none.
+func etcdMembersOutput(node string, members ...string) string {
+	entries := make([]string, 0, len(members))
+	for _, m := range members {
+		name, learner := strings.CutPrefix(m, "learner:")
+		entry := fmt.Sprintf(`{"ID":%d,"peerURLs":["https://10.0.0.%d:2380"]`, testMemberID(name), len(entries)+10)
+		if name != "" {
+			entry += fmt.Sprintf(`,"name":%q`, name)
+		}
+		if learner {
+			entry += `,"isLearner":true`
+		}
+		entries = append(entries, entry+"}")
+	}
+	return fmt.Sprintf(`{"header":{"cluster_id":1,"member_id":%d,"raft_term":2},"members":[%s]}`,
+		testMemberID(node), strings.Join(entries, ","))
+}
+
+// roomyEtcd reports every member's database far below its quota, and a
+// member list naming the node's own member.
+func roomyEtcd(_ context.Context, job *batchv1.Job, container string) (string, error) {
+	if container == etcdctlMembersContainer {
+		node := job.Spec.Template.Spec.NodeName
+		return etcdMembersOutput(node, node), nil
+	}
 	return etcdStatusOutput(100<<20, 80<<20, 2<<30), nil
 }
 
@@ -154,26 +188,30 @@ func TestBuildEtcdctlHealthCheckJob_RunsTheNodesOwnEtcdImageUnprivileged(t *test
 	}
 }
 
-// TestBuildEtcdctlHealthCheckJob_StatusContainerMatchesTheCheck: the
-// second container reports the member's database size, with exactly the
-// health check's image, access and confinement.
-func TestBuildEtcdctlHealthCheckJob_StatusContainerMatchesTheCheck(t *testing.T) {
+// TestBuildEtcdctlHealthCheckJob_ReportsMatchTheCheck: beside the health
+// check, one container reports the member's database size and one etcd's
+// member list, each with exactly the health check's image, access and
+// confinement.
+func TestBuildEtcdctlHealthCheckJob_ReportsMatchTheCheck(t *testing.T) {
 	pod := buildEtcdctlHealthCheckJob("cp-1", testEtcdPod("cp-1", "3.6.5-0")).Spec.Template.Spec
+	if len(pod.Containers) != 3 {
+		t.Fatalf("containers = %d, want the health check, the status report and the member list", len(pod.Containers))
+	}
 	container := pod.Containers[0]
-	if len(pod.Containers) != 2 {
-		t.Fatalf("containers = %d, want the health check and the status report", len(pod.Containers))
-	}
-	status := pod.Containers[1]
-	if status.Name != etcdctlStatusContainer || !strings.HasSuffix(strings.Join(status.Args, " "),
-		"endpoint status --write-out=json") {
-		t.Errorf("second container %q runs %v, want %s running endpoint status as JSON",
-			status.Name, status.Args, etcdctlStatusContainer)
-	}
-	if status.Image != container.Image || status.ImagePullPolicy != container.ImagePullPolicy ||
-		!reflect.DeepEqual(status.SecurityContext, container.SecurityContext) ||
-		!reflect.DeepEqual(status.VolumeMounts, container.VolumeMounts) ||
-		!reflect.DeepEqual(status.Args[:4], container.Args[:4]) {
-		t.Errorf("status container %+v differs from the health check %+v beyond its command", status, container)
+	for i, want := range []struct{ name, command string }{
+		{etcdctlStatusContainer, "endpoint status --write-out=json"},
+		{etcdctlMembersContainer, "member list --write-out=json"},
+	} {
+		report := pod.Containers[i+1]
+		if report.Name != want.name || !strings.HasSuffix(strings.Join(report.Args, " "), want.command) {
+			t.Errorf("container %q runs %v, want %s running %s", report.Name, report.Args, want.name, want.command)
+		}
+		if report.Image != container.Image || report.ImagePullPolicy != container.ImagePullPolicy ||
+			!reflect.DeepEqual(report.SecurityContext, container.SecurityContext) ||
+			!reflect.DeepEqual(report.VolumeMounts, container.VolumeMounts) ||
+			!reflect.DeepEqual(report.Args[:4], container.Args[:4]) {
+			t.Errorf("container %+v differs from the health check %+v beyond its command", report, container)
+		}
 	}
 }
 
@@ -251,6 +289,9 @@ func TestCheckEtcdQuorumViaEtcdctl_RefusesADatabaseNearItsQuota(t *testing.T) {
 			completeEtcdChecks(t, c, nodes)
 			// Only cp-1 reports what the case says; the others have room.
 			output := func(ctx context.Context, job *batchv1.Job, container string) (string, error) {
+				if container == etcdctlMembersContainer {
+					return roomyEtcd(ctx, job, container)
+				}
 				if container != etcdctlStatusContainer {
 					t.Errorf("read container %q, want %q", container, etcdctlStatusContainer)
 				}
@@ -368,6 +409,88 @@ func TestCheckEtcdQuorumViaEtcdctl_EachNodeUsesItsOwnEtcdImage(t *testing.T) {
 			t.Errorf("check on %s runs %s, want %s", node, got, want)
 		}
 	}
+}
+
+// TestCheckEtcdQuorumViaEtcdctl_CountsEtcdsOwnMembers: etcd counts its
+// quorum over its voting members, which can outnumber the control-plane
+// nodes: a node removed without etcdctl member remove leaves its member
+// behind, and no node's own health check ever sees it. With three healthy
+// nodes and that member, etcd has four voters and needs three, so
+// restarting any one node loses quorum. Learners do not vote.
+func TestCheckEtcdQuorumViaEtcdctl_CountsEtcdsOwnMembers(t *testing.T) {
+	cluster := []string{"cp-1", "cp-2", "cp-3"}
+	for _, tc := range []struct {
+		name    string
+		members []string
+		// refused is what the reason for refusing to restart cp-1 must
+		// contain, or "" when it may go ahead.
+		refused string
+		total   int
+	}{{
+		name:    "one member per control-plane node",
+		members: cluster,
+		total:   3,
+	}, {
+		name:    "a member left behind by a removed node",
+		members: append(slices.Clone(cluster), "cp-old"),
+		refused: "etcd also counts members no healthy control-plane node runs: cp-old at https://10.0.0.13:2380",
+		total:   4,
+	}, {
+		name:    "a member added but never started",
+		members: append(slices.Clone(cluster), ""),
+		refused: "an unstarted member at https://10.0.0.13:2380",
+		total:   4,
+	}, {
+		name:    "a learner",
+		members: append(slices.Clone(cluster), "learner:cp-4"),
+		total:   3,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newEtcdTestClient(cluster...)
+			nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
+			completeEtcdChecks(t, c, nodes)
+			output := func(ctx context.Context, job *batchv1.Job, container string) (string, error) {
+				if container == etcdctlMembersContainer {
+					return etcdMembersOutput(job.Spec.Template.Spec.NodeName, tc.members...), nil
+				}
+				return roomyEtcd(ctx, job, container)
+			}
+
+			done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, output, nodes, "")
+			if err != nil || !done || !status.Healthy {
+				t.Fatalf("done=%v healthy=%v err=%v reason %q, want a healthy verdict", done, status.Healthy, err, status.Reason)
+			}
+			if status.TotalMembers != tc.total || status.HealthyMembers != 3 {
+				t.Errorf("members %d healthy %d, want %d and 3", status.TotalMembers, status.HealthyMembers, tc.total)
+			}
+			ok, why := status.ToleratesLosing([]string{"cp-1"})
+			switch {
+			case tc.refused == "" && !ok:
+				t.Errorf("refused to restart cp-1: %s", why)
+			case tc.refused != "" && (ok || !strings.Contains(why, tc.refused)):
+				t.Errorf("tolerates=%v reason %q, want a refusal containing %q", ok, why, tc.refused)
+			}
+		})
+	}
+
+	t.Run("a member list that cannot be read refuses", func(t *testing.T) {
+		ctx := context.Background()
+		c := newEtcdTestClient(cluster...)
+		nodes := []corev1.Node{testNode("cp-1"), testNode("cp-2"), testNode("cp-3")}
+		completeEtcdChecks(t, c, nodes)
+		output := func(ctx context.Context, job *batchv1.Job, container string) (string, error) {
+			if container == etcdctlMembersContainer && job.Spec.Template.Spec.NodeName == "cp-2" {
+				return "Error: context deadline exceeded\n", nil
+			}
+			return roomyEtcd(ctx, job, container)
+		}
+		done, status, err := CheckEtcdQuorumViaEtcdctl(ctx, c, output, nodes, "")
+		if err != nil || !done || status.Healthy || !strings.Contains(status.Reason, "member list on cp-2") {
+			t.Errorf("done=%v healthy=%v err=%v reason %q, want a refusal naming cp-2's member list",
+				done, status.Healthy, err, status.Reason)
+		}
+	})
 }
 
 // TestCheckEtcdQuorumViaEtcdctl_WaitsForAMissingEtcdPod: the kubelet

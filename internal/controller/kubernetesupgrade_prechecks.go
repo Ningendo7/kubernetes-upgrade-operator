@@ -45,26 +45,11 @@ const (
 )
 
 func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
-	notReady, reason, err := r.notReadyNodeOfUpgrade(ctx, ku)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if notReady != "" {
-		msg := fmt.Sprintf("waiting for node %s to become Ready before upgrading: %s", notReady, reason)
-		if setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType, "NodeNotReady", msg) {
-			log.Info("Waiting for Node to become Ready before proceeding", "node", notReady, "reason", reason)
-			if err := r.updateStatus(ctx, ku); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-	}
-	if clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType) {
-		if err := r.updateStatus(ctx, ku); err != nil {
+	if wait, err := r.waitForNodesReady(ctx, ku, "before upgrading"); err != nil || wait {
+		if err != nil {
 			return ctrl.Result{}, err
 		}
+		return ctrl.Result{RequeueAfter: nodeReadyPollInterval}, nil
 	}
 
 	passed, err := r.preflightGroups(ctx, ku)
@@ -97,6 +82,51 @@ func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
+}
+
+const (
+	nodeNotReadyReason    = "NodeNotReady"
+	nodeReadyPollInterval = 15 * time.Second
+	// nodeNotReadyTimeout bounds how long an upgrade waits for one of its
+	// nodes to become Ready, before it starts and after each hop. A node
+	// down that long needs a human, and the upgrade holds the lease all
+	// the while, so every other upgrade would wait with it.
+	nodeNotReadyTimeout = 30 * time.Minute
+)
+
+// waitForNodesReady reports whether the upgrade must wait because one of
+// its nodes is not Ready, keeping the Waiting marker in step and saying
+// what the wait is for (before). A wait longer than nodeNotReadyTimeout
+// fails the upgrade, naming the node. Both are written here.
+func (r *KubernetesUpgradeReconciler) waitForNodesReady(ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade, before string) (bool, error) {
+	notReady, reason, err := r.notReadyNodeOfUpgrade(ctx, ku)
+	if err != nil {
+		return true, err
+	}
+	if notReady == "" {
+		if clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType) {
+			return false, r.updateStatus(ctx, ku)
+		}
+		return false, nil
+	}
+
+	cond := meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType)
+	if cond != nil && cond.Reason == nodeNotReadyReason &&
+		r.waits.Since("node-ready/"+string(ku.UID), cond.LastTransitionTime.Time, r.now()) > nodeNotReadyTimeout {
+		clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType)
+		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
+		ku.Status.Message = fmt.Sprintf("node %s was not Ready for more than %s %s: %s",
+			notReady, nodeNotReadyTimeout, before, reason)
+		return true, r.updateStatus(ctx, ku)
+	}
+
+	msg := fmt.Sprintf("waiting for node %s to become Ready %s: %s", notReady, before, reason)
+	if setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType, nodeNotReadyReason, msg) {
+		logf.FromContext(ctx).Info("Waiting for Node to become Ready", "node", notReady, "reason", reason, "before", before)
+		return true, r.updateStatus(ctx, ku)
+	}
+	return true, nil
 }
 
 // notReadyNodeOfUpgrade returns the first node this upgrade will act on
@@ -474,6 +504,35 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 		obs.UpgradeLeaseAcquiredTimestampSeconds.SetToCurrentTime()
 	}
 	return true, nil
+}
+
+// holdLeaseForBatchesUnderWay keeps the lease of an upgrade that stopped
+// while one of its groups still has a batch under way (see
+// haltBeforeNextBatch), and reports whether it did. Another upgrade must
+// not start on the cluster until those nodes are done.
+func (r *KubernetesUpgradeReconciler) holdLeaseForBatchesUnderWay(ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade, holderID string) (bool, error) {
+	if ku.Status.Phase == upgradev1alpha1.PhaseComplete {
+		return false, nil
+	}
+	var children upgradev1alpha1.NodeGroupUpgradeList
+	if err := r.List(ctx, &children, client.MatchingLabels{parentLabelKey: ku.Name}); err != nil {
+		return false, fmt.Errorf("listing NodeGroupUpgrade children: %w", err)
+	}
+	for i := range children.Items {
+		child := &children.Items[i]
+		if !metav1.IsControlledBy(child, ku) {
+			continue
+		}
+		finished := child.Status.Phase == upgradev1alpha1.NGComplete || child.Status.Phase == upgradev1alpha1.NGFailed
+		if !finished && len(activeBatch(child.Status.NodeProgress)) > 0 {
+			if _, err := r.acquireLease(ctx, holderID); err != nil {
+				return false, fmt.Errorf("holding upgrade lease: %w", err)
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // leaseHolder names the upgrade holding the mutual-exclusion lease, or ""

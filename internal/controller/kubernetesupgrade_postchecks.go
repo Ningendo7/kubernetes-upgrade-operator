@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -30,22 +29,23 @@ import (
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
-// reconcilePostchecks does a single-pass cluster health check before
-// advancing. It does not require health to be sustained over a window, so
+// reconcilePostchecks waits for the upgrade's nodes to be Ready and every
+// group it upgrades to reach the hop's target before advancing. It does not require health to be sustained over a window, so
 // a briefly flapping node could pass a single check.
 func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
+	if wait, err := r.waitForNodesReady(ctx, ku, "after upgrading to "+hopTarget); err != nil || wait {
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: nodeReadyPollInterval}, nil
+	}
+
 	nodes, err := r.listNodesReadOnly(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
-	}
-	for i := range nodes.Items {
-		if !k8sutil.IsNodeReady(&nodes.Items[i]) {
-			log.Info("waiting for node to become Ready during postchecks",
-				"node", nodes.Items[i].Name, "reason", k8sutil.NodeNotReadyReason(&nodes.Items[i]))
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
 	}
 
 	// A group given an intermediate, clamped target this pass (see
@@ -55,12 +55,16 @@ func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, k
 	// ToVersion. Don't advance past this hop until every discovered group
 	// has genuinely caught all the way up to it - loop back to Discovering
 	// instead, which will compute each lagging group's next waypoint.
-	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
 	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}
 	for _, group := range groups {
+		// A skipped group stays at the old version on purpose; waiting for
+		// it would send the upgrade back through every phase forever.
+		if skipped(ku.Spec.GroupOverrides, group.Name) {
+			continue
+		}
 		current, err := upgrade.GroupCurrentVersion(nodes.Items, group)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("determining current version for group %q: %w", group.Name, err)

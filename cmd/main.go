@@ -291,12 +291,13 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.NodeGroupUpgradeReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		Adapters:   provider.DefaultRegistry,
-		Recorder:   mgr.GetEventRecorder("nodegroupupgrade-controller"),
-		RestConfig: mgr.GetConfig(),
-		APIReader:  mgr.GetAPIReader(),
+		Client:            mgr.GetClient(),
+		Scheme:            mgr.GetScheme(),
+		OperatorNamespace: operatorNamespace,
+		Adapters:          provider.DefaultRegistry,
+		Recorder:          mgr.GetEventRecorder("nodegroupupgrade-controller"),
+		RestConfig:        mgr.GetConfig(),
+		APIReader:         mgr.GetAPIReader(),
 		// Set from the downward API in config/manager/manager.yaml; empty
 		// (no drain exemption) when running outside the cluster.
 		SelfPod: types.NamespacedName{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("POD_NAME")},

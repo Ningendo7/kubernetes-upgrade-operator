@@ -30,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -79,6 +80,11 @@ type NodeGroupUpgradeReconciler struct {
 	// adapters as provider.UpgradeContext.APIReader. Nil in tests means
 	// adapters read through Client.
 	APIReader client.Reader
+
+	// OperatorNamespace holds the upgrade lease, which a group's upgrade
+	// must hold for the group to start a batch. Empty skips that check,
+	// for tests that run a group on its own.
+	OperatorNamespace string
 
 	// SelfPod identifies the operator's own pod (from the downward API),
 	// which draining always leaves in place - see k8sutil.DrainOptions.
@@ -207,5 +213,6 @@ func (r *NodeGroupUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&upgradev1alpha1.KubernetesUpgrade{}, handler.EnqueueRequestsFromMapFunc(r.groupsOfUpgrade),
 			builder.WithPredicates(pausedChanged)).
 		Named("nodegroupupgrade").
+		WithOptions(controller.Options{RateLimiter: rateLimiter()}).
 		Complete(r)
 }

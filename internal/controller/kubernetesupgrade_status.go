@@ -134,8 +134,13 @@ func setWaitingCondition(ku *upgradev1alpha1.KubernetesUpgrade, reason, msg stri
 }
 
 // clearWaitingCondition removes the waiting marker once the upgrade holds
-// the lease.
+// the lease. A wait for a node to become Ready is left to the phase that
+// set it: clearing it on every pass would restart its timeout.
 func clearWaitingCondition(ku *upgradev1alpha1.KubernetesUpgrade) bool {
+	if cond := meta.FindStatusCondition(ku.Status.Conditions, waitingConditionType); cond != nil &&
+		cond.Reason == nodeNotReadyReason {
+		return false
+	}
 	return clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType)
 }
 

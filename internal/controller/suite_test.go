@@ -128,11 +128,12 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	Expect((&NodeGroupUpgradeReconciler{
-		Client:     k8sManager.GetClient(),
-		Scheme:     k8sManager.GetScheme(),
-		Adapters:   testAdapters,
-		Recorder:   k8sManager.GetEventRecorder("test"),
-		RestConfig: cfg,
+		Client:            k8sManager.GetClient(),
+		Scheme:            k8sManager.GetScheme(),
+		OperatorNamespace: "default",
+		Adapters:          testAdapters,
+		Recorder:          k8sManager.GetEventRecorder("test"),
+		RestConfig:        cfg,
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	go func() {

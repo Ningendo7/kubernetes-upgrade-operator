@@ -806,6 +806,38 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			Expect(kubeletVersion("ahead-worker")).To(Equal(v.target))
 		})
 
+		// A skipped group stays at the old version on purpose, so the final
+		// check must not count it as a group still to catch up, or the
+		// upgrade cycles back through every phase forever.
+		It("completes when a group it skips stays at the old version", func() {
+			v := clusterVersions()
+			createTestNode("skipped-cp", true, v.old, "")
+			createTestNode("skipped-worker", false, v.old, "")
+			skip := true
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "skip-workers-test",
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion:  v.target,
+					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{{GroupName: "workers", Skip: &skip}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(context.Background(), ku))).To(Succeed())
+			})
+			sim := newUpgradeSim(ku.Name)
+			Eventually(func(g Gomega) upgradev1alpha1.KubernetesUpgradePhase {
+				sim.observe(g)
+				sim.step(g)
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).NotTo(Equal(upgradev1alpha1.PhaseFailed), "upgrade failed: %s", got.Status.Message)
+				return got.Status.Phase
+			}, 60*time.Second, 250*time.Millisecond).Should(Equal(upgradev1alpha1.PhaseComplete))
+			Expect(kubeletVersion("skipped-cp")).To(Equal(v.target))
+			Expect(kubeletVersion("skipped-worker")).To(Equal(v.old))
+		})
+
 		// With nothing to upgrade, every phase passes trivially and the
 		// upgrade would end Complete, "upgraded to" a version no node runs:
 		// a mistyped selector would look like a finished upgrade.

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -104,6 +105,10 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 	// from this container's log; see etcdDatabaseFull.
 	status := check("endpoint", "status", "--write-out=json")
 	status.Name = etcdctlStatusContainer
+	// The member list etcd counts its quorum over, which can differ from
+	// the control-plane nodes; see etcdVoters.
+	members := check("member", "list", "--write-out=json")
+	members.Name = etcdctlMembersContainer
 
 	return &batchv1.Job{
 		Name:      etcdctlCheckJobName(nodeName),
@@ -133,7 +138,7 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 						},
 					},
 					Volumes:    volumes,
-					Containers: []corev1.Container{check("endpoint", "health"), status},
+					Containers: []corev1.Container{check("endpoint", "health"), status, members},
 				},
 			},
 		},
@@ -334,11 +339,12 @@ func CheckEtcdQuorumViaEtcdctl(
 
 	// Verdict reached: record each result once and clear the Jobs so the
 	// next check starts from fresh ones.
-	var healthyNodes, failures, full []string
+	var failures, full []string
+	memberLists := map[string]memberListRead{}
 	for i := range finished {
 		if jobConditionState(&finished[i].job) == jobComplete {
-			healthyNodes = append(healthyNodes, finished[i].node)
 			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_healthcheck", "succeeded").Inc()
+			memberLists[finished[i].node] = readMemberList(ctx, output, &finished[i].job)
 			if etcdPods == nil {
 				if etcdPods, err = etcdPodsByNode(ctx, c); err != nil {
 					return false, k8sutil.EtcdQuorumStatus{}, err
@@ -358,17 +364,29 @@ func CheckEtcdQuorumViaEtcdctl(
 		_ = c.Delete(ctx, &finished[i].job, client.PropagationPolicy(metav1.DeletePropagationBackground))
 	}
 
-	healthy := len(healthyNodes)
+	voters, others, members, unreadable := etcdVoters(memberLists, cpNodes)
+	if unreadable != "" {
+		status = k8sutil.EtcdQuorumStatus{TotalMembers: total, Reason: unreadable}
+		return true, status, nil
+	}
+	// A control-plane node whose member the lists lack is counted all the
+	// same, so this is never looser than counting control-plane nodes.
+	total = max(total, members)
+	healthy := len(voters)
 	quorum := total/2 + 1
-	status = k8sutil.EtcdQuorumStatus{TotalMembers: total, HealthyMembers: healthy, HealthyNodes: healthyNodes}
+	status = k8sutil.EtcdQuorumStatus{TotalMembers: total, HealthyMembers: healthy, HealthyNodes: voters,
+		OtherMembers: others}
 	if healthy < quorum {
 		status.Reason = fmt.Sprintf(
-			"only %d/%d control-plane etcd members report healthy via etcdctl, need at least %d; failed: %s",
+			"only %d/%d etcd members report healthy via etcdctl, need at least %d; failed: %s",
 			healthy,
 			total,
 			quorum,
 			strings.Join(failures, "; "),
 		)
+		if len(others) > 0 {
+			status.Reason += "; " + k8sutil.OtherMembersNote(others)
+		}
 		if strings.Contains(status.Reason, "Active Alarm(s)") {
 			status.Reason += ". An etcd alarm must be resolved and cleared (etcdctl alarm disarm) before " +
 				"upgrading: NOSPACE means etcd refuses every write until space is freed, CORRUPT that a " +
@@ -386,6 +404,96 @@ func CheckEtcdQuorumViaEtcdctl(
 	}
 	status.Healthy = true
 	return true, status, nil
+}
+
+// etcdMemberList is what etcdctl member list --write-out=json prints: the
+// cluster's members, and in its header the member that answered.
+type etcdMemberList struct {
+	Header struct {
+		MemberID uint64 `json:"member_id"`
+	} `json:"header"`
+	Members []struct {
+		ID        uint64   `json:"ID"`
+		Name      string   `json:"name"`
+		PeerURLs  []string `json:"peerURLs"`
+		IsLearner bool     `json:"isLearner"`
+	} `json:"members"`
+}
+
+// memberListRead is one healthy node's member list, or why it could not
+// be read.
+type memberListRead struct {
+	list etcdMemberList
+	err  string
+}
+
+// readMemberList reads the member list the check job printed. It is read
+// before the Job is deleted, which takes its pod and log with it.
+func readMemberList(ctx context.Context, output JobOutput, job *batchv1.Job) memberListRead {
+	printed, err := output(ctx, job, etcdctlMembersContainer)
+	if err != nil {
+		return memberListRead{err: err.Error()}
+	}
+	var list etcdMemberList
+	if err := json.Unmarshal([]byte(printed), &list); err != nil || list.Header.MemberID == 0 {
+		return memberListRead{err: fmt.Sprintf("unexpected output %q", truncate(printed))}
+	}
+	return memberListRead{list: list}
+}
+
+// etcdVoters works out, from the member lists of the nodes whose member
+// is healthy, how many members vote in etcd's quorum, which healthy nodes
+// run one of them (voters), and the voting members that are neither on a
+// healthy node nor named after a control-plane node (others), such as a
+// member left behind when a control-plane node was removed without
+// etcdctl member remove. etcd counts that member toward its quorum while
+// no node's own health check ever sees it, so counting control-plane
+// nodes alone can approve a batch that loses quorum. A member any list
+// names is counted, since one member more can only raise the quorum.
+// Learners do not vote. unreadable is why a list could not be read, which
+// refuses the check.
+func etcdVoters(lists map[string]memberListRead, cpNodes []corev1.Node) (
+	voters, others []string, members int, unreadable string) {
+	type member struct {
+		name    string
+		peerURL string
+	}
+	voting := map[uint64]member{}
+	nodes := slices.Sorted(maps.Keys(lists))
+	for _, node := range nodes {
+		read := lists[node]
+		if read.err != "" {
+			return nil, nil, 0, fmt.Sprintf("could not read etcd's member list on %s: %s", node, read.err)
+		}
+		for _, m := range read.list.Members {
+			if !m.IsLearner {
+				voting[m.ID] = member{name: m.Name, peerURL: strings.Join(m.PeerURLs, ",")}
+			}
+		}
+	}
+	ownMember := map[uint64]bool{}
+	for _, node := range nodes {
+		id := lists[node].list.Header.MemberID
+		if _, ok := voting[id]; ok {
+			voters = append(voters, node)
+			ownMember[id] = true
+		}
+	}
+	isCPNode := map[string]bool{}
+	for _, n := range cpNodes {
+		isCPNode[n.Name] = true
+	}
+	for id, m := range voting {
+		switch {
+		case ownMember[id] || isCPNode[m.name]:
+		case m.name == "":
+			others = append(others, fmt.Sprintf("an unstarted member at %s", m.peerURL))
+		default:
+			others = append(others, fmt.Sprintf("%s at %s", m.name, m.peerURL))
+		}
+	}
+	slices.Sort(others)
+	return voters, others, len(voting), ""
 }
 
 // etcdDatabaseMaxPercent is how full, as a percentage of its space quota,
@@ -420,7 +528,7 @@ func etcdDatabaseFull(ctx context.Context, output JobOutput, job *batchv1.Job, e
 		} `json:"Status"`
 	}
 	if err := json.Unmarshal([]byte(printed), &statuses); err != nil || len(statuses) != 1 {
-		return fmt.Sprintf("could not read its database size from %q", truncate(printed, 200))
+		return fmt.Sprintf("could not read its database size from %q", truncate(printed))
 	}
 	st := statuses[0].Status
 	quota := st.DBSizeQuota
@@ -462,7 +570,9 @@ func mebibytes(b int64) string {
 	return fmt.Sprintf("%d MiB", b>>20)
 }
 
-func truncate(s string, n int) string {
+// truncate shortens output quoted in a reason to its first 200 bytes.
+func truncate(s string) string {
+	const n = 200
 	s = strings.TrimSpace(s)
 	if len(s) > n {
 		return s[:n] + "..."
@@ -504,7 +614,7 @@ func JobOutputVia(c client.Reader, cfg *rest.Config) JobOutput {
 			return "", fmt.Errorf("reading log of pod %s: %w", pods.Items[i].Name, err)
 		}
 		if resp.StatusCode != http.StatusOK {
-			return "", fmt.Errorf("reading log of pod %s: %s: %s", pods.Items[i].Name, resp.Status, truncate(string(body), 200))
+			return "", fmt.Errorf("reading log of pod %s: %s: %s", pods.Items[i].Name, resp.Status, truncate(string(body)))
 		}
 		return string(body), nil
 	}

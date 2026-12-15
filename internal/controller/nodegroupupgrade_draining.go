@@ -48,17 +48,8 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 			return ctrl.Result{}, err
 		}
 		if len(next) > 0 {
-			wait, changed, err := r.waitForControlPlane(ctx, ng)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if wait {
-				if changed {
-					if err := r.updateStatus(ctx, ng); err != nil {
-						return ctrl.Result{}, err
-					}
-				}
-				return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+			if start, result, err := r.mayStartBatch(ctx, ng); err != nil || !start {
+				return result, err
 			}
 		}
 		if len(next) == 0 {
@@ -256,6 +247,27 @@ func startKubeletStage(ng *upgradev1alpha1.NodeGroupUpgrade) {
 		ng.Status.NodeProgress[i].StartedAt = nil
 		ng.Status.NodeProgress[i].CompletedAt = nil
 	}
+}
+
+// mayStartBatch reports whether ng may start its next batch now: not while
+// it is halted (see haltBeforeNextBatch), nor while a worker group waits
+// for the control plane (see waitForControlPlane). It writes whatever
+// status that changes, and says when to look again.
+func (r *NodeGroupUpgradeReconciler) mayStartBatch(ctx context.Context,
+	ng *upgradev1alpha1.NodeGroupUpgrade) (bool, ctrl.Result, error) {
+	if halted, result, err := r.haltBeforeNextBatch(ctx, ng); err != nil || halted {
+		return false, result, err
+	}
+	wait, changed, err := r.waitForControlPlane(ctx, ng)
+	if err != nil || !wait {
+		return !wait, ctrl.Result{}, err
+	}
+	if changed {
+		if err := r.updateStatus(ctx, ng); err != nil {
+			return false, ctrl.Result{}, err
+		}
+	}
+	return false, ctrl.Result{RequeueAfter: 15 * time.Second}, nil
 }
 
 func activeBatch(progress []upgradev1alpha1.NodeProgress) []string {

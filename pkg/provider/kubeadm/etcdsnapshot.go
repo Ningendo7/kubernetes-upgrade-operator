@@ -313,7 +313,7 @@ func readEtcdSnapshot(ctx context.Context, output JobOutput, job *batchv1.Job) (
 	}
 	if err := json.Unmarshal([]byte(printed), &status); err != nil || status.TotalSize <= 0 {
 		return upgradev1alpha1.EtcdSnapshot{}, fmt.Sprintf("could not read the snapshot's status from %q",
-			truncate(printed, 200))
+			truncate(printed))
 	}
 	takenAt := job.Status.CompletionTime
 	if takenAt == nil {

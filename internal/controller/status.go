@@ -20,14 +20,33 @@ import (
 	"context"
 	"time"
 
+	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
+
+// maxErrorBackoff caps how long a reconcile that keeps failing waits before
+// it is retried. controller-runtime's default grows to over 16 minutes,
+// longer than leaseDuration: an active upgrade whose reconciles failed for
+// a while would stop renewing the upgrade lease, and a queued upgrade
+// could take it and start alongside it.
+const maxErrorBackoff = time.Minute
+
+// rateLimiter is controller-runtime's default rate limiter with its
+// per-item backoff capped at maxErrorBackoff.
+func rateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
+	return workqueue.NewTypedMaxOfRateLimiter(
+		workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](5*time.Millisecond, maxErrorBackoff),
+		&workqueue.TypedBucketRateLimiter[reconcile.Request]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
+	)
+}
 
 // conflictRequeueDelay backs up the watch event that normally retries a
 // reconcile after a write conflict (see requeueOnConflict).

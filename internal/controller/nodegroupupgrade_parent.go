@@ -19,12 +19,16 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -154,4 +158,88 @@ func (r *NodeGroupUpgradeReconciler) mayRun(ctx context.Context, ng *upgradev1al
 		return false, nil
 	}
 	return true, nil
+}
+
+// haltBeforeNextBatch reports whether ng must not start another batch,
+// keeping its Halted condition in step, and when to look again:
+//   - Its upgrade, or another of its groups, has failed (UpgradeFailed). A
+//     failure the target version causes, such as a kubelet flag it
+//     removed, would otherwise go on to every node of every other group
+//     after the upgrade has already been declared failed.
+//   - Its upgrade does not hold the upgrade lease (LeaseNotHeld), which is
+//     what keeps two upgrades off the cluster at once. An upgrade that
+//     lost it, for example while its reconciles kept failing, may find
+//     another one running.
+//
+// A batch under way is left to finish either way, so its nodes are not
+// left drained and cordoned partway.
+func (r *NodeGroupUpgradeReconciler) haltBeforeNextBatch(ctx context.Context,
+	ng *upgradev1alpha1.NodeGroupUpgrade) (bool, ctrl.Result, error) {
+	parent, orphaned, err := r.parentOf(ctx, ng)
+	if err != nil || orphaned != "" {
+		return true, ctrl.Result{}, err
+	}
+	reason, why, err := r.whyHalt(ctx, ng, parent)
+	if err != nil {
+		return true, ctrl.Result{}, err
+	}
+	if reason == "" {
+		if meta.RemoveStatusCondition(&ng.Status.Conditions, haltedConditionType) {
+			return false, ctrl.Result{}, r.updateStatus(ctx, ng)
+		}
+		return false, ctrl.Result{}, nil
+	}
+
+	// A failure is final; a lease can be taken back.
+	result := ctrl.Result{}
+	if reason == "LeaseNotHeld" {
+		result.RequeueAfter = 30 * time.Second
+	}
+	if meta.SetStatusCondition(&ng.Status.Conditions, metav1.Condition{
+		Type:    haltedConditionType,
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: "No further batch starts, since " + why,
+	}) {
+		logf.FromContext(ctx).Info("Halted NodeGroupUpgrade before its next batch", "reason", why)
+		return true, result, r.updateStatus(ctx, ng)
+	}
+	return true, result, nil
+}
+
+// whyHalt returns the reason and explanation for haltBeforeNextBatch, or
+// "" when ng may start its next batch.
+func (r *NodeGroupUpgradeReconciler) whyHalt(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
+	parent *upgradev1alpha1.KubernetesUpgrade) (reason, why string, err error) {
+	if parent.Status.Phase == upgradev1alpha1.PhaseFailed {
+		return "UpgradeFailed", fmt.Sprintf("KubernetesUpgrade %s failed: %s", parent.Name, parent.Status.Message), nil
+	}
+	var siblings upgradev1alpha1.NodeGroupUpgradeList
+	if err := r.List(ctx, &siblings, client.MatchingLabels{parentLabelKey: parent.Name}); err != nil {
+		return "", "", fmt.Errorf("listing the groups of KubernetesUpgrade %q: %w", parent.Name, err)
+	}
+	for i := range siblings.Items {
+		sibling := &siblings.Items[i]
+		if sibling.Name != ng.Name && sibling.Status.Phase == upgradev1alpha1.NGFailed &&
+			metav1.IsControlledBy(sibling, parent) {
+			return "UpgradeFailed", fmt.Sprintf("group %s failed: %s", sibling.Name, sibling.Status.Message), nil
+		}
+	}
+
+	if r.OperatorNamespace == "" {
+		return "", "", nil
+	}
+	var lease coordinationv1.Lease
+	err = r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", "", fmt.Errorf("reading the upgrade lease: %w", err)
+	}
+	if holder := ptr.Deref(lease.Spec.HolderIdentity, ""); holder != parent.Name {
+		if holder == "" {
+			holder = "no KubernetesUpgrade"
+		}
+		return "LeaseNotHeld", fmt.Sprintf("KubernetesUpgrade %s does not hold the upgrade lease (%s does), "+
+			"and only the upgrade holding it may change nodes", parent.Name, holder), nil
+	}
+	return "", "", nil
 }

@@ -220,6 +220,9 @@ const (
 	// etcdctlStatusContainer runs beside etcdctlCheckContainer and prints
 	// the member's database size, read from its log.
 	etcdctlStatusContainer = "etcdctl-status"
+	// etcdctlMembersContainer runs beside etcdctlCheckContainer and prints
+	// etcd's member list, read from its log.
+	etcdctlMembersContainer = "etcdctl-members"
 
 	upgradeContainer = "kubeadm-upgrade"
 
