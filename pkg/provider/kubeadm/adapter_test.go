@@ -19,6 +19,8 @@ package kubeadm
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,11 +33,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
@@ -164,6 +168,66 @@ func TestAdapter_Precheck_ControlPlaneGroupRequiresRestConfig(t *testing.T) {
 
 	if _, _, err := a.Precheck(context.Background(), uc); err == nil {
 		t.Fatalf("expected Precheck to fail loudly when RestConfig is missing for a control-plane group")
+	}
+}
+
+// TestAdapter_Precheck_ExternalEtcd: with an external etcd no control-plane
+// node runs an etcd pod, so a control-plane batch is gated on the API
+// servers reaching etcd alone, and starts. A stacked etcd still waits for
+// each node's own etcd pod to check, and a ClusterConfiguration that cannot
+// be read stops the batch with the reason.
+func TestAdapter_Precheck_ExternalEtcd(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz/etcd" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(srv.Close)
+	node := testNode("cp-1")
+	node.Labels = map[string]string{k8sutil.ControlPlaneLabelKey: ""}
+	node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "127.0.0.1"}}
+	apiServer := &corev1.Pod{
+		Name: "kube-apiserver-cp-1", Namespace: "kube-system",
+		Labels: map[string]string{"component": "kube-apiserver"},
+		Annotations: map[string]string{
+			corev1.MirrorPodAnnotationKey:                                     "hash",
+			"kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint": strings.TrimPrefix(srv.URL, "https://"),
+		},
+		Spec: corev1.PodSpec{NodeName: "cp-1"},
+	}
+	external := "apiVersion: kubeadm.k8s.io/v1beta4\nkind: ClusterConfiguration\nkubernetesVersion: v1.30.14\n" +
+		"etcd:\n  external:\n    endpoints: [\"https://10.0.0.50:2379\"]\n" +
+		"    caFile: /etc/etcd/ca.crt\n    certFile: /etc/etcd/client.crt\n    keyFile: /etc/etcd/client.key\n"
+
+	for _, tc := range []struct {
+		name, config string
+		wantReady    bool
+		wantReason   string
+	}{
+		{"external etcd", external, true, ""},
+		{"stacked etcd", testClusterConfiguration, false, "etcd pod"},
+		{"unreadable configuration", "etcd: [", false, "cannot read the ClusterConfiguration"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := kubeadmConfig()
+			cm.Data["ClusterConfiguration"] = tc.config
+			c := newAdapterTestClient(node.DeepCopy(), apiServer.DeepCopy(), cm)
+			uc := provider.UpgradeContext{
+				Client: c, Group: preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-1"),
+				RestConfig: &rest.Config{Host: srv.URL, Insecure: true},
+			}
+			ready, reason, err := (&Adapter{}).Precheck(context.Background(), uc)
+			if err != nil {
+				t.Fatalf("Precheck: %v", err)
+			}
+			if ready != tc.wantReady || !strings.Contains(reason, tc.wantReason) {
+				t.Errorf("ready = %v, reason %q; want ready = %v, reason containing %q",
+					ready, reason, tc.wantReady, tc.wantReason)
+			}
+		})
 	}
 }
 

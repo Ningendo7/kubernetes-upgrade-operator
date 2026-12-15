@@ -139,6 +139,25 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 		if !apiserverQuorum.Healthy {
 			return false, apiserverQuorum.Reason, nil
 		}
+
+		// An external etcd has no member on any node, so there is no
+		// etcdctl check to run, and the batch restarts none of its
+		// members, so there is no quorum for it to lose. A majority of
+		// API servers reaching it is what the batch needs.
+		config, refusal, err := clusterConfiguration(ctx, uc)
+		if err != nil {
+			return false, "", err
+		}
+		if refusal != "" {
+			return false, refusal, nil
+		}
+		external, refusal := usesExternalEtcd(config)
+		if refusal != "" {
+			return false, refusal, nil
+		}
+		if external {
+			return true, "", nil
+		}
 		batch := activeBatchNames(uc.Group)
 		if ok, reason := apiserverQuorum.ToleratesLosing(batch); !ok {
 			return false, "apiserver etcd checks: " + reason, nil

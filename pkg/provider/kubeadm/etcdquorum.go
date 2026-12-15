@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
@@ -214,6 +215,25 @@ func etcdCertsDir(pod *corev1.Pod) string {
 		}
 	}
 	return defaultEtcdCertsDir
+}
+
+// usesExternalEtcd reports whether the cluster's ClusterConfiguration
+// names an external etcd. kubeadm neither runs such an etcd on the
+// control-plane nodes nor upgrades it, so no node has an etcd pod to check
+// and upgrading a node restarts none of its members. A refusal says why
+// the configuration cannot be read; kubeadm upgrade could not read it
+// either.
+func usesExternalEtcd(config string) (external bool, refusal string) {
+	var cc struct {
+		Etcd struct {
+			External *struct{} `json:"external"`
+		} `json:"etcd"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &cc); err != nil {
+		return false, fmt.Sprintf("cannot read the ClusterConfiguration in %s/%s: %v",
+			kubeadmConfigNamespace, kubeadmConfigName, err)
+	}
+	return cc.Etcd.External != nil, ""
 }
 
 // etcdPodsByNode maps each node to the kubeadm etcd static pod running on
