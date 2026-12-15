@@ -274,6 +274,31 @@ func TestArtifactSources_ReachEveryExecutorJob(t *testing.T) {
 	}
 }
 
+// TestEveryNodeJob_IsNodeCriticalWithoutResources: every pod the operator
+// runs on a node must survive the node coming under pressure, which an
+// upgrade's downloads, etcd snapshot and kubeadm backup can cause
+// themselves. Requests would let the kubelet evict a workload to admit it,
+// and a memory limit would cap kubeadm and dpkg, which run in its cgroup.
+func TestEveryNodeJob_IsNodeCriticalWithoutResources(t *testing.T) {
+	jobs := map[string]*batchv1.Job{
+		"upgrade":    buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
+		"preflight":  buildPreflightJob("worker-1", "v1.30.0", "node", "", ""),
+		"etcd check": buildEtcdctlHealthCheckJob("cp-1", testEtcdPod("cp-1", "3.6.5-0")),
+		"snapshot":   testEtcdSnapshotJob(),
+	}
+	for kind, job := range jobs {
+		spec := job.Spec.Template.Spec
+		if spec.PriorityClassName != "system-node-critical" {
+			t.Errorf("%s Job: priorityClassName %q, want system-node-critical", kind, spec.PriorityClassName)
+		}
+		for _, c := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
+			if len(c.Resources.Requests) > 0 || len(c.Resources.Limits) > 0 {
+				t.Errorf("%s Job: container %s sets resources %+v, want none", kind, c.Name, c.Resources)
+			}
+		}
+	}
+}
+
 func TestIgnorePreflightErrors(t *testing.T) {
 	t.Cleanup(func() { _ = SetIgnorePreflightErrors("") })
 	jobs := func() map[string]*batchv1.Job {

@@ -129,6 +129,7 @@ func buildEtcdctlHealthCheckJob(nodeName string, etcdPod *corev1.Pod) *batchv1.J
 					ServiceAccountName:           executorServiceAccount,
 					AutomountServiceAccountToken: &automountToken,
 					RestartPolicy:                corev1.RestartPolicyNever,
+					PriorityClassName:            executorPriorityClass,
 					NodeName:                     nodeName,
 					HostNetwork:                  true,
 					ActiveDeadlineSeconds:        &activeDeadline,

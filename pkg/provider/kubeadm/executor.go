@@ -445,6 +445,21 @@ func failJobOn(container string, codes []int32) *batchv1.PodFailurePolicy {
 	}
 }
 
+// executorPriorityClass is the priority of every pod the operator runs on
+// a node. The kubelet never evicts a pod at this priority under node
+// pressure, admits it under DiskPressure and MemoryPressure, which refuse
+// other pods, and gives it the OOM score of a Guaranteed pod. Without it
+// these pods are BestEffort, the first the kubelet evicts and the first
+// the kernel kills, and an upgrade pod killed partway through kubeadm or
+// dpkg leaves its node half upgraded: the host processes it starts stay
+// in its cgroup and die with it.
+//
+// The pods request no resources. The kubelet frees room for a critical
+// pod whose requests do not fit by evicting other pods, so a request
+// could cost a workload on an undrained node its place. They set no
+// limits either: a memory limit would cap kubeadm and dpkg themselves.
+const executorPriorityClass = "system-node-critical"
+
 // newExecutorJob builds a privileged, node-pinned Job that re-enters the
 // host's namespaces to run kubeadm there.
 func newExecutorJob(spec executorJobSpec) *batchv1.Job {
@@ -487,6 +502,7 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 					ServiceAccountName:           executorServiceAccount,
 					AutomountServiceAccountToken: &automountToken,
 					RestartPolicy:                corev1.RestartPolicyNever,
+					PriorityClassName:            executorPriorityClass,
 					// Setting NodeName directly (instead of a nodeSelector)
 					// bypasses the scheduler entirely, so this Job can still
 					// land on a node that's already been cordoned.

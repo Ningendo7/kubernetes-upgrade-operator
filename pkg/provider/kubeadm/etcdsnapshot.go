@@ -59,7 +59,8 @@ const (
 
 const (
 	etcdSnapshotMount     = "/snapshots"
-	etcdDBMount           = "/etcd-db"
+	etcdDataMount         = "/etcd-data"
+	kubeadmDirMount       = "/kubeadm-manifests"
 	kubeadmEtcdDataVolume = "etcd-data"
 	defaultEtcdDataDir    = "/var/lib/etcd"
 	etcdutlPath           = "/usr/local/bin/etcdutl"
@@ -108,9 +109,12 @@ func etcdDataDir(pod *corev1.Pod) string {
 // file names of every snapshot of this upgrade. Three containers run in
 // turn:
 //   - room, from the executor image, removes unfinished and old snapshots
-//     and fails when the snapshot would leave the disk too full (see
-//     etcd-snapshot-room.sh). It reads etcd's database file only for its
-//     size, from a read-only mount of that one file.
+//     and fails when the snapshot and the copy of etcd's data that kubeadm
+//     makes as it upgrades the node would leave the disk too full (see
+//     etcd-snapshot-room.sh). It reads etcd's data directory only for its
+//     size, from a read-only mount, and finds the filesystem of
+//     /etc/kubernetes, where kubeadm puts its copy, from a read-only
+//     mount of /etc/kubernetes/manifests, which holds no keys.
 //   - save runs etcdctl snapshot save, which writes file.part and renames
 //     it once etcd has sent all of it.
 //   - verify runs etcdutl snapshot status, which reads the whole file and
@@ -128,8 +132,11 @@ func buildEtcdSnapshotJob(nodeName, file, upgradePrefix string, etcdPod *corev1.
 		corev1.Volume{Name: "snapshots", HostPath: &corev1.HostPathVolumeSource{
 			Path: EtcdSnapshotDir, Type: ptr.To(corev1.HostPathDirectoryOrCreate),
 		}},
-		corev1.Volume{Name: "etcd-db", HostPath: &corev1.HostPathVolumeSource{
-			Path: path.Join(etcdDataDir(etcdPod), "member", "snap", "db"), Type: ptr.To(corev1.HostPathFile),
+		corev1.Volume{Name: "etcd-data", HostPath: &corev1.HostPathVolumeSource{
+			Path: etcdDataDir(etcdPod), Type: ptr.To(corev1.HostPathDirectory),
+		}},
+		corev1.Volume{Name: "kubeadm-manifests", HostPath: &corev1.HostPathVolumeSource{
+			Path: "/etc/kubernetes/manifests", Type: ptr.To(corev1.HostPathDirectory),
 		}},
 	)
 	snapshots := corev1.VolumeMount{Name: "snapshots", MountPath: etcdSnapshotMount}
@@ -142,12 +149,14 @@ func buildEtcdSnapshotJob(nodeName, file, upgradePrefix string, etcdPod *corev1.
 		Env: []corev1.EnvVar{
 			{Name: "SNAPSHOT_DIR", Value: etcdSnapshotMount},
 			{Name: "UPGRADE_PREFIX", Value: upgradePrefix},
-			{Name: "ETCD_DB", Value: etcdDBMount},
+			{Name: "ETCD_DATA", Value: etcdDataMount},
+			{Name: "KUBEADM_DIR", Value: kubeadmDirMount},
 			{Name: "KEEP_OTHERS", Value: fmt.Sprint(etcdSnapshotKeepOthers)},
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			snapshots,
-			{Name: "etcd-db", MountPath: etcdDBMount, ReadOnly: true},
+			{Name: "etcd-data", MountPath: etcdDataMount, ReadOnly: true},
+			{Name: "kubeadm-manifests", MountPath: kubeadmDirMount, ReadOnly: true},
 		},
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		SecurityContext:          rootWithoutCapabilities(),
@@ -193,6 +202,7 @@ func buildEtcdSnapshotJob(nodeName, file, upgradePrefix string, etcdPod *corev1.
 					ServiceAccountName:           executorServiceAccount,
 					AutomountServiceAccountToken: ptr.To(false),
 					RestartPolicy:                corev1.RestartPolicyNever,
+					PriorityClassName:            executorPriorityClass,
 					NodeName:                     nodeName,
 					HostNetwork:                  true,
 					ActiveDeadlineSeconds:        ptr.To(int64(etcdSnapshotJobDeadline / time.Second)),

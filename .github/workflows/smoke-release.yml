@@ -110,6 +110,13 @@ jobs:
             done
           done
 
+      # See test-e2e.yml: the etcd snapshot check needs a fifth of the disk
+      # free.
+      - name: Make room on the disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
       # See test-e2e.yml: the runner's defaults are too low for the kubelets
       # in the Kind nodes.
       - name: Raise inotify limits
