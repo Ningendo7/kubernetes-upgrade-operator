@@ -54,6 +54,25 @@ jobs:
             | grep -q '"ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:v1.0.0"'
           helm template t ./charts/chart | grep -q '"ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:latest"'
 
+      # A release sets both digests; a tag set by hand selects another image,
+      # so the digest is dropped with it.
+      - name: A pinned digest selects the image, until a tag is set by hand
+        run: |
+          m=ghcr.io/ningendo7/kubernetes-upgrade-operator
+          e=ghcr.io/ningendo7/kubernetes-upgrade-operator-executor
+          pinned=(--set manager.image.digest=sha256:aaa --set executor.image.digest=sha256:bbb)
+          images() { helm template t ./charts/chart "${pinned[@]}" "$@" | grep -E '^ +image: |"ghcr.io/ningendo7/kubernetes-upgrade-operator-executor'; }
+          expect() {
+            local out
+            out=$(images "${@:3}")
+            if ! grep -qF "\"$1\"" <<<"$out" || ! grep -qF "\"$2\"" <<<"$out"; then
+              echo "want $1 and $2 for ${*:3}, got:"; echo "$out"; exit 1
+            fi
+          }
+          expect "$m:latest@sha256:aaa" "$e:latest@sha256:bbb"
+          expect "$m:v2.0.0" "$e:v2.0.0" --set manager.image.tag=v2.0.0
+          expect "$m:latest@sha256:aaa" "$e:v3.0.0" --set executor.image.tag=v3.0.0
+
       # set -e ignores a command negated with !, so each refusal is checked
       # by hand.
       - name: Settings the manager cannot run with are refused

@@ -1,0 +1,4 @@
+    ## Image digest, which a release sets to the image it built. Dropped when
+    ## tag is set, since that selects another image.
+    ##
+    # digest: ""

@@ -83,6 +83,17 @@ jobs:
               --certificate-oidc-issuer https://token.actions.githubusercontent.com
           done
 
+      # What the release tag points at now; the chart and install.yaml must
+      # select exactly these, by tag and digest.
+      - name: Resolve the published images' digests
+        run: |
+          for var in IMAGE EXECUTOR; do
+            ref="${!var}:$VERSION"
+            digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r .digest)
+            [[ "$digest" == sha256:* ]] || { echo "no digest for $ref: $digest"; exit 1; }
+            echo "${var}_REF=$ref@$digest" >> "$GITHUB_ENV"
+          done
+
       # Provenance and an SBOM are attached to each image index as one
       # attestation manifest per platform.
       - name: Check both images carry provenance and an SBOM
@@ -126,8 +137,8 @@ jobs:
           executor=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" \
             -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="EXECUTOR_IMAGE")].value}')
           echo "manager: $image, executor: $executor"
-          [[ "$image" == "$IMAGE:$VERSION" ]]
-          [[ "$executor" == "$EXECUTOR:$VERSION" ]]
+          [[ "$image" == "$IMAGE_REF" ]]
+          [[ "$executor" == "$EXECUTOR_REF" ]]
 
       # Every node, control plane first, through the published executor's
       # Jobs: preflight, the etcd snapshot, kubeadm and the kubelet.
@@ -171,15 +182,15 @@ jobs:
       # Built exactly the way release.yml builds the asset it attaches.
       - name: Install the install.yaml bundle
         run: |
-          make build-installer IMG="$IMAGE:$VERSION"
+          make build-installer IMG="$IMAGE_REF" EXECUTOR_IMG="$EXECUTOR_REF"
           kubectl apply -f dist/install.yaml
           kubectl -n "$NAMESPACE" rollout status deployment/"$DEPLOYMENT" --timeout=5m
           image=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" -o jsonpath='{.spec.template.spec.containers[0].image}')
           executor=$(kubectl -n "$NAMESPACE" get deployment "$DEPLOYMENT" \
             -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="EXECUTOR_IMAGE")].value}')
           echo "manager: $image, executor: $executor"
-          [[ "$image" == "$IMAGE:$VERSION" ]]
-          [[ "$executor" == "$EXECUTOR:$VERSION" ]]
+          [[ "$image" == "$IMAGE_REF" ]]
+          [[ "$executor" == "$EXECUTOR_REF" ]]
 
       - name: Diagnostics
         if: failure()

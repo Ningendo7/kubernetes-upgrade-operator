@@ -8,14 +8,38 @@
 {{- end }}
 
 {{- /*
+  The manager image. A release sets manager.image.digest to the image it
+  built, so a tag moved later cannot change what runs; the tag is kept
+  alongside it for whoever reads the Deployment. A tag set by hand selects
+  another image, so the release's digest is dropped with it.
+*/ -}}
+{{- define "kubernetes-upgrade-operator.managerImage" -}}
+{{- $image := .Values.manager.image -}}
+{{- if contains "@" $image.repository -}}
+{{- $image.repository -}}
+{{- else -}}
+{{- $ref := printf "%s:%s" $image.repository (include "kubernetes-upgrade-operator.imageTag" .) -}}
+{{- if and $image.digest (not $image.tag) -}}
+{{- $ref = printf "%s@%s" $ref $image.digest -}}
+{{- end -}}
+{{- $ref -}}
+{{- end -}}
+{{- end }}
+
+{{- /*
   The executor image, at the manager's tag unless executor.image.tag is set,
-  so a release never pairs its manager with another release's executor.
+  so a release never pairs its manager with another release's executor. Its
+  digest is dropped when either tag is set by hand, as the manager's is.
 */ -}}
 {{- define "kubernetes-upgrade-operator.executorImage" -}}
-{{- $repository := .Values.executor.image.repository -}}
-{{- if contains "@" $repository -}}
-{{- $repository -}}
+{{- $image := .Values.executor.image -}}
+{{- if contains "@" $image.repository -}}
+{{- $image.repository -}}
 {{- else -}}
-{{- printf "%s:%s" $repository (.Values.executor.image.tag | default (include "kubernetes-upgrade-operator.imageTag" .)) -}}
+{{- $ref := printf "%s:%s" $image.repository ($image.tag | default (include "kubernetes-upgrade-operator.imageTag" .)) -}}
+{{- if and $image.digest (not $image.tag) (not .Values.manager.image.tag) -}}
+{{- $ref = printf "%s@%s" $ref $image.digest -}}
+{{- end -}}
+{{- $ref -}}
 {{- end -}}
 {{- end }}

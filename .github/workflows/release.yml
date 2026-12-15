@@ -7,8 +7,9 @@ name: Release
 # it must have passed, before anything is built.
 #
 # Two images are released: the manager, and the executor that the manager's
-# Jobs run on nodes. Both are tagged with the release tag, which the chart
-# released with them selects by default. After the images and the chart are
+# Jobs run on nodes. Both are tagged with the release tag, and the chart and
+# install.yaml released with them select them by that tag and by digest, so
+# moving the tag later cannot change what they run. After the images and the chart are
 # pushed, smoke-release.yml installs them as a user would and runs a real
 # upgrade; only if that passes is :latest moved and the Release created.
 on:
@@ -191,7 +192,7 @@ jobs:
           done
 
   build-and-release-chart:
-    needs: wait-for-ci
+    needs: [build-and-push-manager, build-and-push-executor]
     permissions:
       contents: read
       packages: write
@@ -208,6 +209,25 @@ jobs:
       # The pinned, checksum-verified Helm, not whatever the runner has.
       - name: Install Helm
         run: hack/install-tool.sh helm
+
+      # The repository's chart has no digest, so it selects images by tag
+      # alone. Its values.yaml has a commented digest placeholder for each
+      # image, the manager's first; filling those in leaves the rest of the
+      # file as users read it, and yq (on the runner image) reads the
+      # result back.
+      - name: Pin the chart to the digests this release pushed
+        env:
+          MANAGER_DIGEST: ${{ needs.build-and-push-manager.outputs.digest }}
+          EXECUTOR_DIGEST: ${{ needs.build-and-push-executor.outputs.digest }}
+        run: |
+          [[ "$MANAGER_DIGEST" == sha256:* && "$EXECUTOR_DIGEST" == sha256:* ]] ||
+            { echo "::error::missing digest: manager=$MANAGER_DIGEST executor=$EXECUTOR_DIGEST"; exit 1; }
+          values=charts/chart/values.yaml
+          sed -i "0,/^    # digest: \"\"$/s//    digest: $MANAGER_DIGEST/" "$values"
+          sed -i "0,/^    # digest: \"\"$/s//    digest: $EXECUTOR_DIGEST/" "$values"
+          [[ "$(yq '.manager.image.digest' "$values")" == "$MANAGER_DIGEST" &&
+             "$(yq '.executor.image.digest' "$values")" == "$EXECUTOR_DIGEST" ]] ||
+            { echo "::error::the chart's values.yaml did not take both digests"; exit 1; }
 
       # The chart's version and appVersion are the tag without its "v"; the
       # chart prepends it again to select both images.
@@ -314,7 +334,7 @@ jobs:
           docker buildx imagetools create --tag "$EXECUTOR:latest" "$EXECUTOR:$TAG"
 
   create-release:
-    needs: [smoke-test, alias-latest]
+    needs: [build-and-push-manager, build-and-push-executor, smoke-test, alias-latest]
     permissions:
       contents: write
     name: Create the GitHub Release
@@ -331,11 +351,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Both images at this release's tag: EXECUTOR_IMG follows IMG's tag.
+      # Both images by this release's tag and digest, as the chart selects them.
       - name: Build the consolidated install.yaml for this release's images
         env:
           TAG: ${{ github.ref_name }}
-        run: make build-installer IMG="$IMAGE:$TAG"
+          MANAGER_DIGEST: ${{ needs.build-and-push-manager.outputs.digest }}
+          EXECUTOR_DIGEST: ${{ needs.build-and-push-executor.outputs.digest }}
+        run: make build-installer IMG="$IMAGE:$TAG@$MANAGER_DIGEST" EXECUTOR_IMG="$EXECUTOR:$TAG@$EXECUTOR_DIGEST"
 
       - name: Download the packaged chart
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

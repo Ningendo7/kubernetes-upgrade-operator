@@ -104,7 +104,7 @@ spec:
           {{- end }}
           {{- else }}
           {{- end }}
-        image: "{{ .Values.manager.image.repository }}{{- if not (contains "@" .Values.manager.image.repository) }}:{{ include "kubernetes-upgrade-operator.imageTag" . }}{{- end }}"
+        image: {{ include "kubernetes-upgrade-operator.managerImage" . | quote }}
         {{- with .Values.manager.image.pullPolicy }}
         imagePullPolicy: {{ . }}
         {{- end }}

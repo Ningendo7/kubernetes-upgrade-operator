@@ -20,6 +20,10 @@ manager:
     ## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)
     ##
     # tag: ""
+    ## Image digest, which a release sets to the image it built. Dropped when
+    ## tag is set, since that selects another image.
+    ##
+    # digest: ""
     pullPolicy: IfNotPresent
 
   ## Arguments
@@ -221,3 +225,7 @@ executor:
     ## Image tag (defaults to the manager's, so both come from one release)
     ##
     # tag: ""
+    ## Image digest, which a release sets to the image it built. Dropped when
+    ## a tag is set here or on the manager.
+    ##
+    # digest: ""

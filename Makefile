@@ -399,7 +399,10 @@ helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in ch
 	@# v<version>; the chart in the repository is 0.0.0-dev and takes latest.
 	sed -i 's|^    repository: controller$$|    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator|' charts/chart/values.yaml
 	sed -i 's@## Image tag (defaults to Chart.appVersion if not set)@## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)@' charts/chart/values.yaml
-	sed -i 's@{{ .Values.manager.image.tag | default .Chart.AppVersion }}@{{ include "kubernetes-upgrade-operator.imageTag" . }}@' charts/chart/templates/manager/manager.yaml
+	sed -i 's@^        image: "{{ .Values.manager.image.repository }}.*$$@        image: {{ include "kubernetes-upgrade-operator.managerImage" . | quote }}@' charts/chart/templates/manager/manager.yaml
+	@# manager.image.digest: a release sets it to the image it built (see
+	@# templates/_images.tpl).
+	sed -i '/^    # tag: ""$$/r hack/helm/values-manager-digest.yaml' charts/chart/values.yaml
 	@# EXECUTOR_IMAGE: from executor.image, at the manager's tag unless one
 	@# is set, so a release never pairs its manager with another release's
 	@# executor. It is always set, so env is never empty.
