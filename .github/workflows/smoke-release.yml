@@ -143,7 +143,9 @@ jobs:
             targetVersion: "$target"
           EOF
           for _ in $(seq 1 240); do
-            phase=$(kubectl get kubernetesupgrade smoke -o jsonpath='{.status.phase}')
+            # The API server stops answering for a while when the control
+            # plane it runs on is upgraded, so a failed read is a retry.
+            phase=$(kubectl get kubernetesupgrade smoke -o jsonpath='{.status.phase}') || phase=unreachable
             case "$phase" in
               Complete) break ;;
               Failed) kubectl get kubernetesupgrade smoke -o yaml; exit 1 ;;
@@ -157,11 +159,14 @@ jobs:
           fi
 
       # The upgrade carries a finalizer only the running operator removes.
+      # Both namespaces must be gone, not terminating, before the bundle
+      # below creates them again.
       - name: Uninstall the chart
         run: |
           kubectl delete kubernetesupgrade smoke --wait --timeout=3m
           helm uninstall kubernetes-upgrade-operator --namespace "$NAMESPACE" --wait --timeout 3m
-          kubectl delete namespace "$NAMESPACE" --wait --timeout=3m
+          kubectl delete namespace "$NAMESPACE" kubernetes-upgrade-operator-executor \
+            --ignore-not-found --wait --timeout=3m
 
       # Built exactly the way release.yml builds the asset it attaches.
       - name: Install the install.yaml bundle
