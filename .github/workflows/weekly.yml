@@ -1,0 +1,84 @@
+name: Weekly
+
+# What changes outside this repository between releases: new Kubernetes
+# patches the pinned checksum table does not have yet, and vulnerabilities
+# found since in the packages of the released images.
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  checksums-current:
+    permissions:
+      contents: read
+    name: The checksum table has the newest Kubernetes patches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # An upgrade to a version without pinned checksums is refused, so a
+      # patch or minor missing from the table is one users cannot reach.
+      # hack/update-checksums.sh adds them.
+      - name: Compare the table with dl.k8s.io
+        run: |
+          table=pkg/checksums/checksums.yaml
+          pinned=$(yq '.versions | keys | .[]' "$table")
+          minors=$(cut -d. -f1,2 <<<"$pinned" | tr -d v | sort -uV)
+          newest=$(tail -1 <<<"$minors")
+          next="${newest%.*}.$(( ${newest#*.} + 1 ))"
+          missing=0
+          for minor in $minors $next; do
+            # The next minor's file is missing until it is released.
+            if ! latest=$(curl -fsSL --retry 3 "https://dl.k8s.io/release/stable-$minor.txt" 2>/dev/null); then
+              [ "$minor" = "$next" ] && continue
+              echo "::error::could not read the latest $minor patch from dl.k8s.io"; exit 1
+            fi
+            if ! grep -qx "$latest" <<<"$pinned"; then
+              echo "::error::Kubernetes $latest is released but not pinned in $table"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] && echo "The newest patch of every pinned minor is pinned, and no newer minor is out"
+          exit "$missing"
+
+  scan-released-images:
+    permissions:
+      contents: read
+    name: The released images have no fixable high or critical vulnerability
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/ningendo7/kubernetes-upgrade-operator
+      EXECUTOR: ghcr.io/ningendo7/kubernetes-upgrade-operator-executor
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy
+        run: hack/install-tool.sh trivy
+
+      # :latest is the newest release, moved only once its smoke test passed.
+      # The same scan as release.yml's, so a finding here is one a release
+      # built now would also stop on.
+      - name: Scan both platforms of both images
+        run: |
+          for ref in "$IMAGE:latest" "$EXECUTOR:latest"; do
+            if ! docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+              echo "::notice::$ref does not exist yet; nothing has been released"
+              continue
+            fi
+            for platform in linux/amd64 linux/arm64; do
+              trivy image --no-progress --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+                --platform "$platform" "$ref"
+            done
+          done
