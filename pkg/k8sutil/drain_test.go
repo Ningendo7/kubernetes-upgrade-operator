@@ -251,7 +251,10 @@ func TestDrainNode_AlreadyEvictingPodIsReportedNotReattempted(t *testing.T) {
 	}
 }
 
-func TestDrainNode_GenericEvictionErrorIsReportedAndReturned(t *testing.T) {
+// TestDrainNode_RefusedEvictionBlocksThePod: an eviction refused for any
+// reason, not only a PodDisruptionBudget, blocks that pod with the reason,
+// so the drain's timeout can report it, instead of failing the pass.
+func TestDrainNode_RefusedEvictionBlocksThePod(t *testing.T) {
 	ctx := context.Background()
 	pod := testPod("weird-failure")
 	funcs := interceptor.Funcs{
@@ -266,11 +269,12 @@ func TestDrainNode_GenericEvictionErrorIsReportedAndReturned(t *testing.T) {
 	c := newDrainTestClient(t, funcs, pod)
 
 	result, err := DrainNode(ctx, c, "node-1", DrainOptions{IgnoreDaemonSets: true, DeleteEmptyDirData: true})
-	if err == nil {
-		t.Fatalf("expected a genuine (non-PDB, non-NotFound) eviction error to be returned")
+	if err != nil {
+		t.Fatalf("DrainNode: %v, want the refusal reported on the pod", err)
 	}
-	if state := podState(t, result, "weird-failure").State; state != PodDrainBlocked {
-		t.Errorf("expected the pod to still be reported as Blocked even on a hard error, got %v", state)
+	if got := podState(t, result, "weird-failure"); got.State != PodDrainBlocked ||
+		!strings.Contains(got.Reason, "connection reset by peer") || got.ByPolicy {
+		t.Errorf("pod %+v, want Blocked by the refusal, not by policy", got)
 	}
 }
 

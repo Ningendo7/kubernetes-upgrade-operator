@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -141,6 +142,26 @@ func TestHandleStuckDrain_TimedOutWithForce_DeletesBlockedPods(t *testing.T) {
 	err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "app-1"}, &corev1.Pod{})
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("expected the blocked pod to be force-deleted, got err: %v", err)
+	}
+}
+
+// TestHandleStuckDrain_ForceReportsPodsThatNeverFinishTerminating: with
+// force on, a drain left waiting only on terminating pods, such as one a
+// finalizer holds, has nothing to force. It must still be reported stuck,
+// naming the pods, rather than wait in Draining with nothing in status.
+func TestHandleStuckDrain_ForceReportsPodsThatNeverFinishTerminating(t *testing.T) {
+	r := newDrainingTestReconciler()
+	timeout := int32(1)
+	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), true, &timeout)
+
+	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{{Namespace: "default", Name: "finalized",
+		State: k8sutil.PodDrainEvicting, Reason: "eviction already in progress"}}}
+	seenThenTimedOut(t, r, ng, result)
+
+	cond := meta.FindStatusCondition(ng.Status.Conditions, drainStuckConditionType)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != "PodsTerminating" ||
+		!strings.Contains(cond.Message, "pod default/finalized") {
+		t.Errorf("DrainStuck = %+v, want PodsTerminating naming default/finalized", cond)
 	}
 }
 
@@ -792,10 +813,32 @@ func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
 }
 
 // TestDrainStuck_ReportedWithThePodAndClearedOnceThrough: a drain blocked
-// past its timeout says which pod blocks it, in a condition, the group's
-// message and a Warning event; once evictions go through, the group
-// finishes and the marker is gone instead of claiming a drain still stuck.
+// past its timeout says which pod blocks it and why, in a condition, the
+// group's message and a Warning event; once evictions go through, the
+// group finishes and the marker is gone instead of claiming a drain still
+// stuck. An eviction the API refuses for another reason than a budget,
+// such as a pod two budgets cover, is reported the same way rather than
+// failing every pass with nothing in status.
 func TestDrainStuck_ReportedWithThePodAndClearedOnceThrough(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal error
+		reason  string
+	}{{
+		name:    "a PodDisruptionBudget",
+		refusal: apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0),
+		reason:  "disruption budget",
+	}, {
+		name: "two PodDisruptionBudgets",
+		refusal: apierrors.NewInternalError(errors.New(
+			"This pod has more than one PodDisruptionBudget, which the eviction subresource does not support.")),
+		reason: "more than one PodDisruptionBudget",
+	}} {
+		t.Run(tc.name, func(t *testing.T) { testDrainStuckReported(t, tc.refusal, tc.reason) })
+	}
+}
+
+func testDrainStuckReported(t *testing.T, refusal error, reason string) {
 	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
 	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, readyNode("n1", "v1.30.14"))
 	ctx := context.Background()
@@ -828,7 +871,7 @@ func TestDrainStuck_ReportedWithThePodAndClearedOnceThrough(t *testing.T) {
 		SubResourceCreate: func(ctx context.Context, c client.Client, sub string, obj, subObj client.Object,
 			opts ...client.SubResourceCreateOption) error {
 			if sub == "eviction" && blocking {
-				return apierrors.NewTooManyRequests("Cannot evict pod as it would violate the pod's disruption budget.", 0)
+				return refusal
 			}
 			if sub == "eviction" {
 				return c.Delete(ctx, obj)
@@ -852,10 +895,10 @@ func TestDrainStuck_ReportedWithThePodAndClearedOnceThrough(t *testing.T) {
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("conditions = %+v, want DrainStuck=True", ng.Status.Conditions)
 	}
-	if !strings.Contains(cond.Message, "pod demo/web-1") || !strings.Contains(cond.Message, "disruption budget") ||
+	if !strings.Contains(cond.Message, "pod demo/web-1") || !strings.Contains(cond.Message, reason) ||
 		ng.Status.Message != cond.Message {
-		t.Errorf("DrainStuck message = %q, group message = %q; want both to name demo/web-1 and the budget",
-			cond.Message, ng.Status.Message)
+		t.Errorf("DrainStuck message = %q, group message = %q; want both to name demo/web-1 and %q",
+			cond.Message, ng.Status.Message, reason)
 	}
 	if got := drainEvents(recorder); !slices.ContainsFunc(got, func(e string) bool {
 		return strings.HasPrefix(e, "Warning DrainBlocked") && strings.Contains(e, "demo/web-1")

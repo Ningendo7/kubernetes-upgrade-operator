@@ -161,8 +161,26 @@ func describeBlocked(blocked []k8sutil.PodStatus) string {
 		}
 		parts = append(parts, fmt.Sprintf("pod %s/%s (%s)", b.Namespace, b.Name, b.Reason))
 	}
+	return strings.Join(parts, ", ")
+}
+
+// describeTerminating names the pods a drain still waits on to finish
+// terminating, up to a few.
+func describeTerminating(result k8sutil.DrainResult) string {
+	const shown = 3
+	var parts []string
+	for _, p := range result.Pods {
+		if p.State != k8sutil.PodDrainEvicting {
+			continue
+		}
+		if len(parts) == shown {
+			parts = append(parts, "more")
+			break
+		}
+		parts = append(parts, fmt.Sprintf("pod %s/%s", p.Namespace, p.Name))
+	}
 	if len(parts) == 0 {
-		return "pods that are still terminating"
+		return "pods"
 	}
 	return strings.Join(parts, ", ")
 }
@@ -192,12 +210,16 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 	}
 
 	if !ng.Spec.Drain.Force {
+		blockers := describeBlocked(result.Blocked())
+		if len(result.Blocked()) == 0 {
+			blockers = describeTerminating(result) + " still terminating"
+		}
 		setStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType, "TimeoutExceeded",
 			fmt.Sprintf("Draining node %q has been blocked for over %s by %s. It is retried every 15s; "+
 				"to let it through, relax what blocks it (usually a PodDisruptionBudget), or set "+
 				"spec.defaults.forceDrainAfterTimeout on the KubernetesUpgrade to delete the pods a "+
 				"PodDisruptionBudget blocks",
-				nodeName, timeout, describeBlocked(result.Blocked())))
+				nodeName, timeout, blockers))
 		return nil
 	}
 
@@ -221,11 +243,21 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 			return fmt.Errorf("force-deleting pod %s/%s: %w", b.Namespace, b.Name, err)
 		}
 	}
-	if len(heldBack) > 0 {
+	switch {
+	case len(heldBack) > 0:
 		setStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType, "HeldByPolicy",
 			fmt.Sprintf("Draining node %q has been blocked for over %s by %s. forceDrainAfterTimeout does not "+
 				"delete pods the drain policy holds back; it is retried every 15s until they are gone",
 				nodeName, timeout, describeBlocked(heldBack)))
+	case len(forced) == 0:
+		// Nothing left to force: every pod still on the node is
+		// terminating. One that never finishes would otherwise hold the
+		// drain forever with nothing in status to say so.
+		setStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType, "PodsTerminating",
+			fmt.Sprintf("Draining node %q has waited over %s for %s to finish terminating. A pod held by a "+
+				"finalizer, or on a node whose kubelet no longer answers, never does: remove the finalizer, or, "+
+				"once the node is known to be down, delete the pod with --grace-period=0 --force",
+				nodeName, timeout, describeTerminating(result)))
 	}
 	return nil
 }

@@ -18,7 +18,6 @@ package k8sutil
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -131,9 +130,10 @@ func (r DrainResult) Blocked() []PodStatus {
 
 // DrainNode attempts to evict every evictable pod from nodeName. It is
 // safe to call repeatedly: pods already terminating are reported as
-// Evicting rather than re-attempted, and pods blocked by a
-// PodDisruptionBudget are reported as Blocked rather than treated as a
-// hard failure, so callers can requeue and retry.
+// Evicting rather than re-attempted, and a pod whose eviction is refused,
+// by a PodDisruptionBudget or otherwise, is reported as Blocked with the
+// reason rather than treated as a hard failure, so callers can requeue
+// and retry. It errors only when it cannot list the node's pods.
 func DrainNode(ctx context.Context, c client.Client, nodeName string, opts DrainOptions) (DrainResult, error) {
 	var pods corev1.PodList
 	if err := c.List(ctx, &pods, client.MatchingFields{NodeNameIndexField: nodeName}); err != nil {
@@ -141,7 +141,6 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 	}
 
 	result := DrainResult{}
-	var errs []error
 
 	for i := range pods.Items {
 		pod := &pods.Items[i]
@@ -204,8 +203,12 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 			case apierrors.IsNotFound(err):
 				// Already gone - not this node's concern anymore.
 			default:
-				errs = append(errs, fmt.Errorf("evicting pod %s/%s: %w", pod.Namespace, pod.Name, err))
-				result.Pods = append(result.Pods, blocked(pod, fmt.Sprintf("eviction attempt errored: %v", err)))
+				// Such as a pod covered by two PodDisruptionBudgets, which
+				// the eviction API refuses, or a webhook denying it. It
+				// blocks this pod like a budget does, so the drain's
+				// timeout reports it and force can delete it, instead of
+				// failing every pass with nothing in status to say why.
+				result.Pods = append(result.Pods, blocked(pod, fmt.Sprintf("eviction refused: %v", err)))
 			}
 			continue
 		}
@@ -216,7 +219,7 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 		})
 	}
 
-	return result, errors.Join(errs...)
+	return result, nil
 }
 
 func skipped(pod *corev1.Pod, reason string) PodStatus {
