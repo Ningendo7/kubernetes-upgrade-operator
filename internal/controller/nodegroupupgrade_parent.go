@@ -97,9 +97,9 @@ func setNGPausedCondition(ng *upgradev1alpha1.NodeGroupUpgrade, pausedParent str
 	switch {
 	case ng.Spec.Paused:
 		status = metav1.ConditionTrue
-		reason = "UserRequested"
+		reason = pausedByUser
 		if explanation, ok := ng.Annotations[pausedReasonAnnotation]; ok {
-			reason = "HeuristicClassification"
+			reason = pausedForHeuristic
 			message = explanation
 		}
 	case pausedParent != "":

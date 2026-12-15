@@ -21,6 +21,7 @@ limitations under the License.
 package observability
 
 import (
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -52,13 +53,13 @@ var (
 	// with exactly one phase alive at a time for a given object. Answers
 	// two different real questions depending on how it is queried:
 	// "count by (phase) (...)" gives a fleet-wide phase breakdown for a
-	// dashboard; "kubernetesupgrade_phase_info{phase=~\"Failed|Paused\"}"
-	// is a direct alert target, since both states always require a human
-	// by this operator's own design (no automatic rollback). The PREVIOUS
-	// phase's series is deleted the moment a transition happens (see
-	// pkg/observability.SetPhase), and the whole object's series is deleted on
-	// completion or deletion (see DeleteKubernetesUpgrade) - otherwise a
-	// short-lived, frequently-recreated object like this one would leave
+	// dashboard; "kuo_kubernetesupgrade_phase_info{phase=\"Failed\"}"
+	// is a direct alert target, since a failed upgrade always requires a
+	// human by this operator's own design (no automatic rollback). The PREVIOUS
+	// phase's series is deleted once the new one is published (see
+	// SetPhase), and the whole object's series is deleted when the object
+	// is (see DeleteKubernetesUpgrade) - otherwise a short-lived,
+	// frequently-recreated object like this one would leave
 	// permanently-stale series behind for every past run.
 	KubernetesUpgradePhaseInfo = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -205,27 +206,43 @@ var (
 	)
 )
 
-// SetPhase records that the KubernetesUpgrade name is now in phase. Clears
-// whatever phase (if any) was previously recorded for it first, so exactly
-// one phase series stays live per object -
-// callers never need to track or pass the previous phase themselves. Call
-// this ONLY at the point ku.Status.Phase is actually being assigned a new
-// value, never unconditionally on every reconcile - see the doc comment on
-// KubernetesUpgradePhaseStartTimestampSeconds for why.
-func SetPhase(name, phase string) {
-	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{nameLabel: name})
+// published is the phase last published for each KubernetesUpgrade, so
+// SetPhase can remove that phase's series once the new one is in place.
+var published = struct {
+	sync.Mutex
+	phase map[string]string
+}{phase: map[string]string{}}
+
+// SetPhase publishes that the KubernetesUpgrade name has been in phase
+// since since, and removes the series of any other phase it was published
+// in, so exactly one phase series stays live per object. It is meant to be
+// called with the stored status on every reconcile: the gauges live in
+// process memory, so a restarted or newly elected manager has none until
+// it publishes them again, and a Failed upgrade's alert would resolve
+// itself meanwhile. The new series is set before the old one goes, so a
+// scrape never finds the object without a phase.
+func SetPhase(name, phase string, since time.Time) {
+	published.Lock()
+	defer published.Unlock()
 	KubernetesUpgradePhaseInfo.WithLabelValues(name, phase).Set(1)
-	KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues(name).Set(float64(time.Now().Unix()))
+	KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues(name).Set(float64(since.Unix()))
+	if old, ok := published.phase[name]; ok && old != phase {
+		KubernetesUpgradePhaseInfo.DeleteLabelValues(name, old)
+	}
+	published.phase[name] = phase
 }
 
 // DeleteKubernetesUpgrade removes every series for the KubernetesUpgrade
 // name. Call this ONLY from the actual deletion/
-// finalizer path, never on reaching Complete/Failed/Paused - a Failed
+// finalizer path, never on reaching Complete or Failed - a Failed
 // upgrade's alert-worthy gauge value must stay visible until a human
 // resolves it, which in practice means deleting the object.
 func DeleteKubernetesUpgrade(name string) {
+	published.Lock()
+	defer published.Unlock()
 	KubernetesUpgradePhaseInfo.DeletePartialMatch(prometheus.Labels{nameLabel: name})
 	KubernetesUpgradePhaseStartTimestampSeconds.DeleteLabelValues(name)
+	delete(published.phase, name)
 }
 
 // SetNodeGroupNodesByPhase records the current count of nodes in each

@@ -56,6 +56,11 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 		}
 	}
 	stuckChanged := mirrorDrainStuck(ku, workers...)
+	all := make([]*upgradev1alpha1.NodeGroupUpgrade, 0, len(children.Items))
+	for i := range children.Items {
+		all = append(all, &children.Items[i])
+	}
+	pausedChanged := mirrorGroupPaused(ku, all...)
 
 	// A group whose NodeGroupUpgrade was deleted by hand is upgraded once
 	// it is recreated; finishing without it would leave its nodes behind.
@@ -96,7 +101,7 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 	}
 
 	if !allComplete {
-		if stuckChanged || membershipChanged || recreatingChanged {
+		if stuckChanged || pausedChanged || membershipChanged || recreatingChanged {
 			if err := r.updateStatus(ctx, ku); err != nil {
 				return ctrl.Result{}, err
 			}

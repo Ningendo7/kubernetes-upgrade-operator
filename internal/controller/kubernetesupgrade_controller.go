@@ -76,6 +76,15 @@ func (r *KubernetesUpgradeReconciler) now() time.Time {
 	return time.Now()
 }
 
+// Reasons a Paused or GroupPaused condition gives for a pause.
+const (
+	// pausedByUser: someone set spec.paused.
+	pausedByUser = "UserRequested"
+	// pausedForHeuristic: the group's provider was only guessed, and the
+	// group waits for a human to confirm it (see pausedReasonAnnotation).
+	pausedForHeuristic = "HeuristicClassification"
+)
+
 const (
 	pausedConditionType = "Paused"
 	// waitingConditionType is True while the upgrade is queued behind
@@ -91,6 +100,9 @@ const (
 	// NodeGroupUpgrade of one of its groups, deleted by hand, has not been
 	// recreated yet.
 	groupRecreatingConditionType = "GroupRecreating"
+	// groupPausedConditionType is True on an upgrade while one of the
+	// groups it waits for is paused; see mirrorGroupPaused.
+	groupPausedConditionType = "GroupPaused"
 	// orphanedConditionType is True on a group that no KubernetesUpgrade
 	// owns, which is therefore not run; see parentOf.
 	orphanedConditionType = "Orphaned"
@@ -145,6 +157,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 	if !ku.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.reconcileDelete(ctx, &ku)
 	}
+	publishPhase(&ku)
 	if added, err := r.ensureFinalizer(ctx, &ku); err != nil || added {
 		return ctrl.Result{}, err
 	}
@@ -160,7 +173,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 	}
 
 	switch ku.Status.Phase {
-	case upgradev1alpha1.PhaseComplete, upgradev1alpha1.PhaseFailed, upgradev1alpha1.PhasePaused:
+	case upgradev1alpha1.PhaseComplete, upgradev1alpha1.PhaseFailed:
 		if hold, err := r.holdLeaseForBatchesUnderWay(ctx, &ku, holderID); err != nil || hold {
 			if err != nil {
 				return ctrl.Result{}, err

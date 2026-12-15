@@ -246,6 +246,10 @@ func (in *KubernetesUpgradeStatus) DeepCopyInto(out *KubernetesUpgradeStatus) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.PhaseTransitionTime != nil {
+		in, out := &in.PhaseTransitionTime, &out.PhaseTransitionTime
+		*out = (*in).DeepCopy()
+	}
 	if in.StepPlan != nil {
 		in, out := &in.StepPlan, &out.StepPlan
 		*out = make([]UpgradeStep, len(*in))

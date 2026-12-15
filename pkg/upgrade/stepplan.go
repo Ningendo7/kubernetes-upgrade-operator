@@ -123,8 +123,8 @@ func ComputeStepPlan(current, target string) ([]upgradev1alpha1.UpgradeStep, err
 // single minor hop from wherever the cluster overall started (see
 // ComputeStepPlan), but that assumption does not hold for every group
 // individually, so this clamps: a group strictly AHEAD of hopTarget stays
-// exactly where it is (returning hopTarget here would be a regression -
-// telling an already-upgraded group to downgrade); a group exactly at
+// exactly where it is (returning hopTarget here would tell an
+// already-upgraded group to downgrade); a group exactly at
 // hopTarget gets hopTarget back (a trivial no-op); a group within one
 // minor of it gets hopTarget directly (the common case); a group further
 // behind gets its own earlier, safe one-minor waypoint instead of jumping

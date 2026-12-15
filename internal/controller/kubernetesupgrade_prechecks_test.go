@@ -37,6 +37,7 @@ import (
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 func newLeaseTestReconciler(objs ...client.Object) *KubernetesUpgradeReconciler {
@@ -1076,5 +1077,148 @@ func TestReconcile_QueuedUpgradeWaitsForAStoppedOne(t *testing.T) {
 				t.Errorf("after the stopped upgrade was deleted: conditions=%+v; want the queued one started", ku.Status.Conditions)
 			}
 		})
+	}
+}
+
+// TestGroupPaused_ShownOnTheUpgradeAndClearedOnResume: a paused group stops
+// the upgrade, which waits in its phase. The upgrade must say which group
+// and why, whatever paused it, in either phase that waits for groups, and
+// stop saying so once the group runs again.
+func TestGroupPaused_ShownOnTheUpgradeAndClearedOnResume(t *testing.T) {
+	type cause struct {
+		name       string
+		pause      func(*upgradev1alpha1.NodeGroupUpgrade)
+		wantReason string
+		wantWhy    string
+	}
+	causes := []cause{
+		{
+			name:       "override",
+			pause:      func(ng *upgradev1alpha1.NodeGroupUpgrade) { ng.Spec.Paused = true },
+			wantReason: "UserRequested",
+			wantWhy:    "spec.groupOverrides[].pause",
+		},
+		{
+			name: "provider guessed",
+			pause: func(ng *upgradev1alpha1.NodeGroupUpgrade) {
+				ng.Spec.Paused = true
+				ng.Annotations = map[string]string{pausedReasonAnnotation: "heuristic classification: confirm it"}
+			},
+			wantReason: "HeuristicClassification",
+			wantWhy:    "heuristic classification: confirm it",
+		},
+		{
+			name: "adapter cannot run it",
+			pause: func(ng *upgradev1alpha1.NodeGroupUpgrade) {
+				ng.Status.Phase = upgradev1alpha1.NGPaused
+				ng.Status.Message = `Precheck: provider "LinodeLKE" is not yet implemented`
+			},
+			wantReason: "ProviderNotImplemented",
+			wantWhy:    "is not yet implemented",
+		},
+	}
+	phases := []struct {
+		phase upgradev1alpha1.KubernetesUpgradePhase
+		role  upgradev1alpha1.NodeGroupRole
+		group string
+	}{
+		{upgradev1alpha1.PhaseControlPlaneUpgrade, upgradev1alpha1.RoleControlPlane, upgrade.ControlPlaneGroupName},
+		{upgradev1alpha1.PhaseWorkersUpgrade, upgradev1alpha1.RoleWorker, "workers"},
+	}
+	for _, p := range phases {
+		for _, tc := range causes {
+			t.Run(string(p.phase)+"/"+tc.name, func(t *testing.T) {
+				scheme := runtime.NewScheme()
+				_ = upgradev1alpha1.AddToScheme(scheme)
+				_ = corev1.AddToScheme(scheme)
+				ku := &upgradev1alpha1.KubernetesUpgrade{
+					Name: "up",
+					Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.0"},
+					Status: upgradev1alpha1.KubernetesUpgradeStatus{
+						Phase:    p.phase,
+						StepPlan: []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.30.0", ToVersion: "v1.31.0"}},
+					},
+				}
+				child := &upgradev1alpha1.NodeGroupUpgrade{
+					Name:   childName("up", p.group),
+					Labels: map[string]string{parentLabelKey: "up", groupLabelKey: p.group},
+					Spec:   upgradev1alpha1.NodeGroupUpgradeSpec{Role: p.role},
+					Status: upgradev1alpha1.NodeGroupUpgradeStatus{Phase: upgradev1alpha1.NGDraining},
+				}
+				tc.pause(child)
+				c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku, child).
+					WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}, &upgradev1alpha1.NodeGroupUpgrade{}).Build()
+				r := &KubernetesUpgradeReconciler{Client: c, Recorder: events.NewFakeRecorder(10)}
+				ctx := context.Background()
+				reconcileOnce := func() *upgradev1alpha1.KubernetesUpgrade {
+					t.Helper()
+					var got upgradev1alpha1.KubernetesUpgrade
+					if err := c.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+						t.Fatal(err)
+					}
+					handler := r.reconcileWorkersUpgrade
+					if p.phase == upgradev1alpha1.PhaseControlPlaneUpgrade {
+						handler = r.reconcileControlPlaneUpgrade
+					}
+					if _, err := handler(withPassStatus(ctx, *got.Status.DeepCopy()), &got); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+						t.Fatal(err)
+					}
+					return &got
+				}
+
+				got := reconcileOnce()
+				cond := meta.FindStatusCondition(got.Status.Conditions, groupPausedConditionType)
+				if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != tc.wantReason ||
+					!strings.Contains(cond.Message, child.Name) || !strings.Contains(cond.Message, tc.wantWhy) ||
+					got.Status.Message != cond.Message {
+					t.Fatalf("GroupPaused = %+v, message %q; want reason %s naming %s and %q",
+						cond, got.Status.Message, tc.wantReason, child.Name, tc.wantWhy)
+				}
+				if got.Status.Phase != p.phase {
+					t.Errorf("phase %s, want it to stay %s", got.Status.Phase, p.phase)
+				}
+
+				if err := c.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
+					t.Fatal(err)
+				}
+				child.Spec.Paused = false
+				child.Annotations = nil
+				if err := c.Update(ctx, child); err != nil {
+					t.Fatal(err)
+				}
+				child.Status.Phase = upgradev1alpha1.NGDraining
+				child.Status.Message = ""
+				if err := c.Status().Update(ctx, child); err != nil {
+					t.Fatal(err)
+				}
+				got = reconcileOnce()
+				if cond := meta.FindStatusCondition(got.Status.Conditions, groupPausedConditionType); cond != nil || got.Status.Message != "" {
+					t.Errorf("after resuming: GroupPaused = %+v, message %q; want neither", cond, got.Status.Message)
+				}
+			})
+		}
+	}
+}
+
+// TestGroupPaused_NotShownForTheUpgradesOwnPause: a group held only
+// because its upgrade is paused is not paused on its own account. The
+// upgrade's Paused condition already says so.
+func TestGroupPaused_NotShownForTheUpgradesOwnPause(t *testing.T) {
+	child := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "up-workers",
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase: upgradev1alpha1.NGDraining,
+			Conditions: []metav1.Condition{{
+				Type: pausedConditionType, Status: metav1.ConditionTrue, Reason: "UpgradePaused",
+				Message: "KubernetesUpgrade up is paused", LastTransitionTime: metav1.Now(),
+			}},
+		},
+	}
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "up"}
+	if mirrorGroupPaused(ku, child) || meta.FindStatusCondition(ku.Status.Conditions, groupPausedConditionType) != nil {
+		t.Errorf("GroupPaused set for a group held by its upgrade's pause: %+v", ku.Status.Conditions)
 	}
 }

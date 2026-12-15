@@ -17,20 +17,40 @@ limitations under the License.
 package controller
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
 )
 
-// setKUPhase assigns ku.Status.Phase and, only on an actual change,
-// records the phase-transition metrics. Safe to call redundantly: a
-// no-op assignment records nothing, so the phase-start timestamp only
-// moves on a real transition.
+// setKUPhase assigns ku.Status.Phase and, on an actual change, stamps
+// status.phaseTransitionTime. Safe to call redundantly: a no-op assignment
+// leaves the time alone, so it only moves on a real transition. The phase
+// metrics follow once the status is stored (see publishPhase).
 func setKUPhase(ku *upgradev1alpha1.KubernetesUpgrade, phase upgradev1alpha1.KubernetesUpgradePhase) {
 	if ku.Status.Phase == phase {
 		return
 	}
 	ku.Status.Phase = phase
-	obs.SetPhase(ku.Name, string(phase))
+	now := metav1.Now()
+	ku.Status.PhaseTransitionTime = &now
+}
+
+// publishPhase publishes ku's stored phase to the phase metrics. It reads
+// only stored status, so a status write that conflicts publishes nothing,
+// and every reconcile publishes again, so a restarted or newly elected
+// manager rebuilds the metrics from its first pass over each upgrade. An
+// upgrade that has never changed phase counts from its creation.
+func publishPhase(ku *upgradev1alpha1.KubernetesUpgrade) {
+	phase := ku.Status.Phase
+	if phase == "" {
+		phase = upgradev1alpha1.PhasePending
+	}
+	since := ku.CreationTimestamp.Time
+	if ku.Status.PhaseTransitionTime != nil {
+		since = ku.Status.PhaseTransitionTime.Time
+	}
+	obs.SetPhase(ku.Name, string(phase), since)
 }
 
 // nodeGroupPhaseCounts derives a complete phase->count map from a

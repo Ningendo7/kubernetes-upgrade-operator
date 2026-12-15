@@ -472,7 +472,10 @@ spec:
                 - Postchecks
                 - Complete
                 - Failed
-                - Paused
+                type: string
+              phaseTransitionTime:
+                description: phaseTransitionTime is when phase last changed.
+                format: date-time
                 type: string
               startingVersion:
                 description: startingVersion is captured once, at first reconcile,

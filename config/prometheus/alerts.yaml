@@ -24,8 +24,8 @@ spec:
   groups:
     - name: kubernetes-upgrade-operator
       rules:
-        - alert: KubernetesUpgradeFailedOrPaused
-          expr: kuo_kubernetesupgrade_phase_info{phase=~"Failed|Paused"} == 1
+        - alert: KubernetesUpgradeFailed
+          expr: kuo_kubernetesupgrade_phase_info{phase="Failed"} == 1
           for: 2m
           labels:
             severity: critical
@@ -33,19 +33,19 @@ spec:
             summary: "KubernetesUpgrade {{ $labels.namespace }}/{{ $labels.name }} is {{ $labels.phase }}"
             description: >-
               This operator does not auto-roll-back or auto-resume. A
-              {{ $labels.phase }} upgrade stays that way until a human
+              failed upgrade stays that way until a human
               inspects it, resolves the cause, and either edits or deletes
               the KubernetesUpgrade. Check its status.conditions and the
               child NodeGroupUpgrade objects for the specific failure.
 
         - alert: KubernetesUpgradeStalled
           # Aging phase-start timestamp, excluding objects already in a
-          # terminal phase (Failed/Paused have their own alert above;
-          # Complete's timestamp keeps aging harmlessly).
+          # terminal phase (Failed has its own alert above; Complete's
+          # timestamp keeps aging harmlessly).
           expr: |
             (time() - kuo_kubernetesupgrade_phase_start_timestamp_seconds > 7200)
             unless on(namespace, name)
-            kuo_kubernetesupgrade_phase_info{phase=~"Complete|Failed|Paused"}
+            kuo_kubernetesupgrade_phase_info{phase=~"Complete|Failed"}
           for: 15m
           labels:
             severity: warning
@@ -55,9 +55,10 @@ spec:
               The upgrade has not changed phase in a long time. On a large
               fleet WorkersUpgrade can legitimately run for hours, so treat
               7200s as a starting point and tune it per environment. If it
-              is genuinely stuck, look for a control-plane precheck that
-              never passes, a drain blocked indefinitely by a
-              PodDisruptionBudget, or an executor Job stuck retrying.
+              is genuinely stuck, look for a paused group (condition
+              GroupPaused), a control-plane precheck that never passes, a
+              drain blocked indefinitely by a PodDisruptionBudget, or an
+              executor Job stuck retrying.
 
         - alert: UpgradeExecutorJobsFailing
           expr: sum(rate(kuo_executor_job_total{outcome="failed"}[15m])) by (provider, kind) > 0

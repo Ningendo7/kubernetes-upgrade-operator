@@ -50,10 +50,9 @@ var (
 	// ContainerdSocketGID, when set (non-nil), is added as a supplementary
 	// group on the executor Job's pod, for hosts whose containerd CRI
 	// socket is owned by a non-root group. kubeadm connects to that socket
-	// during "upgrade apply" to prepull images. The executor now holds
-	// CAP_DAC_OVERRIDE, which already lets it past the socket's permission
-	// bits, so this is no longer needed for that; it is kept so existing
-	// configurations keep working.
+	// during "upgrade apply" to prepull images. The executor's
+	// CAP_DAC_OVERRIDE already gets it past the socket's permission bits,
+	// so the group is not needed for that.
 	ContainerdSocketGID *int64
 
 	// AllowUnpinnedChecksums, when true, lets an upgrade proceed for a

@@ -97,8 +97,8 @@ func notStarted(ku *upgradev1alpha1.KubernetesUpgrade) bool {
 }
 
 // stoppedUpgrade names another KubernetesUpgrade that stopped partway and
-// is still present, with how it stopped: it failed, the operator paused it
-// for a human, or a user paused it mid-upgrade. An upgrade that has not
+// is still present, with how it stopped: it failed, or a user paused it
+// mid-upgrade. An upgrade that has not
 // started waits while one exists: whatever stopped it may stop this one
 // too, and a paused one has released, or will let go of, the lease without
 // finishing. Deleting it is the acknowledgement that lets this one start.
@@ -119,8 +119,6 @@ func (r *KubernetesUpgradeReconciler) stoppedUpgrade(
 		switch {
 		case other.Status.Phase == upgradev1alpha1.PhaseFailed:
 			return name, "failed", nil
-		case other.Status.Phase == upgradev1alpha1.PhasePaused:
-			return name, "is paused", nil
 		case other.Spec.Paused && !notStarted(other) && other.Status.Phase != upgradev1alpha1.PhaseComplete:
 			return name, "was paused mid-upgrade", nil
 		}

@@ -703,7 +703,7 @@ func TestExecutorFetch_Behaviour(t *testing.T) {
 			t.Cleanup(func() { close(done) })
 
 			out := filepath.Join(t.TempDir(), "artifact")
-			// Bounded, so a fetch() that no longer gives up fails here
+			// Bounded, so a fetch() that never gives up fails here
 			// rather than hanging the suite. curl runs as a child of sh, so
 			// the whole process group is killed: killing sh alone leaves
 			// curl holding the output pipe open.

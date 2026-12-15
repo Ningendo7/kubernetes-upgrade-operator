@@ -78,6 +78,7 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 	}
 
 	mirrorDrainStuck(ku, &child)
+	mirrorGroupPaused(ku, &child)
 
 	switch {
 	case childComplete(&child):

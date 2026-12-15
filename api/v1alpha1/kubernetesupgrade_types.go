@@ -187,7 +187,7 @@ type EtcdSnapshot struct {
 }
 
 // KubernetesUpgradePhase is the current phase of the top-level state machine.
-// +kubebuilder:validation:Enum=Pending;Discovering;Prechecks;ControlPlaneUpgrade;WorkersUpgrade;Postchecks;Complete;Failed;Paused
+// +kubebuilder:validation:Enum=Pending;Discovering;Prechecks;ControlPlaneUpgrade;WorkersUpgrade;Postchecks;Complete;Failed
 type KubernetesUpgradePhase string
 
 const (
@@ -199,7 +199,6 @@ const (
 	PhasePostchecks          KubernetesUpgradePhase = "Postchecks"
 	PhaseComplete            KubernetesUpgradePhase = "Complete"
 	PhaseFailed              KubernetesUpgradePhase = "Failed"
-	PhasePaused              KubernetesUpgradePhase = "Paused"
 )
 
 // KubernetesUpgradeStatus defines the observed state of KubernetesUpgrade.
@@ -214,6 +213,9 @@ type KubernetesUpgradeStatus struct {
 	// the detail; phase is the one-word summary shown by kubectl get.
 	// +optional
 	Phase KubernetesUpgradePhase `json:"phase,omitempty"`
+	// phaseTransitionTime is when phase last changed.
+	// +optional
+	PhaseTransitionTime *metav1.Time `json:"phaseTransitionTime,omitempty"`
 	// observedGeneration is the spec generation the upgrade started from.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`

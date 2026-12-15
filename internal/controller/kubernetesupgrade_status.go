@@ -27,11 +27,12 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
 
-// updateStatus writes ku's status (see writeStatus) and records an event
-// for each transition the write stored.
+// updateStatus writes ku's status (see writeStatus), records an event for
+// each transition the write stored, and publishes the stored phase.
 func (r *KubernetesUpgradeReconciler) updateStatus(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) error {
 	return writeStatus(ctx, r.Client, ku, &ku.Status, func(previous upgradev1alpha1.KubernetesUpgradeStatus) {
 		r.recordTransitions(ku, previous)
+		publishPhase(ku)
 	})
 }
 
@@ -91,8 +92,6 @@ func (r *KubernetesUpgradeReconciler) recordTransitions(
 		r.event(ku, corev1.EventTypeNormal, "UpgradeCompleted", "Upgrade", "%s", ku.Status.Message)
 	case upgradev1alpha1.PhaseFailed:
 		r.event(ku, corev1.EventTypeWarning, "UpgradeFailed", "Upgrade", "%s", ku.Status.Message)
-	case upgradev1alpha1.PhasePaused:
-		r.event(ku, corev1.EventTypeWarning, "UpgradePaused", "Upgrade", "%s", ku.Status.Message)
 	default:
 		// Pending is where an upgrade starts, never a transition.
 	}
@@ -159,6 +158,44 @@ func mirrorDrainStuck(ku *upgradev1alpha1.KubernetesUpgrade, children ...*upgrad
 	return clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, drainStuckConditionType)
 }
 
+// mirrorGroupPaused sets GroupPaused on the upgrade, with the reason, while
+// one of children it is waiting for is paused, and removes it once none
+// is. Such a group stops the upgrade as surely as a failure does, but the
+// upgrade stays in its phase, waiting, so without this it would say
+// nothing about why it is not moving. A group paused because its upgrade
+// is paused is left out: the upgrade's own Paused condition says that.
+// Returns whether anything changed.
+func mirrorGroupPaused(ku *upgradev1alpha1.KubernetesUpgrade, children ...*upgradev1alpha1.NodeGroupUpgrade) bool {
+	for _, child := range children {
+		if childComplete(child) {
+			continue
+		}
+		reason, why := groupPausedReason(child)
+		if reason != "" {
+			return setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, groupPausedConditionType, reason,
+				fmt.Sprintf("Group %q is paused, and this upgrade cannot finish until it is resumed or skipped: %s",
+					child.Name, why))
+		}
+	}
+	return clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, groupPausedConditionType)
+}
+
+// groupPausedReason returns why child is paused on its own account, as a
+// condition reason and a sentence, or "" when it is not.
+func groupPausedReason(child *upgradev1alpha1.NodeGroupUpgrade) (string, string) {
+	switch {
+	case child.Status.Phase == upgradev1alpha1.NGPaused:
+		return "ProviderNotImplemented", child.Status.Message
+	case !child.Spec.Paused:
+		return "", ""
+	}
+	if explanation, ok := child.Annotations[pausedReasonAnnotation]; ok {
+		return pausedForHeuristic, explanation
+	}
+	return pausedByUser, fmt.Sprintf("spec.paused is set on NodeGroupUpgrade %s, by spec.groupOverrides[].pause or by hand",
+		child.Name)
+}
+
 // setPausedCondition reflects spec.paused into a status condition without
 // ever touching status.phase, so pausing/unpausing never loses track of
 // which real phase to resume into.
@@ -167,7 +204,7 @@ func setPausedCondition(ku *upgradev1alpha1.KubernetesUpgrade) bool {
 	reason := "NotPaused"
 	if ku.Spec.Paused {
 		status = metav1.ConditionTrue
-		reason = "UserRequested"
+		reason = pausedByUser
 	}
 	return meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 		Type:    pausedConditionType,

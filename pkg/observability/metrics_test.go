@@ -42,17 +42,17 @@ func resetAll(t *testing.T) {
 func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 	resetAll(t)
 
-	SetPhase("upg-1", "Discovering")
+	SetPhase("upg-1", "Discovering", time.Now())
 	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("upg-1", "Discovering")
 	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Fatalf("expected Discovering series = 1, got %v", got)
 	}
 
-	SetPhase("upg-1", "Prechecks")
+	SetPhase("upg-1", "Prechecks", time.Now())
 
 	// The old phase must be gone entirely, not just set to 0 - a lingering
 	// {phase="Discovering"} series would make "count by (phase)" dashboards
-	// double-count and break Failed/Paused alert queries.
+	// double-count and break the Failed alert query.
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 1 {
 		t.Errorf("expected exactly 1 phase series for the object, got %d", n)
 	}
@@ -65,39 +65,57 @@ func TestSetPhase_ClearsPriorPhaseForSameObject(t *testing.T) {
 func TestSetPhase_IndependentPerObject(t *testing.T) {
 	resetAll(t)
 
-	SetPhase("upg-a", "WorkersUpgrade")
-	SetPhase("upg-b", "ControlPlaneUpgrade")
+	SetPhase("upg-a", "WorkersUpgrade", time.Now())
+	SetPhase("upg-b", "ControlPlaneUpgrade", time.Now())
 
 	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 2 {
 		t.Fatalf("expected 2 series (one per object), got %d", n)
 	}
 
 	// Transitioning one object must not disturb the other.
-	SetPhase("upg-a", "Postchecks")
+	SetPhase("upg-a", "Postchecks", time.Now())
 	gauge := KubernetesUpgradePhaseInfo.WithLabelValues("upg-b", "ControlPlaneUpgrade")
 	if got := testutil.ToFloat64(gauge); got != 1 {
 		t.Errorf("upg-b's series should be untouched, got %v", got)
 	}
 }
 
-func TestSetPhase_RecordsAStartTimestamp(t *testing.T) {
+func TestSetPhase_RecordsTheGivenStart(t *testing.T) {
 	resetAll(t)
 
-	before := time.Now().Unix()
-	SetPhase("upg-1", "Discovering")
-	after := time.Now().Unix()
+	since := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	SetPhase("upg-1", "Failed", since)
 
 	got := testutil.ToFloat64(KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues("upg-1"))
-	if int64(got) < before || int64(got) > after {
-		t.Errorf("timestamp %v not within [%d, %d]", got, before, after)
+	if int64(got) != since.Unix() {
+		t.Errorf("timestamp %v, want %d", got, since.Unix())
+	}
+}
+
+// TestSetPhase_RepublishingKeepsOneSeriesAndItsStart: every reconcile
+// publishes the stored phase again. That must neither add series nor move
+// the start, or a stuck upgrade would never look stuck.
+func TestSetPhase_RepublishingKeepsOneSeriesAndItsStart(t *testing.T) {
+	resetAll(t)
+
+	since := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for range 3 {
+		SetPhase("upg-1", "WorkersUpgrade", since)
+	}
+	if n := testutil.CollectAndCount(KubernetesUpgradePhaseInfo); n != 1 {
+		t.Errorf("expected 1 phase series, got %d", n)
+	}
+	got := testutil.ToFloat64(KubernetesUpgradePhaseStartTimestampSeconds.WithLabelValues("upg-1"))
+	if int64(got) != since.Unix() {
+		t.Errorf("timestamp %v, want %d", got, since.Unix())
 	}
 }
 
 func TestDeleteKubernetesUpgrade_RemovesAllItsSeriesOnly(t *testing.T) {
 	resetAll(t)
 
-	SetPhase("gone", "Failed")
-	SetPhase("stays", "WorkersUpgrade")
+	SetPhase("gone", "Failed", time.Now())
+	SetPhase("stays", "WorkersUpgrade", time.Now())
 
 	DeleteKubernetesUpgrade("gone")
 
