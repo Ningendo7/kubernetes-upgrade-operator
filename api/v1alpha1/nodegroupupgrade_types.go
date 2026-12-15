@@ -22,9 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
 // NodeGroupRole says whether this group is control-plane or worker nodes.
 // +kubebuilder:validation:Enum=ControlPlane;Worker
 type NodeGroupRole string

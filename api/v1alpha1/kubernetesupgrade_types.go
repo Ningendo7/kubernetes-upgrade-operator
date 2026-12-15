@@ -22,9 +22,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
 // KubernetesUpgradeSpec defines the desired state of KubernetesUpgrade
 type KubernetesUpgradeSpec struct {
 	// targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".

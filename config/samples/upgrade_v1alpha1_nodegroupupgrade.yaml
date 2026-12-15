@@ -10,7 +10,7 @@ spec:
   # on its own is not run (condition Orphaned), since it would skip the
   # upgrade's preflight, ordering and version-skew checks. This sample only
   # shows the shape of the API, so kustomization.yaml leaves it out.
-  targetVersion: "v1.30.0"
+  targetVersion: "v1.36.8"
   role: Worker
   provider: Kubeadm
   strategy: InPlace
