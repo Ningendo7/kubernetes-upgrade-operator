@@ -230,14 +230,24 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			if node.Name == applyNode {
 				mode = "apply"
 			}
-			if isControlPlane && !configRead {
+			// Read for every group, not only the control plane's: a cluster
+			// without it was not set up with kubeadm, and kubeadm cannot
+			// upgrade its nodes. Nodes whose providerID the operator does
+			// not recognise land here as Generic, so this is what stops an
+			// upgrade of such a cluster before any node is touched.
+			if !configRead {
 				cfg, refusal, cfgErr := clusterConfiguration(ctx, uc)
 				if cfgErr != nil || refusal != "" {
 					return refusal != "", refusal, cfgErr
 				}
 				clusterConfig, configRead = cfg, true
 			}
-			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums.kubeadm, clusterConfig)
+			// Only a control-plane node pulls the target control-plane images.
+			nodeConfig := ""
+			if isControlPlane {
+				nodeConfig = clusterConfig
+			}
+			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums.kubeadm, nodeConfig)
 			if owner != "" {
 				newJob.Labels[groupUIDLabel] = owner
 			}
@@ -296,7 +306,8 @@ const (
 )
 
 // clusterConfiguration returns the cluster's ClusterConfiguration, from
-// which a control-plane node's preflight lists the target images to pull.
+// which a control-plane node's preflight lists the target images to pull,
+// and which kubeadm upgrade reads on every node.
 // A refusal is a reason the upgrade cannot go ahead, which retrying will
 // not change; an error is one that might.
 func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (config, refusal string, err error) {
@@ -304,10 +315,12 @@ func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (conf
 	err = uc.Reader().Get(ctx, client.ObjectKey{Namespace: kubeadmConfigNamespace, Name: kubeadmConfigName}, &cm)
 	switch {
 	case apierrors.IsNotFound(err):
-		return "", fmt.Sprintf("%s/%s does not exist; kubeadm upgrade reads the cluster configuration from it",
-			kubeadmConfigNamespace, kubeadmConfigName), nil
+		return "", fmt.Sprintf("%s/%s does not exist, so this cluster was not set up with kubeadm, and its "+
+			"%s nodes cannot be upgraded in place: kubeadm upgrade reads the cluster configuration from it. "+
+			"If these nodes are not what the provider says, set their provider-override annotation",
+			kubeadmConfigNamespace, kubeadmConfigName, groupProvider(uc)), nil
 	case apierrors.IsForbidden(err):
-		return "", fmt.Sprintf("cannot read %s/%s to list the control-plane images to pull; "+
+		return "", fmt.Sprintf("cannot read %s/%s, which kubeadm upgrade reads the cluster configuration from; "+
 			"its Role and RoleBinding are installed by the Helm chart, or with config/executor: %v",
 			kubeadmConfigNamespace, kubeadmConfigName, err), nil
 	case err != nil:
@@ -318,6 +331,14 @@ func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (conf
 		return "", fmt.Sprintf("%s/%s has no ClusterConfiguration", kubeadmConfigNamespace, kubeadmConfigName), nil
 	}
 	return config, "", nil
+}
+
+// groupProvider names the provider the group's nodes were classified as.
+func groupProvider(uc provider.UpgradeContext) string {
+	if uc.Group == nil || uc.Group.Spec.Provider == "" {
+		return string(upgradev1alpha1.ProviderKubeadm)
+	}
+	return string(uc.Group.Spec.Provider)
 }
 
 // nodesBelowTarget returns the named nodes, in order, whose kubelet is

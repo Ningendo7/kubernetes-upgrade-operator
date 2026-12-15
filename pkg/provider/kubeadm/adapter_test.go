@@ -1119,18 +1119,22 @@ func TestAdapter_Preflight_PullsControlPlaneImages(t *testing.T) {
 			WithObjects(nodeAt("cp-1", "v1.30.14"), kubeadmConfig()).WithInterceptorFuncs(forbidden).Build(),
 			"cannot read kube-system/kubeadm-config"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			uc := provider.UpgradeContext{
-				Client: tc.client, Group: preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-1"), TargetVersion: target,
-			}
-			done, failure, err := (&Adapter{}).Preflight(context.Background(), uc)
-			if err != nil || !done || !strings.Contains(failure, tc.want) {
-				t.Fatalf("got (%v, %q, %v), want a finished refusal containing %q", done, failure, err, tc.want)
-			}
-			if _, ok := getPreflightJob(t, tc.client, "cp-1", target); ok {
-				t.Errorf("expected no preflight job without a ClusterConfiguration")
-			}
-		})
+		// A worker group is refused too: kubeadm upgrade reads the cluster
+		// configuration on every node, not only to pull images.
+		for _, role := range []upgradev1alpha1.NodeGroupRole{upgradev1alpha1.RoleControlPlane, upgradev1alpha1.RoleWorker} {
+			t.Run(tc.name+"/"+string(role), func(t *testing.T) {
+				uc := provider.UpgradeContext{
+					Client: tc.client, Group: preflightGroup(role, "cp-1"), TargetVersion: target,
+				}
+				done, failure, err := (&Adapter{}).Preflight(context.Background(), uc)
+				if err != nil || !done || !strings.Contains(failure, tc.want) {
+					t.Fatalf("got (%v, %q, %v), want a finished refusal containing %q", done, failure, err, tc.want)
+				}
+				if _, ok := getPreflightJob(t, tc.client, "cp-1", target); ok {
+					t.Errorf("expected no preflight job without a ClusterConfiguration")
+				}
+			})
+		}
 	}
 }
 
@@ -1139,7 +1143,7 @@ func TestAdapter_Preflight_PullsControlPlaneImages(t *testing.T) {
 // so its logs can still be read.
 func TestAdapter_Preflight_ReportsWhichNodeRefusedAndWhy(t *testing.T) {
 	const target = preflightTarget
-	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), nodeAt("w-2", "v1.30.14"))
+	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), nodeAt("w-2", "v1.30.14"), kubeadmConfig())
 	uc := provider.UpgradeContext{
 		Client: c, Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1", "w-2"), TargetVersion: target,
 	}
@@ -1177,7 +1181,7 @@ func TestAdapter_Preflight_ReplacesAnotherUpgradesJob(t *testing.T) {
 	old := buildPreflightJob("w-1", target, "node", "", "")
 	old.Labels[groupUIDLabel] = "old-group"
 	old.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
-	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), old)
+	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), old, kubeadmConfig())
 	uc := provider.UpgradeContext{
 		Client: c, Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1"), TargetVersion: target,
 	}

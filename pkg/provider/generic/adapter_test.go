@@ -18,6 +18,7 @@ package generic
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -79,8 +80,31 @@ func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
 		t.Error("expected an InPlace control plane to be staged as for kubeadm")
 	}
 
-	t.Run("InPlace is preflighted and its jobs stopped on abandon", func(t *testing.T) {
+	kubeadmConfig := &corev1.ConfigMap{
+		Name: "kubeadm-config", Namespace: "kube-system",
+		Data: map[string]string{"ClusterConfiguration": "kind: ClusterConfiguration\n"},
+	}
+
+	// A providerID the operator does not recognise makes a group Generic,
+	// whatever set the cluster up. One kubeadm did not set up has no
+	// kubeadm-config, and is refused before any preflight Job runs.
+	t.Run("a cluster kubeadm did not set up is refused", func(t *testing.T) {
 		c := newGenericTestClient(node.DeepCopy())
+		g := group(upgradev1alpha1.StrategyInPlace)
+		g.Spec.Provider = upgradev1alpha1.ProviderGeneric
+		uc := provider.UpgradeContext{Client: c, Group: g, TargetVersion: "v1.31.14"}
+		done, failure, err := provider.Preflight(ctx, a, uc)
+		if err != nil || !done || !strings.Contains(failure, "kube-system/kubeadm-config does not exist") ||
+			!strings.Contains(failure, "Generic") {
+			t.Fatalf("got (%v, %q, %v), want a refusal naming kubeadm-config and the Generic provider", done, failure, err)
+		}
+		if n := countJobs(c); n != 0 {
+			t.Errorf("expected no preflight job, got %d", n)
+		}
+	})
+
+	t.Run("InPlace is preflighted and its jobs stopped on abandon", func(t *testing.T) {
+		c := newGenericTestClient(node.DeepCopy(), kubeadmConfig.DeepCopy())
 		uc := provider.UpgradeContext{Client: c, Group: group(upgradev1alpha1.StrategyInPlace), TargetVersion: "v1.31.14"}
 		done, _, err := provider.Preflight(ctx, a, uc)
 		if err != nil {
