@@ -21,14 +21,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -137,6 +140,7 @@ func (s EtcdQuorumStatus) CannotKeepQuorum() bool {
 func CheckEtcdQuorumViaAPIServers(
 	ctx context.Context,
 	cfg *rest.Config,
+	c client.Reader,
 	nodes []corev1.Node,
 ) (EtcdQuorumStatus, error) {
 	transport, err := rest.TransportFor(cfg)
@@ -148,13 +152,17 @@ func CheckEtcdQuorumViaAPIServers(
 		Timeout:   5 * time.Second,
 	}
 
+	hostPorts, err := apiServerHostPorts(ctx, c, nodes)
+	if err != nil {
+		return EtcdQuorumStatus{}, err
+	}
 	// A node without an address still counts as a member: there is no
 	// evidence its etcd is healthy, so it must count against quorum.
-	endpoints := make(map[string]string, len(nodes))
-	for i := range nodes {
-		endpoints[nodes[i].Name] = ""
-		if addr := nodeInternalIP(&nodes[i]); addr != "" {
-			endpoints[nodes[i].Name] = fmt.Sprintf("https://%s:6443/healthz/etcd", addr)
+	endpoints := make(map[string]string, len(hostPorts))
+	for name, hostPort := range hostPorts {
+		endpoints[name] = ""
+		if hostPort != "" {
+			endpoints[name] = "https://" + hostPort + "/healthz/etcd"
 		}
 	}
 	return checkEtcdHealthzEndpoints(ctx, httpClient, endpoints), nil
@@ -228,6 +236,7 @@ func checkEtcdHealthzEndpoints(
 func CheckAPIServersAtVersion(
 	ctx context.Context,
 	cfg *rest.Config,
+	c client.Reader,
 	nodes []corev1.Node,
 	targetVersion string,
 ) (bool, string, error) {
@@ -237,13 +246,17 @@ func CheckAPIServersAtVersion(
 	}
 	httpClient := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 
-	endpoints := make(map[string]string, len(nodes))
+	hostPorts, err := apiServerHostPorts(ctx, c, nodes)
+	if err != nil {
+		return false, "", err
+	}
+	endpoints := make(map[string]string, len(hostPorts))
 	for i := range nodes {
-		addr := nodeInternalIP(&nodes[i])
-		if addr == "" {
-			return false, fmt.Sprintf("node %s has no InternalIP to reach its API server on", nodes[i].Name), nil
+		hostPort := hostPorts[nodes[i].Name]
+		if hostPort == "" {
+			return false, fmt.Sprintf("node %s has no address to reach its API server on", nodes[i].Name), nil
 		}
-		endpoints[nodes[i].Name] = fmt.Sprintf("https://%s:6443", addr)
+		endpoints[nodes[i].Name] = "https://" + hostPort
 	}
 	ok, reason := checkAPIServerVersions(ctx, httpClient, endpoints, targetVersion)
 	return ok, reason, nil
@@ -308,6 +321,67 @@ func httpGet(ctx context.Context, httpClient *http.Client, url string) (int, []b
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	return resp.StatusCode, body, err
+}
+
+// apiServerEndpointAnnotation is where kubeadm records, on its
+// kube-apiserver static pod, the address that API server advertises and
+// the port it listens on, as host:port with an IPv6 host in brackets.
+const apiServerEndpointAnnotation = "kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint"
+
+// defaultAPIServerPort is kube-apiserver's own default --secure-port.
+const defaultAPIServerPort = "6443"
+
+// apiServerHostPorts returns, for each node, the host:port of the API
+// server running on it, or "" when there is no address to reach it on.
+// It is the endpoint kubeadm recorded on the node's kube-apiserver mirror
+// pod, so an API server on a port other than 6443, or advertising the
+// second address of a dual-stack node, is reached where it listens. A
+// node whose mirror pod has none, such as while kubeadm replaces it, falls
+// back to its first InternalIP on 6443. Only mirror pods count: the kubelet
+// of the node alone can create one, and the manager sends its credentials
+// to the address.
+func apiServerHostPorts(ctx context.Context, c client.Reader, nodes []corev1.Node) (map[string]string, error) {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods,
+		client.InNamespace(metav1.NamespaceSystem),
+		client.MatchingLabels{"component": "kube-apiserver"},
+	); err != nil {
+		return nil, fmt.Errorf("listing kube-apiserver pods: %w", err)
+	}
+	advertised := make(map[string]string, len(pods.Items))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; !isMirror {
+			continue
+		}
+		if hostPort := pod.Annotations[apiServerEndpointAnnotation]; isIPHostPort(hostPort) {
+			advertised[pod.Spec.NodeName] = hostPort
+		}
+	}
+	hostPorts := make(map[string]string, len(nodes))
+	for i := range nodes {
+		name := nodes[i].Name
+		switch addr := nodeInternalIP(&nodes[i]); {
+		case advertised[name] != "":
+			hostPorts[name] = advertised[name]
+		case addr != "":
+			hostPorts[name] = net.JoinHostPort(addr, defaultAPIServerPort)
+		default:
+			hostPorts[name] = ""
+		}
+	}
+	return hostPorts, nil
+}
+
+// isIPHostPort reports whether s is an IP address and a TCP port, the only
+// form kubeadm writes, so nothing else in the annotation reaches a URL.
+func isIPHostPort(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || net.ParseIP(host) == nil {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == port
 }
 
 func nodeInternalIP(node *corev1.Node) string {

@@ -131,7 +131,7 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 		// of the other - something wrong with one specific cert/client
 		// path would not necessarily show up in the other - so both
 		// majorities must pass, on top of the cheap Ready-proxy above.
-		apiserverQuorum, err := k8sutil.CheckEtcdQuorumViaAPIServers(ctx, uc.RestConfig, cpNodes)
+		apiserverQuorum, err := k8sutil.CheckEtcdQuorumViaAPIServers(ctx, uc.RestConfig, uc.Reader(), cpNodes)
 		if err != nil {
 			return false, "", err
 		}
@@ -992,7 +992,7 @@ func (a *Adapter) Verify(ctx context.Context, uc provider.UpgradeContext) (bool,
 		}
 		batch = append(batch, node)
 	}
-	return k8sutil.CheckAPIServersAtVersion(ctx, uc.RestConfig, batch, uc.TargetVersion)
+	return k8sutil.CheckAPIServersAtVersion(ctx, uc.RestConfig, uc.Reader(), batch, uc.TargetVersion)
 }
 
 // activeBatchNames names the nodes of the group's current batch: started

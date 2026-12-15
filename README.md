@@ -54,7 +54,6 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 - AWS EKS, AWS Auto Scaling Groups and Linode LKE. An upgrade that finds a node group of one fails before touching any node, unless that group is skipped or outside `spec.scope`.
 - Kubeadm clusters on AWS that run the AWS cloud provider: their nodes look like Auto Scaling Group nodes, so each one needs the `upgrade.k8s-upgrade-operator/provider-override: Kubeadm` annotation.
 - etcd that does not run on the control-plane nodes (external etcd): the control-plane upgrade never starts.
-- API servers on a port other than 6443, or reached over IPv6.
 - Kubelets installed from RPM packages: preflight refuses such a node before any node changes.
 - Windows nodes: leave them out with `spec.scope.nodeSelector`.
 - Rolling back: a failed upgrade stops and waits for a human. Restoring etcd from the snapshots the operator takes is a manual procedure.

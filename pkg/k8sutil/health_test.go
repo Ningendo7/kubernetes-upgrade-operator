@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -443,5 +444,112 @@ func TestCheckNodeSystemPods(t *testing.T) {
 				t.Errorf("reason %q does not mention %q", reason, tc.wantReason)
 			}
 		})
+	}
+}
+
+// apiServerPod is a kube-apiserver pod on node, a mirror pod when mirrored,
+// with kubeadm's endpoint annotation when endpoint is set.
+func apiServerPod(node, endpoint string, mirrored bool) *corev1.Pod {
+	p := &corev1.Pod{
+		Name: "kube-apiserver-" + node, Namespace: "kube-system",
+		Labels:      map[string]string{"component": "kube-apiserver", "tier": "control-plane"},
+		Annotations: map[string]string{},
+		Spec:        corev1.PodSpec{NodeName: node},
+	}
+	if mirrored {
+		p.Annotations[corev1.MirrorPodAnnotationKey] = "hash"
+	}
+	if endpoint != "" {
+		p.Annotations[apiServerEndpointAnnotation] = endpoint
+	}
+	return p
+}
+
+func nodeAt(name string, internalIPs ...string) corev1.Node {
+	n := cpNode(name, true)
+	for _, ip := range internalIPs {
+		n.Status.Addresses = append(n.Status.Addresses, corev1.NodeAddress{Type: corev1.NodeInternalIP, Address: ip})
+	}
+	return *n
+}
+
+func TestAPIServerHostPorts(t *testing.T) {
+	nodes := []corev1.Node{
+		nodeAt("bind-port", "10.0.0.1"),
+		nodeAt("ipv6", "fd00::2"),
+		nodeAt("dual-stack", "10.0.0.3", "fd00::3"),
+		nodeAt("no-pod-ipv6", "fd00::4"),
+		nodeAt("not-mirror", "10.0.0.5"),
+		nodeAt("not-an-ip", "10.0.0.6"),
+		nodeAt("no-annotation", "10.0.0.7"),
+		nodeAt("no-address"),
+	}
+	c := newHealthTestClient(
+		apiServerPod("bind-port", "10.0.0.1:8443", true),
+		apiServerPod("ipv6", "[fd00::2]:6443", true),
+		apiServerPod("dual-stack", "[fd00::3]:443", true),
+		apiServerPod("not-mirror", "203.0.113.9:443", false),
+		apiServerPod("not-an-ip", "api.example.com:443", true),
+		apiServerPod("no-annotation", "", true),
+	)
+	got, err := apiServerHostPorts(context.Background(), c, nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"bind-port":     "10.0.0.1:8443",
+		"ipv6":          "[fd00::2]:6443",
+		"dual-stack":    "[fd00::3]:443",
+		"no-pod-ipv6":   "[fd00::4]:6443",
+		"not-mirror":    "10.0.0.5:6443",
+		"not-an-ip":     "10.0.0.6:6443",
+		"no-annotation": "10.0.0.7:6443",
+		"no-address":    "",
+	}
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("%s: got %q, want %q", name, got[name], w)
+		}
+	}
+}
+
+func TestIsIPHostPort(t *testing.T) {
+	for s, want := range map[string]bool{
+		"10.0.0.1:6443": true, "[fd00::1]:443": true,
+		"10.0.0.1": false, "fd00::1:6443": false, "host:6443": false, "10.0.0.1:0": false,
+		"10.0.0.1:65536": false, "10.0.0.1:+443": false, "10.0.0.1:0443": false, "10.0.0.1:/x": false, "": false,
+	} {
+		if got := isIPHostPort(s); got != want {
+			t.Errorf("isIPHostPort(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+// The probes reach each API server where kubeadm says it listens, here a
+// TLS server on a port other than 6443 named only by the annotation.
+func TestAPIServerProbes_UseTheAdvertisedEndpoint(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/readyz", "/healthz/etcd":
+			_, _ = w.Write([]byte("ok"))
+		case "/version":
+			_, _ = w.Write([]byte(`{"major":"1","gitVersion":"v1.31.0"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	hostPort := strings.TrimPrefix(srv.URL, "https://")
+	nodes := []corev1.Node{nodeAt("cp-1", "127.0.0.1")}
+	c := newHealthTestClient(apiServerPod("cp-1", hostPort, true))
+	cfg := &rest.Config{Host: srv.URL, Insecure: true}
+
+	ok, reason, err := CheckAPIServersAtVersion(context.Background(), cfg, c, nodes, "v1.31.0")
+	if err != nil || !ok {
+		t.Errorf("version check: ok = %v, reason %q, err %v; want ok", ok, reason, err)
+	}
+	status, err := CheckEtcdQuorumViaAPIServers(context.Background(), cfg, c, nodes)
+	if err != nil || !status.Healthy || status.HealthyMembers != 1 {
+		t.Errorf("etcd check: %+v, err %v; want 1 healthy member", status, err)
 	}
 }
