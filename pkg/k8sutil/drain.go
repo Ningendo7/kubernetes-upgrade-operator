@@ -50,6 +50,10 @@ type DrainOptions struct {
 	GracePeriodSeconds *int64
 	IgnoreDaemonSets   bool
 	DeleteEmptyDirData bool
+	// EvictUnmanagedPods allows evicting pods no controller manages. Nothing
+	// recreates such a pod, so evicting it deletes it for good; without
+	// this they hold the drain, as kubectl drain does without --force.
+	EvictUnmanagedPods bool
 	// ExemptPods are left running on the node and reported Skipped. The
 	// operator lists its own pod here: if it evicts itself from the node
 	// it is draining, a cluster with nowhere else to run it (one worker
@@ -70,8 +74,8 @@ const (
 	// future DrainNode call anymore.
 	PodDrainEvicting PodDrainState = "Evicting"
 	// PodDrainBlocked means eviction could not be attempted, or was
-	// rejected, this pass - see Reason for why (a PodDisruptionBudget, an
-	// emptyDir policy, or a genuine API error).
+	// rejected, this pass - see Reason for why (a PodDisruptionBudget, the
+	// drain policy, or a genuine API error).
 	PodDrainBlocked PodDrainState = "Blocked"
 	// PodDrainSkipped means this pod isn't DrainNode's concern at all
 	// (DaemonSet-owned, a static/mirror pod, or already terminal) and was
@@ -85,6 +89,11 @@ type PodStatus struct {
 	Name      string
 	State     PodDrainState
 	Reason    string
+	// ByPolicy marks a pod the drain policy holds back, rather than the
+	// cluster (a PodDisruptionBudget, an API error). Forcing a stuck drain
+	// never deletes it: the policy is a decision about that pod, which a
+	// timeout does not change.
+	ByPolicy bool
 }
 
 // DrainResult reports drain progress for a single pass, as an explicit
@@ -154,19 +163,26 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 			continue
 		}
 
-		if !opts.DeleteEmptyDirData && usesEmptyDir(pod) {
-			result.Pods = append(
-				result.Pods,
-				blocked(pod, "pod uses emptyDir volumes; set drain.deleteEmptyDirData to allow eviction"),
-			)
-			continue
-		}
-
+		// Before the policy checks: a pod already being deleted leaves the
+		// node whatever the policy says about evicting it.
 		if pod.DeletionTimestamp != nil {
 			result.Pods = append(result.Pods, PodStatus{
 				Namespace: pod.Namespace, Name: pod.Name,
 				State: PodDrainEvicting, Reason: "eviction already in progress",
 			})
+			continue
+		}
+
+		if !opts.EvictUnmanagedPods && metav1.GetControllerOf(pod) == nil {
+			result.Pods = append(result.Pods, heldBack(pod,
+				"no controller manages this pod, so evicting it would delete it for good; "+
+					"delete it, or set spec.defaults.evictUnmanagedPods on the KubernetesUpgrade"))
+			continue
+		}
+
+		if !opts.DeleteEmptyDirData && usesEmptyDir(pod) {
+			result.Pods = append(result.Pods,
+				heldBack(pod, "pod uses emptyDir volumes; set drain.deleteEmptyDirData to allow eviction"))
 			continue
 		}
 
@@ -209,6 +225,12 @@ func skipped(pod *corev1.Pod, reason string) PodStatus {
 
 func blocked(pod *corev1.Pod, reason string) PodStatus {
 	return PodStatus{Namespace: pod.Namespace, Name: pod.Name, State: PodDrainBlocked, Reason: reason}
+}
+
+func heldBack(pod *corev1.Pod, reason string) PodStatus {
+	status := blocked(pod, reason)
+	status.ByPolicy = true
+	return status
 }
 
 func isMirrorPod(pod *corev1.Pod) bool {

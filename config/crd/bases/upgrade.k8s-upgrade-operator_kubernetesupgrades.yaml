@@ -57,6 +57,14 @@ spec:
                       what happens next.
                     format: int32
                     type: integer
+                  evictUnmanagedPods:
+                    description: |-
+                      evictUnmanagedPods lets a drain evict pods no controller manages.
+                      Nothing recreates such a pod, so evicting it deletes it for good.
+                      When false, the default, these pods hold the drain until someone
+                      deletes them, as kubectl drain does without --force;
+                      forceDrainAfterTimeout does not delete them either.
+                    type: boolean
                   forceDrainAfterTimeout:
                     description: |-
                       forceDrainAfterTimeout deletes the pods still blocking a drain once

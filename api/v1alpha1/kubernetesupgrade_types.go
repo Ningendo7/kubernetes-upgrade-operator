@@ -99,6 +99,13 @@ type UpgradeDefaults struct {
 	// blocking pods, until whatever blocks them is relaxed.
 	// +optional
 	ForceDrainAfterTimeout *bool `json:"forceDrainAfterTimeout,omitempty"`
+	// evictUnmanagedPods lets a drain evict pods no controller manages.
+	// Nothing recreates such a pod, so evicting it deletes it for good.
+	// When false, the default, these pods hold the drain until someone
+	// deletes them, as kubectl drain does without --force;
+	// forceDrainAfterTimeout does not delete them either.
+	// +optional
+	EvictUnmanagedPods *bool `json:"evictUnmanagedPods,omitempty"`
 	// nodeReadyTimeoutSeconds bounds how long each upgraded batch may take
 	// to come back healthy (Ready at the target version, system pods
 	// running) before its group fails. Defaults to 600 on every group.

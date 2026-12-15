@@ -189,9 +189,16 @@ type DrainPolicy struct {
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
 	// force deletes the pods still blocking a drain after timeoutSeconds.
 	// Without it the drain keeps retrying, reported by a DrainStuck
-	// condition.
+	// condition. It never deletes a pod this policy holds back (an
+	// unmanaged pod, or one using emptyDir when deleteEmptyDirData is
+	// false).
 	// +optional
 	Force bool `json:"force,omitempty"`
+	// evictUnmanagedPods allows evicting pods no controller manages, which
+	// deletes them for good since nothing recreates them. When false, the
+	// default, they hold the drain.
+	// +optional
+	EvictUnmanagedPods bool `json:"evictUnmanagedPods,omitempty"`
 	// gracePeriodSeconds overrides each evicted pod's termination grace period.
 	// +optional
 	GracePeriodSeconds *int32 `json:"gracePeriodSeconds,omitempty"`

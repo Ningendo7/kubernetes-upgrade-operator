@@ -205,3 +205,27 @@ func TestBuildDesiredChild_NonHeuristicGroupNotPaused(t *testing.T) {
 		t.Errorf("expected a confidently-classified group to not be paused")
 	}
 }
+
+// TestBuildDesiredChild_PassesTheDrainDefaultsOn: each group drains as the
+// upgrade's defaults say, and a group evicts unmanaged pods only when the
+// upgrade allows it.
+func TestBuildDesiredChild_PassesTheDrainDefaultsOn(t *testing.T) {
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "ku-1"}
+	group := upgrade.DiscoveredGroup{
+		Name: "workers", Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderKubeadm, Nodes: []string{"w-1"},
+	}
+	timeout := int32(120)
+	yes := true
+
+	child := buildDesiredChild(ku, group, "v1.30.0", nil, &upgradev1alpha1.UpgradeDefaults{})
+	if child.Spec.Drain.Force || child.Spec.Drain.EvictUnmanagedPods {
+		t.Errorf("drain = %+v with no defaults set, want neither force nor evictUnmanagedPods", child.Spec.Drain)
+	}
+
+	child = buildDesiredChild(ku, group, "v1.30.0", nil, &upgradev1alpha1.UpgradeDefaults{
+		DrainTimeoutSeconds: &timeout, ForceDrainAfterTimeout: &yes, EvictUnmanagedPods: &yes,
+	})
+	if d := child.Spec.Drain; d.TimeoutSeconds == nil || *d.TimeoutSeconds != timeout || !d.Force || !d.EvictUnmanagedPods {
+		t.Errorf("drain = %+v, want the timeout, force and evictUnmanagedPods from the defaults", d)
+	}
+}

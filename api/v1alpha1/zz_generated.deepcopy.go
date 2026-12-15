@@ -572,6 +572,11 @@ func (in *UpgradeDefaults) DeepCopyInto(out *UpgradeDefaults) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.EvictUnmanagedPods != nil {
+		in, out := &in.EvictUnmanagedPods, &out.EvictUnmanagedPods
+		*out = new(bool)
+		**out = **in
+	}
 	if in.NodeReadyTimeoutSeconds != nil {
 		in, out := &in.NodeReadyTimeoutSeconds, &out.NodeReadyTimeoutSeconds
 		*out = new(int32)

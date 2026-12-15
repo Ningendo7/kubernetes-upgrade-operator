@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -140,6 +141,38 @@ func TestHandleStuckDrain_TimedOutWithForce_DeletesBlockedPods(t *testing.T) {
 	err := r.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "app-1"}, &corev1.Pod{})
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("expected the blocked pod to be force-deleted, got err: %v", err)
+	}
+}
+
+// TestHandleStuckDrain_ForceLeavesPodsThePolicyHoldsBack: forcing a drain
+// past its timeout deletes what a PodDisruptionBudget blocks, but never a
+// pod the drain policy holds back, such as one no controller manages:
+// deleting it is what the policy is there to prevent. The drain is
+// reported stuck on that pod instead.
+func TestHandleStuckDrain_ForceLeavesPodsThePolicyHoldsBack(t *testing.T) {
+	guarded := &corev1.Pod{Namespace: "default", Name: "guarded"}
+	bare := &corev1.Pod{Namespace: "default", Name: "bare"}
+	r := newDrainingTestReconciler(guarded, bare)
+	timeout := int32(1)
+	ng := ngWithStartedNode(time.Now().Add(-5*time.Second), true, &timeout)
+
+	result := k8sutil.DrainResult{Pods: []k8sutil.PodStatus{
+		{Namespace: "default", Name: "guarded", State: k8sutil.PodDrainBlocked, Reason: "disruption budget"},
+		{Namespace: "default", Name: "bare", State: k8sutil.PodDrainBlocked, Reason: "no controller", ByPolicy: true},
+	}}
+	seenThenTimedOut(t, r, ng, result)
+
+	ctx := context.Background()
+	if err := r.Get(ctx, client.ObjectKeyFromObject(guarded), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the pod a budget blocked was not force-deleted: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(bare), &corev1.Pod{}); err != nil {
+		t.Errorf("the pod the policy holds back was deleted: %v", err)
+	}
+	cond := meta.FindStatusCondition(ng.Status.Conditions, drainStuckConditionType)
+	if cond == nil || cond.Reason != "HeldByPolicy" || !strings.Contains(cond.Message, "default/bare") ||
+		strings.Contains(cond.Message, "default/guarded") {
+		t.Errorf("DrainStuck = %+v, want HeldByPolicy naming only default/bare", cond)
 	}
 }
 
@@ -640,6 +673,9 @@ func TestDrainStuck_ReportedWithThePodAndClearedOnceThrough(t *testing.T) {
 	ctx := context.Background()
 	pod := &corev1.Pod{
 		Name: "web-1", Namespace: "demo",
+		OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "web", UID: "rs", Controller: ptr.To(true)},
+		},
 		Spec:   corev1.PodSpec{NodeName: "n1"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}

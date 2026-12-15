@@ -578,6 +578,9 @@ func buildDesiredChild(
 		if defaults.ForceDrainAfterTimeout != nil {
 			spec.Drain.Force = *defaults.ForceDrainAfterTimeout
 		}
+		if defaults.EvictUnmanagedPods != nil {
+			spec.Drain.EvictUnmanagedPods = *defaults.EvictUnmanagedPods
+		}
 	}
 
 	// A heuristically-classified group (see pkg/upgrade.DiscoverGroups) got

@@ -69,11 +69,19 @@ spec:
                       whose data is lost when the pod leaves the node. Defaults to true;
                       when false, such pods block the drain.
                     type: boolean
+                  evictUnmanagedPods:
+                    description: |-
+                      evictUnmanagedPods allows evicting pods no controller manages, which
+                      deletes them for good since nothing recreates them. When false, the
+                      default, they hold the drain.
+                    type: boolean
                   force:
                     description: |-
                       force deletes the pods still blocking a drain after timeoutSeconds.
                       Without it the drain keeps retrying, reported by a DrainStuck
-                      condition.
+                      condition. It never deletes a pod this policy holds back (an
+                      unmanaged pod, or one using emptyDir when deleteEmptyDirData is
+                      false).
                     type: boolean
                   gracePeriodSeconds:
                     description: gracePeriodSeconds overrides each evicted pod's termination

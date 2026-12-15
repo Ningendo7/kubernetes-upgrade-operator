@@ -112,6 +112,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileDraining(ctx context.Context, ng *
 		GracePeriodSeconds: toInt64Ptr(ng.Spec.Drain.GracePeriodSeconds),
 		IgnoreDaemonSets:   ptr.Deref(ng.Spec.Drain.IgnoreDaemonSets, true),
 		DeleteEmptyDirData: ptr.Deref(ng.Spec.Drain.DeleteEmptyDirData, true),
+		EvictUnmanagedPods: ng.Spec.Drain.EvictUnmanagedPods,
 	}
 	if r.SelfPod.Name != "" {
 		drainOpts.ExemptPods = []types.NamespacedName{r.SelfPod}
@@ -203,13 +204,24 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 		setStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType, "TimeoutExceeded",
 			fmt.Sprintf("Draining node %q has been blocked for over %s by %s. It is retried every 15s; "+
 				"to let it through, relax what blocks it (usually a PodDisruptionBudget), or set "+
-				"spec.defaults.forceDrainAfterTimeout on the KubernetesUpgrade to delete the blocking pods",
+				"spec.defaults.forceDrainAfterTimeout on the KubernetesUpgrade to delete the pods a "+
+				"PodDisruptionBudget blocks",
 				nodeName, timeout, describeBlocked(result.Blocked())))
 		return nil
 	}
 
-	log.Info("drain timeout exceeded and force is set, force-deleting blocked pods", "node", nodeName, "blocked", result.Blocked())
+	var forced, heldBack []k8sutil.PodStatus
 	for _, b := range result.Blocked() {
+		if b.ByPolicy {
+			heldBack = append(heldBack, b)
+		} else {
+			forced = append(forced, b)
+		}
+	}
+	if len(forced) > 0 {
+		log.Info("Force-deleting the pods blocking a drain past its timeout", "node", nodeName, "pods", forced)
+	}
+	for _, b := range forced {
 		pod := corev1.Pod{
 			Namespace: b.Namespace,
 			Name:      b.Name,
@@ -217,6 +229,12 @@ func (r *NodeGroupUpgradeReconciler) handleStuckDrain(ctx context.Context, ng *u
 		if err := r.Delete(ctx, &pod); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("force-deleting pod %s/%s: %w", b.Namespace, b.Name, err)
 		}
+	}
+	if len(heldBack) > 0 {
+		setStatusMarker(&ng.Status.Conditions, &ng.Status.Message, drainStuckConditionType, "HeldByPolicy",
+			fmt.Sprintf("Draining node %q has been blocked for over %s by %s. forceDrainAfterTimeout does not "+
+				"delete pods the drain policy holds back; it is retried every 15s until they are gone",
+				nodeName, timeout, describeBlocked(heldBack)))
 	}
 	return nil
 }

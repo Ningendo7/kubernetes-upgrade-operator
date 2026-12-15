@@ -19,6 +19,7 @@ package k8sutil
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -27,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -49,9 +51,14 @@ func newDrainTestClient(t *testing.T, funcs interceptor.Funcs, objs ...client.Ob
 		Build()
 }
 
+// testPod is an ordinary workload pod: a ReplicaSet manages it, so a drain
+// may evict it.
 func testPod(name string) *corev1.Pod {
 	return &corev1.Pod{
 		Name: name, Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{
+			{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "app", UID: "rs", Controller: ptr.To(true)},
+		},
 		Spec: corev1.PodSpec{NodeName: "node-1"},
 	}
 }
@@ -174,8 +181,8 @@ func TestDrainNode_BlocksOnEmptyDirWhenNotAllowed(t *testing.T) {
 			result.Blocked(),
 		)
 	}
-	if reason := podState(t, result, "stateful-ish").Reason; reason == "" {
-		t.Errorf("expected a non-empty reason explaining the block")
+	if state := podState(t, result, "stateful-ish"); state.Reason == "" || !state.ByPolicy {
+		t.Errorf("got %+v, want a reason and ByPolicy: the drain policy holds this pod, not the cluster", state)
 	}
 
 	var got corev1.Pod
@@ -211,6 +218,9 @@ func TestDrainNode_BlockedByPDBIsNotAFatalError(t *testing.T) {
 			result.Remaining(),
 			result.Blocked(),
 		)
+	}
+	if podState(t, result, "guarded").ByPolicy {
+		t.Error("a PodDisruptionBudget block is marked ByPolicy, so forcing the drain would never delete it")
 	}
 
 	var got corev1.Pod
@@ -261,5 +271,61 @@ func TestDrainNode_GenericEvictionErrorIsReportedAndReturned(t *testing.T) {
 	}
 	if state := podState(t, result, "weird-failure").State; state != PodDrainBlocked {
 		t.Errorf("expected the pod to still be reported as Blocked even on a hard error, got %v", state)
+	}
+}
+
+// TestDrainNode_HoldsBackUnmanagedPods: nothing recreates a pod no
+// controller manages, so evicting it deletes it for good. Such a pod holds
+// the drain unless EvictUnmanagedPods allows it, as kubectl drain does
+// without --force. An owner that is not its controller does not manage it.
+func TestDrainNode_HoldsBackUnmanagedPods(t *testing.T) {
+	bare := testPod("bare")
+	bare.OwnerReferences = nil
+	ownedNotControlled := testPod("owned")
+	ownedNotControlled.OwnerReferences = []metav1.OwnerReference{
+		{APIVersion: "v1", Kind: "ConfigMap", Name: "x", UID: "cm"},
+	}
+	terminating := testPod("terminating")
+	terminating.OwnerReferences = nil
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	terminating.Finalizers = []string{"example.com/keep"}
+
+	for _, allow := range []bool{false, true} {
+		ctx := context.Background()
+		var evicted []string
+		funcs := interceptor.Funcs{
+			SubResourceCreate: func(ctx context.Context, cl client.Client, sub string,
+				obj client.Object, subObj client.Object, opts ...client.SubResourceCreateOption) error {
+				if sub == "eviction" {
+					evicted = append(evicted, obj.GetName())
+				}
+				return cl.SubResource(sub).Create(ctx, obj, subObj, opts...)
+			},
+		}
+		c := newDrainTestClient(t, funcs, bare.DeepCopy(), ownedNotControlled.DeepCopy(), terminating.DeepCopy())
+
+		result, err := DrainNode(ctx, c, "node-1", DrainOptions{
+			IgnoreDaemonSets: true, DeleteEmptyDirData: true, EvictUnmanagedPods: allow,
+		})
+		if err != nil {
+			t.Fatalf("EvictUnmanagedPods=%v: DrainNode: %v", allow, err)
+		}
+		if state := podState(t, result, "terminating").State; state != PodDrainEvicting {
+			t.Errorf("EvictUnmanagedPods=%v: a pod already being deleted is %v, want Evicting", allow, state)
+		}
+		for _, name := range []string{"bare", "owned"} {
+			state := podState(t, result, name)
+			switch {
+			case allow && state.State != PodDrainEvicting:
+				t.Errorf("EvictUnmanagedPods=true: %s is %+v, want Evicting", name, state)
+			case !allow && (state.State != PodDrainBlocked || !state.ByPolicy ||
+				!strings.Contains(state.Reason, "evictUnmanagedPods")):
+				t.Errorf("EvictUnmanagedPods=false: %s is %+v, want Blocked by policy, naming evictUnmanagedPods", name, state)
+			}
+		}
+		if !allow && len(evicted) != 0 {
+			t.Errorf("EvictUnmanagedPods=false: evicted %v, want none", evicted)
+		}
 	}
 }
