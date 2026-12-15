@@ -339,6 +339,43 @@ func TestIgnorePreflightErrors(t *testing.T) {
 	}
 }
 
+// TestKubeadmPatchesDir: the patches directory reaches both the preflight
+// and the upgrade Jobs, and only an absolute, clean path is accepted, since
+// the scripts hand it to kubeadm on the host.
+func TestKubeadmPatchesDir(t *testing.T) {
+	t.Cleanup(func() { _ = SetKubeadmPatchesDir("") })
+	jobs := func() map[string]*batchv1.Job {
+		return map[string]*batchv1.Job{
+			"upgrade":   buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), pinnedChecksums{}),
+			"preflight": buildPreflightJob("worker-1", "v1.30.0", "node", "", ""),
+		}
+	}
+	for kind, job := range jobs() {
+		if got := envValue(job.Spec.Template.Spec.Containers[0], kubeadmPatchesDirEnv); got != "" {
+			t.Errorf("%s Job passes patches %q with none set", kind, got)
+		}
+	}
+
+	for _, bad := range []string{
+		"patches", "/etc/kubernetes/patches/", "/etc/../root", "/", "/a b", "/a;reboot", "/$(id)",
+	} {
+		if err := SetKubeadmPatchesDir(bad); err == nil {
+			t.Errorf("expected %q to be refused", bad)
+		}
+	}
+	if err := SetKubeadmPatchesDir("/etc/kubernetes/patches"); err != nil {
+		t.Fatal(err)
+	}
+	for kind, job := range jobs() {
+		if got := envValue(job.Spec.Template.Spec.Containers[0], kubeadmPatchesDirEnv); got != "/etc/kubernetes/patches" {
+			t.Errorf("%s Job: %s = %q, want /etc/kubernetes/patches", kind, kubeadmPatchesDirEnv, got)
+		}
+	}
+	if err := SetKubeadmPatchesDir("relative"); err == nil || kubeadmPatchesDir != "/etc/kubernetes/patches" {
+		t.Errorf("a refused value must leave the setting as it was, got %q (%v)", kubeadmPatchesDir, err)
+	}
+}
+
 func TestBuildPreflightJob(t *testing.T) {
 	job := buildPreflightJob("cp-1", "v1.30.0", "apply", "abc123", "")
 	container := job.Spec.Template.Spec.Containers[0]
@@ -1178,6 +1215,188 @@ cat %[4]q
 			}
 			if !strings.Contains(string(out), tc.wantLine) {
 				t.Errorf("output does not say %q:\n%s", tc.wantLine, out)
+			}
+		})
+	}
+}
+
+// writeStandIns writes executable stand-ins for host commands into dir.
+func writeStandIns(t *testing.T, dir string, scripts map[string]string) {
+	t.Helper()
+	for name, body := range scripts {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestExecutorPreflight_NodeChecks runs the node checks at the start of
+// preflight.sh. A node whose kubelet an rpm owns is refused whatever is
+// ignored, since the upgrade cannot replace that kubelet. A node with
+// kubeadm patches in /etc/kubernetes/patches is refused while no patches
+// directory is set, since kubeadm upgrade would drop them, unless the
+// KubeadmPatches check is ignored. Files kubeadm would not apply do not
+// count.
+func TestExecutorPreflight_NodeChecks(t *testing.T) {
+	script := executorScripts(t)["preflight.sh"]
+	start := strings.Index(script, "\n# The node checks below need no kubeadm")
+	end := strings.Index(script, "\n# The target kubeadm goes in a private")
+	if start < 0 || end < start {
+		t.Fatal("preflight.sh has no node checks before fetching kubeadm")
+	}
+	section := script[start:end]
+
+	const rpmPkg = "kubelet-1.35.2-150500.1.1.x86_64"
+	cases := []struct {
+		name     string
+		owner    string // deb, rpm or none
+		patches  []string
+		dir      string // KUBEADM_PATCHES_DIR
+		ignore   string
+		wantOK   bool
+		wantLine string
+	}{
+		{name: "deb kubelet", owner: "deb", wantOK: true},
+		{name: "kubelet of no package", owner: "none", wantOK: true},
+		{name: "rpm kubelet", owner: "rpm",
+			wantLine: "the kubelet on test-node is installed from the rpm package " + rpmPkg},
+		{name: "rpm kubelet whatever is ignored", owner: "rpm", ignore: "KubeletPackage,KubeadmPatches,all",
+			wantLine: "the kubelet on test-node is installed from the rpm package " + rpmPkg},
+		{name: "patches with no directory set", owner: "deb",
+			patches: []string{"kube-apiserver+json.json", "etcd0.yaml", "README.md"},
+			wantLine: "[ERROR KubeadmPatches]: set KUBEADM_PATCHES_DIR=/etc/kubernetes/patches on the manager, " +
+				"or kubeadm upgrade drops the kubeadm patches on test-node: etcd0.yaml kube-apiserver+json.json"},
+		{name: "patches ignored", owner: "deb", patches: []string{"kubeletconfiguration.yaml"},
+			ignore: "SystemVerification,kubeadmpatches", wantOK: true},
+		{name: "patches with a directory set", owner: "deb", patches: []string{"kubeletconfiguration.yaml"},
+			dir: "/etc/kubernetes/patches", wantOK: true},
+		{name: "files kubeadm would not apply", owner: "deb",
+			patches: []string{"README.md", "notes.txt", "sub/etcd.yaml", "etcd.yml"}, wantOK: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			patchesDir := filepath.Join(dir, "patches")
+			for _, d := range []string{bin, patchesDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, f := range tc.patches {
+				p := filepath.Join(patchesDir, f)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dpkg, rpm := "exit 1\n", "exit 1\n"
+			switch tc.owner {
+			case "deb":
+				dpkg = "echo \"kubelet: $2\"\n"
+			case "rpm":
+				rpm = "echo " + rpmPkg + "\n"
+			}
+			writeStandIns(t, bin, map[string]string{
+				"kubelet": "exit 0\n", "dpkg": dpkg, "rpm": rpm, "hostname": "echo test-node\n",
+			})
+
+			body := strings.ReplaceAll(section, "/etc/kubernetes/patches -mindepth", patchesDir+" -mindepth")
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", "set -eu\n"+body+"\necho checks-passed\n")
+			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin",
+				"KUBEADM_IGNORE_PREFLIGHT_ERRORS="+tc.ignore, "KUBEADM_PATCHES_DIR="+tc.dir)
+			out, err := cmd.CombinedOutput()
+			passed := err == nil && strings.Contains(string(out), "checks-passed")
+			if passed != tc.wantOK {
+				t.Fatalf("passed=%v, want %v; output:\n%s", passed, tc.wantOK, out)
+			}
+			if line := explainingLine(string(out)); tc.wantLine != "" && !strings.HasPrefix(line, tc.wantLine) {
+				t.Errorf("explaining line is\n%s\nwant it to start\n%s", line, tc.wantLine)
+			}
+			if tc.ignore != "" && tc.owner == "deb" && !strings.Contains(string(out), "[WARNING KubeadmPatches]:") {
+				t.Errorf("ignored patches are not reported as a warning; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestExecutorUpgrade_RefusesAnRpmKubeletBeforeKubeadm: upgrade.sh
+// decides how to replace the kubelet before kubeadm runs, so a node whose
+// kubelet an rpm owns, which preflight would refuse, is left unchanged
+// rather than given a new control plane it cannot match. One already at
+// the target needs nothing from rpm and goes on.
+func TestExecutorUpgrade_RefusesAnRpmKubeletBeforeKubeadm(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	start := strings.Index(script, "\nCURRENT_KUBELET=")
+	end := strings.Index(script, "\nif [ \"${UPGRADE_MODE}\" != \"none\" ]; then\n")
+	if start < 0 || end < start {
+		t.Fatal("upgrade.sh does not look at the kubelet before its kubeadm step")
+	}
+	section := script[start:end]
+	for _, tc := range []struct {
+		name, owner, version string
+		wantOK               bool
+	}{
+		{"deb kubelet", "deb", "v1.35.2", true},
+		{"rpm kubelet", "rpm", "v1.35.2", false},
+		{"rpm kubelet already at the target", "rpm", "v1.36.1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			dpkg, rpm := "exit 1\n", "exit 1\n"
+			if tc.owner == "deb" {
+				dpkg = "exit 0\n"
+			} else {
+				rpm = "echo kubelet-1.35.2-150500.1.1.x86_64\n"
+			}
+			writeStandIns(t, bin, map[string]string{
+				"kubelet": "echo \"Kubernetes " + tc.version + "\"\n", "dpkg": dpkg, "rpm": rpm,
+				"hostname": "echo test-node\n",
+			})
+			cmd := exec.CommandContext(t.Context(), "sh", "-c",
+				"set -eu\nKUBE_VERSION=1.36.1\n"+section+"\necho kubeadm-would-run\n")
+			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin")
+			out, err := cmd.CombinedOutput()
+			ran := err == nil && strings.Contains(string(out), "kubeadm-would-run")
+			if ran != tc.wantOK {
+				t.Fatalf("went on to kubeadm=%v, want %v; output:\n%s", ran, tc.wantOK, out)
+			}
+			if !tc.wantOK && !strings.Contains(string(out), "cannot upgrade yet; nothing on the node was changed") {
+				t.Errorf("the refusal does not say why; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestExecutorUpgrade_PassesPatchesWhereTheNodeHasThem: kubeadm upgrade
+// gets --patches when the setting names a directory this node has, and
+// nothing otherwise, since kubeadm fails on a directory that is missing.
+func TestExecutorUpgrade_PassesPatchesWhereTheNodeHasThem(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	start := strings.Index(script, "\n  if [ -n \"${KUBEADM_IGNORE_PREFLIGHT_ERRORS}\" ]; then")
+	end := strings.Index(script, "\n  if [ \"${UPGRADE_MODE}\" = \"apply\" ]; then")
+	if start < 0 || end < start {
+		t.Fatal("upgrade.sh builds no kubeadm flags before running kubeadm upgrade")
+	}
+	section := script[start:end]
+	present := t.TempDir()
+	for _, tc := range []struct {
+		name, dir, ignore, want string
+	}{
+		{"none set", "", "", ""},
+		{"set and present", present, "", "--patches=" + present},
+		{"set but missing here", filepath.Join(present, "missing"), "", ""},
+		{"with ignored checks", present, "SystemVerification",
+			"--ignore-preflight-errors=SystemVerification --patches=" + present},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", "set -eu\n"+section+"\necho \"flags:$*\"\n")
+			cmd.Env = append(os.Environ(), "KUBEADM_PATCHES_DIR="+tc.dir, "KUBEADM_IGNORE_PREFLIGHT_ERRORS="+tc.ignore)
+			out, err := cmd.CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != strings.TrimSpace("flags:"+tc.want) {
+				t.Errorf("got %q (%v), want flags:%s", out, err, tc.want)
 			}
 		})
 	}

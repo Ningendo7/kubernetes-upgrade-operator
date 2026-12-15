@@ -53,6 +53,10 @@ Creating a `KubernetesUpgrade`, or changing one's spec, runs the upgrade and pre
 
 `KUBEADM_IGNORE_PREFLIGHT_ERRORS` on the manager names kubeadm preflight checks that every node reports as warnings instead of failing on, both in the preflight Jobs and in the upgrade itself, so the two always agree. It is for hosts that fail a check which says nothing about whether the upgrade is safe there, typically `SystemVerification` on a kernel whose config kubeadm cannot read; such clusters were usually created with the same check ignored. Only named checks are accepted: `all` is refused, since it would also silence checks that protect the cluster rather than the host, such as `ControlPlaneNodesReady`. Names are validated against kubeadm's check-name syntax before they reach a Job, and an invalid value stops the manager at startup rather than being skipped.
 
+### kubeadm patches
+
+`KUBEADM_PATCHES_DIR` on the manager names a directory on the nodes whose kubeadm patches the upgrade passes to `kubeadm upgrade` as `--patches` (see [docs/operating.md](docs/operating.md#kubeadm-patches)). kubeadm, running as root, applies whatever those files say to the static Pod manifests and kubelet configuration it writes, so only root on a node should be able to write that directory, as for the rest of `/etc/kubernetes`. The value must be an absolute, clean path of plain characters, since the scripts hand it to kubeadm on the host; any other value stops the manager at startup.
+
 ### Verifying a release
 
 The release workflow signs both images and the chart with cosign, keyless, and attaches provenance and an SBOM to each image. To check an image:

@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"fmt"
 	"hash/fnv"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -178,13 +179,42 @@ func SetIgnorePreflightErrors(value string) error {
 	return nil
 }
 
-// ignorePreflightEnv is the environment for ignorePreflightErrors, empty
-// when no check is ignored.
-func ignorePreflightEnv() []corev1.EnvVar {
-	if ignorePreflightErrors == "" {
-		return nil
+// kubeadmPatchesDir is the directory of kubeadm patches the upgrade
+// passes to kubeadm upgrade on every node that has it, as kubeadm's
+// --patches. kubeadm applies patches only when it is given them, so a
+// cluster set up with patches loses them on every node kubeadm upgrades
+// without them: its static Pod manifests and kubelet configuration are
+// written again from the cluster configuration alone. Empty by default.
+var kubeadmPatchesDir string
+
+// kubeadmPatchesDirEnv passes kubeadmPatchesDir to the executor scripts.
+const kubeadmPatchesDirEnv = "KUBEADM_PATCHES_DIR"
+
+// patchesDirPath is an absolute, clean host path the scripts can use
+// unquoted by the host's shell.
+var patchesDirPath = regexp.MustCompile(`^(/[A-Za-z0-9._-]+)+$`)
+
+// SetKubeadmPatchesDir sets the host directory of kubeadm patches; an
+// empty value passes none.
+func SetKubeadmPatchesDir(value string) error {
+	if value != "" && (!patchesDirPath.MatchString(value) || path.Clean(value) != value) {
+		return fmt.Errorf("%q is not an absolute, clean directory path", value)
 	}
-	return []corev1.EnvVar{{Name: ignorePreflightErrorsEnv, Value: ignorePreflightErrors}}
+	kubeadmPatchesDir = value
+	return nil
+}
+
+// kubeadmSettingsEnv is the environment for the kubeadm settings both the
+// preflight and the upgrade Jobs use, without those left unset.
+func kubeadmSettingsEnv() []corev1.EnvVar {
+	var env []corev1.EnvVar
+	if ignorePreflightErrors != "" {
+		env = append(env, corev1.EnvVar{Name: ignorePreflightErrorsEnv, Value: ignorePreflightErrors})
+	}
+	if kubeadmPatchesDir != "" {
+		env = append(env, corev1.EnvVar{Name: kubeadmPatchesDirEnv, Value: kubeadmPatchesDir})
+	}
+	return env
 }
 
 func boolEnv(b bool) string {
@@ -337,7 +367,7 @@ func buildUpgradeJob(
 			{Name: "KUBELET_SHA256", Value: sums.kubelet},
 			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
-		}, ignorePreflightEnv()...),
+		}, kubeadmSettingsEnv()...),
 	})
 }
 
@@ -406,7 +436,7 @@ func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA, clusterConfig 
 			{Name: "PREFLIGHT_MODE", Value: mode},
 			{Name: "KUBEADM_SHA256", Value: kubeadmSHA},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
-		}, append(ignorePreflightEnv(), pullEnv...)...),
+		}, append(kubeadmSettingsEnv(), pullEnv...)...),
 	})
 }
 

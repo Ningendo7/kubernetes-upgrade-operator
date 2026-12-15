@@ -36,6 +36,9 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Comma-separated kubeadm preflight checks the cluster admin chose to
 # ignore on every node (see SetIgnorePreflightErrors); empty ignores none.
 export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
+# The directory of kubeadm patches the cluster was set up with (see
+# SetKubeadmPatchesDir), passed to kubeadm upgrade where this node has it.
+export KUBEADM_PATCHES_DIR="${KUBEADM_PATCHES_DIR:-}"
 # The exit code the upgrade Job's podFailurePolicy fails the Job on at once,
 # instead of retrying (see run_kubeadm).
 export KUBEADM_ROLLED_BACK_EXIT="${KUBEADM_ROLLED_BACK_EXIT:?KUBEADM_ROLLED_BACK_EXIT must be set}"
@@ -122,6 +125,29 @@ BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
 # not restart kubelet again, or the two can keep re-triggering each other.
 KUBE_VERSION="${TARGET_VERSION#v}"
 
+CURRENT_KUBELET="$(kubelet --version 2>/dev/null | awk "{print \$2}" || true)"
+# The kubelet is replaced the way it was installed. One no package owns -
+# installed as a plain binary, as in the kubeadm docs for hosts without a
+# package manager, and in Kind node images - is replaced in place by the
+# release binary: installing the package over it would leave two kubelets
+# and pull in dependencies the host never had.
+KUBELET_BIN="$(readlink -f "$(command -v kubelet)")"
+KUBELET_PKG=none
+if command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; then
+  KUBELET_PKG=deb
+elif command -v rpm >/dev/null 2>&1 && rpm -qf "${KUBELET_BIN}" >/dev/null 2>&1; then
+  KUBELET_PKG=rpm
+fi
+# A kubelet an rpm owns cannot be upgraded yet: the repository the kubeadm
+# docs set up excludes it from dnf and serves one minor version. Found only
+# at the kubelet step, the node would already run the new control plane
+# with its old kubelet, so it is refused before kubeadm changes anything.
+# Preflight refuses such a node too; this covers one that joined since.
+if [ "${KUBELET_PKG}" = "rpm" ] && [ "${CURRENT_KUBELET#v}" != "${KUBE_VERSION}" ]; then
+  echo "the kubelet on $(hostname) is installed from the rpm package $(rpm -qf "${KUBELET_BIN}"), which this operator cannot upgrade yet; nothing on the node was changed" >&2
+  exit 1
+fi
+
 if [ "${UPGRADE_MODE}" != "none" ]; then
   # Replaced where it is, not always in /usr/bin: a kubeadm installed by
   # hand usually lives in /usr/local/bin, which comes first on PATH, so a
@@ -160,6 +186,12 @@ if [ "${UPGRADE_MODE}" != "none" ]; then
   else
     set --
   fi
+  # kubeadm applies patches only when it is given them; otherwise it writes
+  # the static Pod manifests and kubelet configuration of this node again
+  # without them. A node without the directory has none to keep.
+  if [ -n "${KUBEADM_PATCHES_DIR}" ] && [ -d "${KUBEADM_PATCHES_DIR}" ]; then
+    set -- "$@" "--patches=${KUBEADM_PATCHES_DIR}"
+  fi
   if [ "${UPGRADE_MODE}" = "apply" ]; then
     run_kubeadm "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y "$@"
   else
@@ -172,19 +204,6 @@ if [ "${UPGRADE_KUBELET}" != "true" ]; then
   exit 0
 fi
 
-CURRENT_KUBELET="$(kubelet --version 2>/dev/null | awk "{print \$2}" || true)"
-# The kubelet is replaced the way it was installed. One no package owns -
-# installed as a plain binary, as in the kubeadm docs for hosts without a
-# package manager, and in Kind node images - is replaced in place by the
-# release binary: installing the package over it would leave two kubelets
-# and pull in dependencies the host never had.
-KUBELET_BIN="$(readlink -f "$(command -v kubelet)")"
-KUBELET_PKG=none
-if command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; then
-  KUBELET_PKG=deb
-elif command -v rpm >/dev/null 2>&1 && rpm -qf "${KUBELET_BIN}" >/dev/null 2>&1; then
-  KUBELET_PKG=rpm
-fi
 if [ "${CURRENT_KUBELET#v}" = "${KUBE_VERSION}" ]; then
   echo "kubelet ${TARGET_VERSION} already installed; skipping package install"
 elif [ "${KUBELET_PKG}" = "none" ]; then
@@ -388,10 +407,8 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
 
   dpkg_install /tmp/kubelet.new.deb
   rm -f /tmp/kubelet.new.deb
-elif command -v dnf >/dev/null 2>&1; then
-  dnf install -y "kubelet-${KUBE_VERSION}"
 else
-  echo "kubelet at ${KUBELET_BIN} comes from an rpm, but dnf is not installed to upgrade it" >&2
+  echo "kubelet at ${KUBELET_BIN} comes from an rpm, which this operator cannot upgrade yet" >&2
   exit 1
 fi
 

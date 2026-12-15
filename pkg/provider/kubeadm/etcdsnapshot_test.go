@@ -317,46 +317,9 @@ func TestEtcdSnapshotRoomScript(t *testing.T) {
 		t.Skip("sh not available")
 	}
 	run := func(t *testing.T, dir, data, kubeadmDir string, env ...string) (string, error) {
-		cmd := exec.CommandContext(t.Context(), sh, "-c", etcdSnapshotRoomScript, "room")
-		cmd.Env = append(os.Environ(), append([]string{
-			"SNAPSHOT_DIR=" + dir, "UPGRADE_PREFIX=up-1234abcd-", "ETCD_DATA=" + data,
-			"KUBEADM_DIR=" + kubeadmDir, "KEEP_OTHERS=2",
-		}, env...)...)
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return runRoomScript(t, sh, dir, data, kubeadmDir, env...)
 	}
-	// setup returns a snapshot directory, an etcd data directory with a
-	// 4 KiB database and walKiB of log, and a directory beside them.
-	setup := func(t *testing.T, walKiB int) (dir, data, kubeadmDir string) {
-		dir = t.TempDir()
-		data = t.TempDir()
-		kubeadmDir = t.TempDir()
-		for name, size := range map[string]int{"member/snap/db": 4096, "member/wal/0.wal": walKiB * 1024} {
-			p := filepath.Join(data, name)
-			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		files := []string{
-			"up-1234abcd-v1.32.9.db", // this upgrade's first hop, the oldest
-			"old-1-v1.30.1.db", "old-2-v1.30.2.db", "old-3-v1.31.1.db", "old-4-v1.31.2.db",
-			"cut-v1.31.3.db.part", "notes.txt",
-		}
-		for i, f := range files {
-			p := filepath.Join(dir, f)
-			if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			at := time.Now().Add(time.Duration(i-len(files)) * time.Hour)
-			if err := os.Chtimes(p, at, at); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return dir, data, kubeadmDir
-	}
+	setup := roomScriptFixture
 
 	t.Run("makes room", func(t *testing.T) {
 		dir, data, kubeadmDir := setup(t, 0)
@@ -447,4 +410,50 @@ func TestEtcdSnapshotRoomScript(t *testing.T) {
 			t.Errorf("want a refusal, got %v\n%s", err, out)
 		}
 	})
+}
+
+// runRoomScript runs the room check with sh against a snapshot directory,
+// an etcd data directory and a directory standing for /etc/kubernetes.
+func runRoomScript(t *testing.T, sh, dir, data, kubeadmDir string, env ...string) (string, error) {
+	cmd := exec.CommandContext(t.Context(), sh, "-c", etcdSnapshotRoomScript, "room")
+	cmd.Env = append(os.Environ(), append([]string{
+		"SNAPSHOT_DIR=" + dir, "UPGRADE_PREFIX=up-1234abcd-", "ETCD_DATA=" + data,
+		"KUBEADM_DIR=" + kubeadmDir, "KEEP_OTHERS=2",
+	}, env...)...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// roomScriptFixture returns a snapshot directory holding snapshots of this
+// upgrade and others, an etcd data directory with a 4 KiB database and
+// walKiB of log, and a directory beside them.
+func roomScriptFixture(t *testing.T, walKiB int) (dir, data, kubeadmDir string) {
+	dir = t.TempDir()
+	data = t.TempDir()
+	kubeadmDir = t.TempDir()
+	for name, size := range map[string]int{"member/snap/db": 4096, "member/wal/0.wal": walKiB * 1024} {
+		p := filepath.Join(data, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := []string{
+		"up-1234abcd-v1.32.9.db", // this upgrade's first hop, the oldest
+		"old-1-v1.30.1.db", "old-2-v1.30.2.db", "old-3-v1.31.1.db", "old-4-v1.31.2.db",
+		"cut-v1.31.3.db.part", "notes.txt",
+	}
+	for i, f := range files {
+		p := filepath.Join(dir, f)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().Add(time.Duration(i-len(files)) * time.Hour)
+		if err := os.Chtimes(p, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir, data, kubeadmDir
 }

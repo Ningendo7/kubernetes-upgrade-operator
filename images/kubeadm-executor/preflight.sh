@@ -21,6 +21,9 @@ export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Checks the cluster admin chose to ignore, the same ones upgrade.sh
 # ignores, so preflight passes exactly when the upgrade's checks will.
 export KUBEADM_IGNORE_PREFLIGHT_ERRORS="${KUBEADM_IGNORE_PREFLIGHT_ERRORS:-}"
+# The directory of kubeadm patches the upgrade passes to kubeadm (see
+# SetKubeadmPatchesDir); empty when none is set.
+export KUBEADM_PATCHES_DIR="${KUBEADM_PATCHES_DIR:-}"
 # Set only on a control-plane node: the ClusterConfiguration from the
 # cluster's kubeadm-config, from which the target control-plane images are
 # listed and pulled (see below), and how long pulling them may take.
@@ -53,6 +56,42 @@ case "$(uname -m)" in
 esac
 
 BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
+
+# The node checks below need no kubeadm, so they run first.
+#
+# The kubelet is replaced the way it was installed (see upgrade.sh). One an
+# rpm owns cannot be upgraded yet: the repository the kubeadm docs set up
+# excludes it from dnf and serves one minor version, so the upgrade would
+# run kubeadm on the node and then fail to install its kubelet, leaving it
+# half upgraded. This cannot be ignored.
+KUBELET_BIN="$(readlink -f "$(command -v kubelet)")"
+if ! { command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; } &&
+  command -v rpm >/dev/null 2>&1 && KUBELET_RPM="$(rpm -qf "${KUBELET_BIN}" 2>/dev/null)"; then
+  echo "the kubelet on $(hostname) is installed from the rpm package ${KUBELET_RPM}, which this operator cannot upgrade yet; leave its node group out of the upgrade, or upgrade it by hand" >&2
+  exit 1
+fi
+
+# kubeadm applies patches only when it is given them. Upgrading a node set
+# up with patches without them writes its static Pod manifests and kubelet
+# configuration again from the cluster configuration alone, so whatever
+# the patches changed is lost. The upgrade passes KUBEADM_PATCHES_DIR to
+# kubeadm; with it unset, a node with patches where kubeadm keeps them by
+# convention is refused, unless the KubeadmPatches check is ignored. Only
+# files kubeadm would apply count: those directly in the directory, named
+# after something it patches, in JSON or YAML.
+if [ -z "${KUBEADM_PATCHES_DIR}" ]; then
+  PATCHES="$(find /etc/kubernetes/patches -mindepth 1 -maxdepth 1 -type f 2>/dev/null | sed "s|.*/||" |
+    grep -E "^(etcd|kube-apiserver|kube-controller-manager|kube-scheduler|kubeletconfiguration|corednsdeployment).*[.](json|yaml)$" |
+    sort | tr "\n" " ")"
+  if [ -n "${PATCHES}" ]; then
+    # The fix comes first, so a long list is what a shortened message loses.
+    PATCHES_PROBLEM="set KUBEADM_PATCHES_DIR=/etc/kubernetes/patches on the manager, or kubeadm upgrade drops the kubeadm patches on $(hostname): ${PATCHES% }"
+    case ",$(printf "%s" "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" | tr "[:upper:]" "[:lower:]")," in
+      *,kubeadmpatches,*) echo "[WARNING KubeadmPatches]: ${PATCHES_PROBLEM}" ;;
+      *) echo "[ERROR KubeadmPatches]: ${PATCHES_PROBLEM}" >&2; exit 1 ;;
+    esac
+  fi
+fi
 
 # The target kubeadm goes in a private temporary directory, never over the
 # installed one: this Job must leave the node as it found it. Not under

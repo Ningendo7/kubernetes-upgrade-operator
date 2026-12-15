@@ -273,6 +273,13 @@ func main() {
 		}
 		setupLog.Info("Ignoring kubeadm preflight checks on every node", "checks", value)
 	}
+	if value := os.Getenv("KUBEADM_PATCHES_DIR"); value != "" {
+		if err := kubeadm.SetKubeadmPatchesDir(value); err != nil {
+			setupLog.Error(err, "Invalid KUBEADM_PATCHES_DIR")
+			os.Exit(1)
+		}
+		setupLog.Info("Passing kubeadm patches to kubeadm upgrade on every node that has them", "directory", value)
+	}
 
 	if err := (&controller.KubernetesUpgradeReconciler{
 		Client:            mgr.GetClient(),

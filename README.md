@@ -36,7 +36,7 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 
 - **Images:** a release's chart runs that release's images, `ghcr.io/ningendo7/kubernetes-upgrade-operator` and `ghcr.io/ningendo7/kubernetes-upgrade-operator-executor`, both tagged `v<version>` and selected by digest as well, so moving the tag later cannot change what an install runs. `manager.image` sets the manager and `executor.image` the executor. The executor's tag follows the manager's unless set, so both come from one release. Setting either tag drops the release's digests, since that selects another image. The chart in the repository (`./charts/chart`) is version `0.0.0-dev` and defaults both to `latest`.
 - **Verifying a release:** both images and the chart are signed with cosign; see [SECURITY.md](SECURITY.md#verifying-a-release).
-- **Settings:** `manager.envOverrides` sets the manager's environment, for example `KUBEADM_IGNORE_PREFLIGHT_ERRORS` or the download mirrors described in SECURITY.md.
+- **Settings:** `manager.envOverrides` sets the manager's environment, for example `KUBEADM_IGNORE_PREFLIGHT_ERRORS`, `KUBEADM_PATCHES_DIR` for a cluster set up with kubeadm patches (see [docs/operating.md](docs/operating.md#kubeadm-patches)), or the download mirrors described in SECURITY.md.
 - **Without Helm:** each GitHub Release attaches `install.yaml`, the same objects with that release's images, by tag and digest: `kubectl apply -f install.yaml`. From a checkout, `kustomize build config/executor` and `kustomize build config/default` produce them; apply both.
 
 ## Provider support
@@ -55,8 +55,7 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 - Kubeadm clusters on AWS that run the AWS cloud provider: their nodes look like Auto Scaling Group nodes, so each one needs the `upgrade.k8s-upgrade-operator/provider-override: Kubeadm` annotation.
 - etcd that does not run on the control-plane nodes (external etcd): the control-plane upgrade never starts.
 - API servers on a port other than 6443, or reached over IPv6.
-- Kubelets installed from RPM packages.
-- Clusters customised with kubeadm patches (`kubeadm init --patches`): the patches are not applied again, so upgraded nodes lose them.
+- Kubelets installed from RPM packages: preflight refuses such a node before any node changes.
 - Windows nodes: leave them out with `spec.scope.nodeSelector`.
 - Rolling back: a failed upgrade stops and waits for a human. Restoring etcd from the snapshots the operator takes is a manual procedure.
 - The chart ships no Prometheus alert rules or Grafana dashboard. Both are in `config/prometheus` and `config/grafana`.
