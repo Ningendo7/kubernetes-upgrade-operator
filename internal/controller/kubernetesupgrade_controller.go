@@ -95,6 +95,9 @@ const (
 	// waitingConditionType is True while the upgrade is queued behind
 	// another one holding the mutual-exclusion lease.
 	waitingConditionType = "Waiting"
+	// settingsRejectedConditionType is True while an edit to the upgrade's
+	// settings is not applied to its groups because it is invalid.
+	settingsRejectedConditionType = "SettingsRejected"
 	// drainStuckConditionType is True while draining a node has been
 	// blocked past the drain timeout, on the group and on its upgrade.
 	drainStuckConditionType = "DrainStuck"

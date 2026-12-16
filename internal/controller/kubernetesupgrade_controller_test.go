@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/discovery"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -649,16 +650,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 
 		ctx := context.Background()
 
-		serverMinor := func() (uint64, uint64, string) {
-			discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
-			Expect(err).NotTo(HaveOccurred())
-			serverVersion, err := discoveryClient.ServerVersion()
-			Expect(err).NotTo(HaveOccurred())
-			v, err := k8sutil.ParseVersion(serverVersion.GitVersion)
-			Expect(err).NotTo(HaveOccurred())
-			return v.Major(), v.Minor(), serverVersion.GitVersion
-		}
-
 		createNodeAtServerVersion := func(name string) {
 			_, _, version := serverMinor()
 			node := &corev1.Node{Name: name}
@@ -857,22 +848,40 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			}, "every node group is skipped")
 		})
 
-		// A malformed maxUnavailable would otherwise fail every attempt to
-		// pick a batch, with nothing in any status to say why.
-		It("fails a malformed maxUnavailable before planning anything", func() {
+		// Edits reach running groups, so a malformed maxUnavailable is
+		// refused when it is written where the schema can afford the check:
+		// in a running group it would fail every attempt to pick the next
+		// batch. The check costs too much on each groupOverrides entry, so
+		// there a malformed one fails the upgrade before it plans anything.
+		It("rejects a malformed maxUnavailable", func() {
 			createNodeAtServerVersion("max-unavailable-node")
 			major, minor, _ := serverMinor()
 			target := fmt.Sprintf("v%d.%d.0", major, minor+1)
-			bad := intstr.FromString("50")
-			expectSpecFailedWith("bad-default-test", upgradev1alpha1.KubernetesUpgradeSpec{
-				TargetVersion: target,
-				Defaults:      &upgradev1alpha1.UpgradeDefaults{MaxUnavailable: &bad},
-			}, `spec.defaults: maxUnavailable "50" must be a count of 0 or more, or a percentage`)
-			over := intstr.FromString("150%")
 			expectSpecFailedWith("bad-override-test", upgradev1alpha1.KubernetesUpgradeSpec{
-				TargetVersion:  target,
-				GroupOverrides: []upgradev1alpha1.NodeGroupOverride{{GroupName: "workers", MaxUnavailable: &over}},
+				TargetVersion: target,
+				GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
+					{GroupName: "workers", MaxUnavailable: ptr.To(intstr.FromString("150%"))}},
 			}, `spec.groupOverrides[workers]: maxUnavailable "150%"`)
+			for name, spec := range map[string]upgradev1alpha1.KubernetesUpgradeSpec{
+				"bad-default-test": {TargetVersion: target,
+					Defaults: &upgradev1alpha1.UpgradeDefaults{MaxUnavailable: ptr.To(intstr.FromString("50"))}},
+				"bad-count-test": {TargetVersion: target,
+					Defaults: &upgradev1alpha1.UpgradeDefaults{MaxUnavailable: ptr.To(intstr.FromInt32(-1))}},
+			} {
+				err := k8sClient.Create(ctx, &upgradev1alpha1.KubernetesUpgrade{Name: name, Spec: spec})
+				Expect(err).To(HaveOccurred(), name)
+				Expect(err.Error()).To(ContainSubstring("maxUnavailable must be a count of 0 or more"), name)
+			}
+			for _, v := range []intstr.IntOrString{intstr.FromInt32(0), intstr.FromInt32(3), intstr.FromString("100%"),
+				intstr.FromString("5%")} {
+				ku := &upgradev1alpha1.KubernetesUpgrade{Name: "good-max-unavailable-test", Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: target, Paused: true, Defaults: &upgradev1alpha1.UpgradeDefaults{MaxUnavailable: &v}}}
+				Expect(k8sClient.Create(ctx, ku)).To(Succeed(), v.String())
+				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+				Eventually(func() bool {
+					return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
+				}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
+			}
 		})
 
 		It("rejects changing targetVersion after creation", func() {
@@ -908,6 +917,226 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				got.Spec.TargetVersion = ku.Spec.TargetVersion
 				return k8sClient.Update(ctx, &got)
 			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+		})
+	})
+
+	Context("When an upgrade's spec is edited after it has started", func() {
+		ctx := context.Background()
+
+		// Settings that decide what is upgraded or how cannot change under
+		// groups already part way through; the tunables can. Before the
+		// upgrade starts, while it is queued, everything can.
+		It("rejects changing strategy, skip or skipEtcdSnapshot, and accepts the tunables", func() {
+			major, minor, _ := serverMinor()
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "locked-once-started-test",
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: fmt.Sprintf("v%d.%d.0", major, minor+1),
+					Paused:        true,
+					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
+						{GroupName: "pool-a", Strategy: ptr.To(upgradev1alpha1.StrategyInPlace)},
+						{GroupName: "pool-b", BatchSize: ptr.To(int32(1))},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ku))).To(Succeed())
+			})
+			// edit retries a write that lost a race with the controller's own
+			// writes, and returns the first answer that is not a conflict.
+			edit := func(change func(*upgradev1alpha1.KubernetesUpgrade)) error {
+				for {
+					var got upgradev1alpha1.KubernetesUpgrade
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+						return err
+					}
+					change(&got)
+					if err := k8sClient.Update(ctx, &got); !apierrors.IsConflict(err) {
+						return err
+					}
+				}
+			}
+			editEventually := func(change func(*upgradev1alpha1.KubernetesUpgrade)) {
+				Eventually(func() error { return edit(change) }, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+			}
+			setStrategy := func(s upgradev1alpha1.NodeGroupStrategy) func(*upgradev1alpha1.KubernetesUpgrade) {
+				return func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides[0].Strategy = &s }
+			}
+
+			// Queued: not started yet.
+			editEventually(setStrategy(upgradev1alpha1.StrategyReplace))
+			editEventually(setStrategy(upgradev1alpha1.StrategyInPlace))
+
+			Eventually(func() error {
+				var got upgradev1alpha1.KubernetesUpgrade
+				if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+					return err
+				}
+				got.Status.Phase = upgradev1alpha1.PhaseWorkersUpgrade
+				return k8sClient.Status().Update(ctx, &got)
+			}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			for _, tc := range []struct {
+				name, want string
+				change     func(*upgradev1alpha1.KubernetesUpgrade)
+			}{
+				{"change a strategy", "groupOverrides[].strategy cannot change", setStrategy(upgradev1alpha1.StrategyReplace)},
+				{"drop an override with a strategy", "groupOverrides[].strategy cannot change",
+					func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides = k.Spec.GroupOverrides[1:] }},
+				{"skip a group", "groupOverrides[].skip cannot change",
+					func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides[1].Skip = ptr.To(true) }},
+				{"skip the etcd snapshot", "safety.skipEtcdSnapshot cannot change",
+					func(k *upgradev1alpha1.KubernetesUpgrade) {
+						k.Spec.Safety = &upgradev1alpha1.SafetyPolicy{SkipEtcdSnapshot: true}
+					}},
+			} {
+				err := edit(tc.change)
+				Expect(err).To(HaveOccurred(), tc.name)
+				Expect(err.Error()).To(ContainSubstring(tc.want), tc.name)
+			}
+
+			editEventually(func(k *upgradev1alpha1.KubernetesUpgrade) {
+				k.Spec.Defaults = &upgradev1alpha1.UpgradeDefaults{
+					BatchSize: ptr.To(int32(3)), ForceDrainAfterTimeout: ptr.To(true), DrainTimeoutSeconds: ptr.To(int32(60)),
+				}
+				k.Spec.GroupOverrides[1].BatchSize = ptr.To(int32(2))
+				k.Spec.GroupOverrides[1].Pause = ptr.To(true)
+				k.Spec.Safety = &upgradev1alpha1.SafetyPolicy{ControlPlaneHealthTimeoutSeconds: ptr.To(int32(60))}
+				// The same overrides in another order change nothing.
+				k.Spec.GroupOverrides[0], k.Spec.GroupOverrides[1] = k.Spec.GroupOverrides[1], k.Spec.GroupOverrides[0]
+			})
+		})
+
+		// An edit reaches a group already part way through and changes what
+		// it does next: a larger batch size takes the rest of the nodes in
+		// one batch, and a node-ready timeout shorter than the batch has
+		// already waited fails it at once.
+		It("applies edited settings to a group already upgrading", func() {
+			major, minor, version := serverMinor()
+			target := fmt.Sprintf("v%d.%d.0", major, minor+1)
+			names := []string{"live-edit-1", "live-edit-2", "live-edit-3"}
+			for _, name := range names {
+				node := &corev1.Node{Name: name}
+				Expect(k8sClient.Create(ctx, node)).To(Succeed())
+				node.Status = corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: version},
+				}
+				Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, node))).To(Succeed())
+				})
+			}
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "live-edit-test",
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: target,
+					Defaults:      &upgradev1alpha1.UpgradeDefaults{BatchSize: ptr.To(int32(1))},
+				},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, ku))).To(Succeed())
+				Eventually(func() bool {
+					return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
+				}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
+			})
+			childKey := types.NamespacedName{Name: childName(ku.Name, "workers")}
+			// inFlight names the group's nodes whose batch has started and
+			// not finished. Nothing upgrades their kubelets here, so a
+			// batch waits in verification until the test moves it on.
+			inFlight := func(g Gomega) []string {
+				var child upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, childKey, &child)).To(Succeed())
+				var names []string
+				for _, np := range child.Status.NodeProgress {
+					if np.StartedAt != nil && np.CompletedAt == nil {
+						names = append(names, np.Name)
+					}
+				}
+				return names
+			}
+			editUpgrade := func(change func(*upgradev1alpha1.KubernetesUpgrade)) {
+				Eventually(func() error {
+					var got upgradev1alpha1.KubernetesUpgrade
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+						return err
+					}
+					change(&got)
+					return k8sClient.Update(ctx, &got)
+				}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+			}
+
+			By("waiting for the first batch of one node")
+			var first []string
+			Eventually(func(g Gomega) {
+				first = inFlight(g)
+				g.Expect(first).To(HaveLen(1))
+			}, 60*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			By("raising the batch size while that batch waits")
+			editUpgrade(func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.Defaults.BatchSize = ptr.To(int32(3)) })
+			Eventually(func(g Gomega) {
+				var child upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, childKey, &child)).To(Succeed())
+				g.Expect(child.Spec.BatchSize).To(Equal(ptr.To(int32(3))))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			Expect(inFlight(Default)).To(Equal(first), "a running batch must not grow")
+
+			By("holding back an edit the schema could not check, until it is fixed")
+			editUpgrade(func(k *upgradev1alpha1.KubernetesUpgrade) {
+				k.Spec.Defaults.BatchSize = ptr.To(int32(2))
+				k.Spec.GroupOverrides = []upgradev1alpha1.NodeGroupOverride{
+					{GroupName: "workers", MaxUnavailable: ptr.To(intstr.FromString("150%"))}}
+			})
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, settingsRejectedConditionType)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Message).To(ContainSubstring(`spec.groupOverrides[workers]: maxUnavailable "150%"`))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			Consistently(func(g Gomega) {
+				var child upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, childKey, &child)).To(Succeed())
+				g.Expect(child.Spec.BatchSize).To(Equal(ptr.To(int32(3))), "no part of a rejected edit is applied")
+				g.Expect(child.Spec.MaxUnavailable).To(BeNil())
+			}, 3*time.Second, 250*time.Millisecond).Should(Succeed())
+			editUpgrade(func(k *upgradev1alpha1.KubernetesUpgrade) {
+				k.Spec.Defaults.BatchSize = ptr.To(int32(3))
+				k.Spec.GroupOverrides = nil
+			})
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(meta.FindStatusCondition(got.Status.Conditions, settingsRejectedConditionType)).To(BeNil())
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			By("finishing the first batch: the other two nodes start together")
+			var node corev1.Node
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: first[0]}, &node)).To(Succeed())
+			node.Status.NodeInfo.KubeletVersion = target
+			Expect(k8sClient.Status().Update(ctx, &node)).To(Succeed())
+			rest := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == first[0] })
+			Eventually(func(g Gomega) {
+				g.Expect(inFlight(g)).To(ConsistOf(rest))
+			}, 60*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			By("shortening the node-ready timeout below what that batch has waited")
+			time.Sleep(2 * time.Second)
+			editUpgrade(func(k *upgradev1alpha1.KubernetesUpgrade) {
+				k.Spec.Defaults.NodeReadyTimeoutSeconds = ptr.To(int32(1))
+			})
+			Eventually(func(g Gomega) {
+				var child upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, childKey, &child)).To(Succeed())
+				g.Expect(child.Status.Phase).To(Equal(upgradev1alpha1.NGFailed))
+				g.Expect(child.Status.Message).To(ContainSubstring("(limit 1s)"))
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhaseFailed))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 		})
 	})
 
@@ -1549,4 +1778,16 @@ func expectRecreatedOnce(parent, group string) func(*upgradeSim, versions) {
 			g.Expect(reasons).NotTo(ContainElement("GroupDiscovered"))
 		}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 	}
+}
+
+// serverMinor returns the envtest API server's major and minor version,
+// and its full version.
+func serverMinor() (uint64, uint64, string) {
+	discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
+	Expect(err).NotTo(HaveOccurred())
+	serverVersion, err := discoveryClient.ServerVersion()
+	Expect(err).NotTo(HaveOccurred())
+	v, err := k8sutil.ParseVersion(serverVersion.GitVersion)
+	Expect(err).NotTo(HaveOccurred())
+	return v.Major(), v.Minor(), serverVersion.GitVersion
 }

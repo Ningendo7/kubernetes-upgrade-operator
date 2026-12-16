@@ -108,15 +108,12 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 		})
 	})
 
-	// Picking a batch would otherwise fail on every pass, with nothing in
-	// the group's status to say why.
+	// Picking a batch would otherwise fail on every pass, and a running
+	// group takes edits to its settings, so a malformed value is refused
+	// when it is written.
 	Context("When a group's maxUnavailable is malformed", func() {
-		It("fails the group with the reason before touching any node", func() {
+		It("is refused by the API", func() {
 			ctx := context.Background()
-			node := &corev1.Node{Name: "envtest-bad-max-unavailable"}
-			Expect(k8sClient.Create(ctx, node)).To(Succeed())
-			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
-
 			bad := intstr.FromString("half")
 			group := &upgradev1alpha1.NodeGroupUpgrade{
 				Name: "bad-max-unavailable",
@@ -125,23 +122,14 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					Role:           upgradev1alpha1.RoleWorker,
 					Provider:       upgradev1alpha1.ProviderKubeadm,
 					Strategy:       upgradev1alpha1.StrategyInPlace,
-					Nodes:          []string{node.Name},
+					Nodes:          []string{"envtest-bad-max-unavailable"},
 					MaxUnavailable: &bad,
 				},
 			}
 			setParent(group, createInertParent(ctx, "bad-max-unavailable"))
-			Expect(k8sClient.Create(ctx, group)).To(Succeed())
-			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
-
-			Eventually(func(g Gomega) {
-				var got upgradev1alpha1.NodeGroupUpgrade
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(group), &got)).To(Succeed())
-				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.NGFailed))
-				g.Expect(got.Status.Message).To(ContainSubstring(`maxUnavailable "half"`))
-			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
-			var n corev1.Node
-			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(node), &n)).To(Succeed())
-			Expect(n.Spec.Unschedulable).To(BeFalse())
+			err := k8sClient.Create(ctx, group)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("maxUnavailable must be a count of 0 or more"))
 		})
 	})
 

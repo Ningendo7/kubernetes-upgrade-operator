@@ -117,6 +117,10 @@ spec:
                   or a percentage of the group, rounded down but never below one node.
                   Ignored when batchSize is set.
                 x-kubernetes-int-or-string: true
+                x-kubernetes-validations:
+                - message: maxUnavailable must be a count of 0 or more, or a percentage
+                    from 0% to 100%
+                  rule: 'type(self) == int ? self >= 0 : self.matches(''^(100|[1-9]?[0-9])%$'')'
               nodeReadyTimeoutSeconds:
                 default: 600
                 description: |-
@@ -256,6 +260,7 @@ spec:
                 enum:
                 - InPlace
                 - Replace
+                maxLength: 16
                 type: string
               targetVersion:
                 description: targetVersion is always a single-minor-version hop, set

@@ -45,6 +45,7 @@ const (
 
 // NodeGroupStrategy is how nodes in this group get upgraded.
 // +kubebuilder:validation:Enum=InPlace;Replace
+// +kubebuilder:validation:MaxLength=16
 type NodeGroupStrategy string
 
 const (
@@ -93,6 +94,7 @@ type NodeGroupUpgradeSpec struct {
 	// or a percentage of the group, rounded down but never below one node.
 	// Ignored when batchSize is set.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(100|[1-9]?[0-9])%$')",message="maxUnavailable must be a count of 0 or more, or a percentage from 0% to 100%"
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// drain controls how each node is drained before its kubelet is upgraded.
 	// +optional

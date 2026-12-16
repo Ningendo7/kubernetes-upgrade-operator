@@ -166,10 +166,11 @@ An upgrade that waits has not failed, and its conditions say why. Check them on 
 | `Waiting` | Another upgrade holds the lease that lets one run at a time. | Nothing: it starts when that one ends. |
 | `Paused` | `spec.paused` is set. | Set it to `false`. |
 | `GroupPaused` | A group is paused, by `spec.groupOverrides[].pause`, or because its provider was only guessed (`HeuristicClassification`). | Unpause it, or confirm the guess with a `strategy` override for the group or the node's `upgrade.k8s-upgrade-operator/provider-override` annotation. |
-| `DrainStuck` | Draining a node has been blocked past the drain timeout, usually by a PodDisruptionBudget or a Pod no controller manages. | See [operating.md](operating.md#keeping-the-api-and-workloads-available-during-an-upgrade). |
+| `DrainStuck` | Draining a node has been blocked past the drain timeout, usually by a PodDisruptionBudget or a Pod no controller manages. | See [operating.md](operating.md#keeping-the-api-and-workloads-available-during-an-upgrade). To force it through, set `spec.defaults.forceDrainAfterTimeout: true` on the running upgrade; it applies to the stuck drain at once. |
 | `WaitingForControlPlane` | A worker group's next batch waits for a control-plane node to catch up. | Nothing, unless the control plane is stuck too. |
 | `Postchecks` (`Unknown`) | After a hop, a check of the upgraded cluster has not passed (`Reason=Unhealthy`, with the check's reason), or has passed and must keep passing for a minute (`Holding`). | Act on the reason. The upgrade fails if the checks have not passed and held within 30 minutes. |
 | `Halted` | A group starts no further batch; the reason says why. | Act on the reason. |
+| `SettingsRejected` | An edit to the running upgrade's settings is invalid, so no group got it; the groups keep the settings they had. | Fix the spec as the message says. |
 | `Orphaned` | No `KubernetesUpgrade` owns the group, so nothing runs it. | Delete the group. |
 
 A control-plane group whose health check does not pass, such as etcd quorum or an API server not yet serving the new version, shows the reason in its `status.message` while it waits, and fails once `controlPlaneHealthTimeoutSeconds` has passed.

@@ -22,8 +22,11 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -309,5 +312,44 @@ func TestBuildDesiredChild_PassesTheDrainDefaultsOn(t *testing.T) {
 	})
 	if d := child.Spec.Drain; d.TimeoutSeconds == nil || *d.TimeoutSeconds != timeout || !d.Force || !d.EvictUnmanagedPods {
 		t.Errorf("drain = %+v, want the timeout, force and evictUnmanagedPods from the defaults", d)
+	}
+}
+
+// TestCopyTunables: every setting that may change under a running group is
+// copied from the upgrade's current spec, so none of them silently waits
+// for the next hop, and nothing else of the running group changes.
+func TestCopyTunables(t *testing.T) {
+	child := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+		TargetVersion: "v1.31.14", Strategy: upgradev1alpha1.StrategyInPlace, Nodes: []string{"w-1"}, Hold: false,
+		BatchSize: ptr.To(int32(1)),
+		Drain:     upgradev1alpha1.DrainPolicy{GracePeriodSeconds: ptr.To(int32(30))},
+	}}
+	desired := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+		TargetVersion: "v1.32.0", Strategy: upgradev1alpha1.StrategyReplace, Nodes: []string{"w-1", "w-2"}, Hold: true,
+		MaxUnavailable:                   ptr.To(intstr.FromString("50%")),
+		NodeReadyTimeoutSeconds:          ptr.To(int32(60)),
+		ControlPlaneHealthTimeoutSeconds: ptr.To(int32(120)),
+		Drain: upgradev1alpha1.DrainPolicy{
+			TimeoutSeconds: ptr.To(int32(20)), Force: true, EvictUnmanagedPods: true,
+		},
+	}}
+
+	if !copyTunables(child, desired) {
+		t.Fatal("expected a change to be reported")
+	}
+	want := upgradev1alpha1.NodeGroupUpgradeSpec{
+		TargetVersion: "v1.31.14", Strategy: upgradev1alpha1.StrategyInPlace, Nodes: []string{"w-1"}, Hold: false,
+		MaxUnavailable:                   ptr.To(intstr.FromString("50%")),
+		NodeReadyTimeoutSeconds:          ptr.To(int32(60)),
+		ControlPlaneHealthTimeoutSeconds: ptr.To(int32(120)),
+		Drain: upgradev1alpha1.DrainPolicy{
+			GracePeriodSeconds: ptr.To(int32(30)), TimeoutSeconds: ptr.To(int32(20)), Force: true, EvictUnmanagedPods: true,
+		},
+	}
+	if !equality.Semantic.DeepEqual(child.Spec, want) {
+		t.Errorf("got spec %+v\nwant %+v", child.Spec, want)
+	}
+	if copyTunables(child, desired) {
+		t.Error("expected no change reported when the settings already match")
 	}
 }

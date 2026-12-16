@@ -49,19 +49,29 @@ type KubernetesUpgradeSpec struct {
 	Scope *UpgradeScope `json:"scope,omitempty"`
 
 	// defaults are cluster-wide fallbacks inherited by every discovered
-	// NodeGroupUpgrade child unless overridden per-group.
+	// NodeGroupUpgrade child unless overridden per-group. Edits take effect
+	// on groups already running: a batch size from the next batch, drain
+	// settings at the next look at a drain, timeouts at the next check. A
+	// shorter timeout that has already run out acts at once: a stuck drain
+	// is forced (with forceDrainAfterTimeout) and a waiting batch fails.
 	// +optional
 	Defaults *UpgradeDefaults `json:"defaults,omitempty"`
 
 	// groupOverrides lets you tweak a specific *discovered* node group
 	// (matched by groupName) without hand-authoring the whole child object.
-	// At most one override per group.
+	// At most one override per group. batchSize, maxUnavailable and pause
+	// take effect on a running group as defaults do; strategy and skip
+	// cannot change once the upgrade has started.
+	// +kubebuilder:validation:MaxItems=64
 	// +listType=map
 	// +listMapKey=groupName
 	// +optional
 	GroupOverrides []NodeGroupOverride `json:"groupOverrides,omitempty"`
 
 	// safety holds cluster-wide guardrails for the upgrade.
+	// controlPlaneHealthTimeoutSeconds takes effect on a running group as
+	// defaults do; skipEtcdSnapshot cannot change once the upgrade has
+	// started.
 	// +optional
 	Safety *SafetyPolicy `json:"safety,omitempty"`
 }
@@ -80,6 +90,7 @@ type UpgradeDefaults struct {
 	// below one node. Ignored when batchSize is set. Control-plane groups
 	// always upgrade one node at a time.
 	// +optional
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(100|[1-9]?[0-9])%$')",message="maxUnavailable must be a count of 0 or more, or a percentage from 0% to 100%"
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// batchSize is how many nodes of a worker group are upgraded at once.
 	// Takes precedence over maxUnavailable.
@@ -329,6 +340,9 @@ type DiscoveredGroupStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Cluster
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be no more than 63 characters: it is the value of a label on the upgrade's NodeGroupUpgrades"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName) : []) && (has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy) : []))",message="groupOverrides[].strategy cannot change once the upgrade has started: it would change how groups already part way through are upgraded"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.skip) && o.skip).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.skip) && o.skip).map(o, o.groupName) : []))",message="groupOverrides[].skip cannot change once the upgrade has started: delete the upgrade and create it again with the group skipped"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.safety) && has(self.spec.safety.skipEtcdSnapshot) && self.spec.safety.skipEtcdSnapshot) == (has(oldSelf.spec.safety) && has(oldSelf.spec.safety.skipEtcdSnapshot) && oldSelf.spec.safety.skipEtcdSnapshot))",message="safety.skipEtcdSnapshot cannot change once the upgrade has started"
 
 // KubernetesUpgrade is the Schema for the kubernetesupgrades API
 type KubernetesUpgrade struct {

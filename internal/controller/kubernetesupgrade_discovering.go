@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -368,14 +369,16 @@ func discoveredStatus(group upgrade.DiscoveredGroup, child *upgradev1alpha1.Node
 // refreshMembership keeps every group's spec.nodes in step with the
 // cluster while nodes are being upgraded, not only at discovery, so a node
 // that joins or leaves later is picked up or dropped by its group (see the
-// NodeGroupUpgrade's syncMembership). Only spec.nodes is patched: applying
-// the whole desired child would put back the hold this phase cleared. A
+// NodeGroupUpgrade's syncMembership). It also keeps each group's settings
+// in step with the upgrade's spec (see copyTunables), so an edit made
+// mid-hop takes effect then. Only spec.nodes and those settings are
+// patched: applying the whole desired child would put back the hold this
+// phase cleared. A
 // node that forms a group of its own gets a new child, held like every
 // child until the phase for its role releases it. A joined node below its
 // group's target is added only once it has passed the same preflight as
 // the nodes checked at Prechecks (see preflightJoined); failure names one
-// that would refuse the upgrade. changed reports whether
-// status.discoveredGroups changed.
+// that would refuse the upgrade. changed reports whether status changed.
 func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (changed bool, failure string, err error) {
 	log := logf.FromContext(ctx)
 
@@ -397,8 +400,18 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 		byGroup[children.Items[i].Labels[groupLabelKey]] = &children.Items[i]
 	}
 
+	// An edit the schema could not check when it was written is not
+	// passed on: every group keeps the settings it runs with, and the
+	// upgrade says why until the spec is fixed.
+	rejected := invalidSpec(ku)
+	if rejected != "" {
+		changed = setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, settingsRejectedConditionType,
+			"InvalidSpec", "edited settings not applied: "+rejected)
+	} else {
+		changed = clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, settingsRejectedConditionType)
+	}
+
 	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion
-	changed = false
 	for _, group := range groups {
 		if skipped(ku.Spec.GroupOverrides, group.Name) {
 			continue
@@ -412,13 +425,26 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 				return changed, failure, err
 			}
 			members := slices.DeleteFunc(slices.Clone(group.Nodes), func(n string) bool { return slices.Contains(checking, n) })
-			if slices.Equal(child.Spec.Nodes, members) {
+			patch := client.MergeFrom(child.DeepCopy())
+			membersChanged := !slices.Equal(child.Spec.Nodes, members)
+			child.Spec.Nodes = members
+			// A failed group starts nothing more, so settings for its next
+			// batch would only bump its generation.
+			settingsChanged := rejected == "" && child.Status.Phase != upgradev1alpha1.NGFailed &&
+				copyTunables(child, buildDesiredChild(ku, group, child.Spec.TargetVersion, override, ku.Spec.Defaults))
+			if !membersChanged && !settingsChanged {
 				continue
 			}
-			patch := client.MergeFrom(child.DeepCopy())
-			child.Spec.Nodes = members
 			if err := r.Patch(ctx, child, patch); err != nil {
-				return changed, "", fmt.Errorf("updating nodes of NodeGroupUpgrade %q: %w", child.Name, err)
+				return changed, "", fmt.Errorf("updating NodeGroupUpgrade %q: %w", child.Name, err)
+			}
+			if settingsChanged {
+				log.Info("Updated NodeGroupUpgrade settings", "name", child.Name)
+				r.event(ku, corev1.EventTypeNormal, "GroupSettingsUpdated", "RefreshMembership",
+					"Applied the upgrade's edited settings to NodeGroupUpgrade %s", child.Name)
+			}
+			if !membersChanged {
+				continue
 			}
 			log.Info("Updated NodeGroupUpgrade members", "name", child.Name, "nodes", members)
 			for i := range ku.Status.DiscoveredGroups {
@@ -567,6 +593,27 @@ func (r *KubernetesUpgradeReconciler) applyChild(ctx context.Context, child *upg
 	}
 	*child = *applied
 	return nil
+}
+
+// copyTunables copies onto child the settings of desired that take effect
+// while a group runs, and reports whether any changed: its batch size or
+// maxUnavailable (from the next batch), drain settings (from the next look
+// at a drain, so a shorter timeout already passed acts at once), and its
+// node-ready and control-plane health timeouts (from the next check, so a
+// shorter one already passed fails the group). The rest of a running child
+// is left alone: its nodes are kept in step separately, its hold is the
+// phase's to clear, and its strategy cannot change once the upgrade has
+// started.
+func copyTunables(child, desired *upgradev1alpha1.NodeGroupUpgrade) bool {
+	before := child.Spec.DeepCopy()
+	child.Spec.BatchSize = desired.Spec.BatchSize
+	child.Spec.MaxUnavailable = desired.Spec.MaxUnavailable
+	child.Spec.NodeReadyTimeoutSeconds = desired.Spec.NodeReadyTimeoutSeconds
+	child.Spec.ControlPlaneHealthTimeoutSeconds = desired.Spec.ControlPlaneHealthTimeoutSeconds
+	child.Spec.Drain.TimeoutSeconds = desired.Spec.Drain.TimeoutSeconds
+	child.Spec.Drain.Force = desired.Spec.Drain.Force
+	child.Spec.Drain.EvictUnmanagedPods = desired.Spec.Drain.EvictUnmanagedPods
+	return !equality.Semantic.DeepEqual(before, &child.Spec)
 }
 
 func buildDesiredChild(

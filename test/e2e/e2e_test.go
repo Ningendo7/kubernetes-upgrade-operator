@@ -391,8 +391,8 @@ metadata:
 					"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker", "--ignore-not-found"))
 			})
 
-			By("creating a KubernetesUpgrade scoped to only the synthetic nodes")
-			kuManifest := fmt.Sprintf(`
+			upgradeManifest := func(name, overrides string) string {
+				return fmt.Sprintf(`
 apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
 kind: KubernetesUpgrade
 metadata:
@@ -403,17 +403,43 @@ spec:
     nodeSelector:
       matchLabels:
         %s: "true"
-`, testName, targetVersion, scopeLabelKey)
-			cmd = exec.Command("kubectl", "apply", "-f", "-")
-			cmd.Stdin = strings.NewReader(kuManifest)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			DeferCleanup(func() {
-				_, _ = utils.Run(exec.Command("kubectl", "delete", "kubernetesupgrade", testName,
-					"--ignore-not-found"))
-			})
+%s`, name, targetVersion, scopeLabelKey, overrides)
+			}
+			children := func(name string) []string {
+				out, err := kubectl("get", "nodegroupupgrade",
+					"-l", "upgrade.k8s-upgrade-operator/kubernetesupgrade="+name,
+					"-o", "jsonpath={.items[*].metadata.name}")
+				Expect(err).NotTo(HaveOccurred())
+				return strings.Fields(out)
+			}
 
-			By("waiting for discovery to classify both synthetic nodes into separate groups")
+			// The operator has no adapter for EKS managed node groups yet,
+			// so an upgrade that includes one fails at discovery, naming the
+			// group and the provider it was classified as, before it plans
+			// anything.
+			By("refusing an upgrade that includes a node group no adapter can upgrade")
+			Expect(kubectlApply(upgradeManifest(testName, ""))).To(Succeed())
+			DeferCleanup(func() {
+				_, _ = kubectl("delete", "kubernetesupgrade", testName, "--ignore-not-found")
+			})
+			Eventually(func(g Gomega) {
+				g.Expect(upgradeField(g, testName, "{.status.phase}")).To(Equal("Failed"))
+				msg := upgradeField(g, testName, "{.status.message}")
+				g.Expect(msg).To(ContainSubstring(`node group "ng-1" is AWSEKSManagedNodeGroup`))
+				g.Expect(msg).To(ContainSubstring("cannot upgrade yet"))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+			Expect(children(testName)).To(BeEmpty())
+			// A failed upgrade holds the lease until it is deleted.
+			_, err = kubectl("delete", "kubernetesupgrade", testName, "--timeout=2m")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("discovering the rest once that group is skipped")
+			skipName := testName + "-skip"
+			Expect(kubectlApply(upgradeManifest(skipName,
+				"  groupOverrides:\n    - {groupName: ng-1, skip: true}\n"))).To(Succeed())
+			DeferCleanup(func() {
+				_, _ = kubectl("delete", "kubernetesupgrade", skipName, "--ignore-not-found")
+			})
 			type discoveredGroup struct {
 				Name     string `json:"name"`
 				Provider string `json:"provider"`
@@ -421,52 +447,26 @@ spec:
 				Strategy string `json:"strategy"`
 			}
 			var groups []discoveredGroup
-			verifyDiscovered := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName,
-					"-o", "jsonpath={.status.discoveredGroups}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				output := upgradeField(g, skipName, "{.status.discoveredGroups}")
 				g.Expect(output).NotTo(BeEmpty())
 				g.Expect(json.Unmarshal([]byte(output), &groups)).To(Succeed())
-				g.Expect(groups).To(HaveLen(2))
-			}
-			Eventually(verifyDiscovered, 2*time.Minute, 2*time.Second).Should(Succeed())
-
-			byName := map[string]discoveredGroup{}
-			for _, gr := range groups {
-				byName[gr.Name] = gr
-			}
-			Expect(byName).To(HaveKey("ng-1"))
-			Expect(byName["ng-1"].Provider).To(Equal("AWSEKSManagedNodeGroup"))
-			Expect(byName["ng-1"].Strategy).To(Equal("Replace"))
-			Expect(byName).To(HaveKey("workers"))
-			Expect(byName["workers"].Provider).To(Equal("Kubeadm"))
-			Expect(byName["workers"].Strategy).To(Equal("InPlace"))
-
-			By("confirming a matching NodeGroupUpgrade child exists for each group")
-			cmd = exec.Command("kubectl", "get", "nodegroupupgrade",
-				"-l", fmt.Sprintf("upgrade.k8s-upgrade-operator/kubernetesupgrade=%s", testName),
-				"-o", "jsonpath={.items[*].metadata.name}")
-			childOutput, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(strings.Fields(childOutput)).To(HaveLen(2))
+				g.Expect(groups).To(HaveLen(1))
+			}, 2*time.Minute, 2*time.Second).Should(Succeed())
+			Expect(groups[0].Name).To(Equal("workers"))
+			Expect(groups[0].Provider).To(Equal("Kubeadm"))
+			Expect(groups[0].Strategy).To(Equal("InPlace"))
+			Expect(children(skipName)).To(HaveLen(1))
 
 			By("confirming the upgrade never leaves Prechecks, since the synthetic nodes never report Ready")
 			Consistently(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName,
-					"-o", "jsonpath={.status.phase}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(BeElementOf("Discovering", "Prechecks"))
+				g.Expect(upgradeField(g, skipName, "{.status.phase}")).To(BeElementOf("Discovering", "Prechecks"))
 			}, 15*time.Second, 3*time.Second).Should(Succeed())
 
 			By("confirming the upgrade says which node it waits for")
 			Eventually(func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "kubernetesupgrade", testName,
-					"-o", `jsonpath={.status.conditions[?(@.type=="Waiting")].message}`)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("e2e-fake-"))
+				g.Expect(upgradeField(g, skipName, `{.status.conditions[?(@.type=="Waiting")].message}`)).
+					To(ContainSubstring("e2e-fake-kubeadm-worker"))
 			}, time.Minute, 3*time.Second).Should(Succeed())
 		})
 
@@ -497,10 +497,12 @@ spec: {targetVersion: "v1.0.0", paused: true}
 		// This spec changes the cluster for real: every node goes to the
 		// target version through the operator's own executor Jobs. It runs
 		// last, and along the way checks what only a real cluster can show:
-		// a PodDisruptionBudget holding a drain without being overridden,
-		// a second upgrade queued behind the first, the operator resuming
-		// after its pod is replaced mid-upgrade, and the control plane
-		// upgraded in stages with etcd healthy at the end. It runs against
+		// a PodDisruptionBudget holding a drain without being overridden
+		// until an edit to the running upgrade forces it, settings that
+		// cannot change mid-upgrade refused, a second upgrade queued behind
+		// the first, the operator resuming after its pod is replaced
+		// mid-upgrade, and the control plane upgraded in stages with etcd
+		// healthy at the end. It runs against
 		// one control-plane node (make test-e2e) and three (make
 		// test-e2e-ha).
 		It("should upgrade every node in place to the target version", func() {
@@ -649,9 +651,32 @@ spec: {targetVersion: %q}
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.Fields(running)).To(HaveLen(2), "a pod protected by the budget was evicted")
 
-			By("relaxing the PodDisruptionBudget")
-			_, err = kubectl("-n", workloadNS, "delete", "pdb", "web")
+			workers := upgradeField(Default, upgradeName,
+				`{.status.discoveredGroups[?(@.role=="Worker")].name}`)
+			Expect(workers).NotTo(BeEmpty())
+			workersChild := upgradeField(Default, upgradeName,
+				`{.status.discoveredGroups[?(@.role=="Worker")].childRefName}`)
+
+			By("refusing edits that would change how the started upgrade upgrades its groups")
+			for _, patch := range []string{
+				fmt.Sprintf(`{"spec":{"groupOverrides":[{"groupName":%q,"strategy":"InPlace"}]}}`, workers),
+				fmt.Sprintf(`{"spec":{"groupOverrides":[{"groupName":%q,"skip":true}]}}`, workers),
+				`{"spec":{"safety":{"skipEtcdSnapshot":true}}}`,
+			} {
+				_, err = kubectl("patch", "kubernetesupgrade", upgradeName, "--type=merge", "-p", patch)
+				Expect(err).To(HaveOccurred(), patch)
+				Expect(err.Error()).To(ContainSubstring("cannot change once the upgrade has started"), patch)
+			}
+
+			By("forcing the stuck drain by editing the running upgrade")
+			_, err = kubectl("patch", "kubernetesupgrade", upgradeName, "--type=merge", "-p",
+				`{"spec":{"defaults":{"forceDrainAfterTimeout":true}}}`)
 			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				force, err := kubectl("get", "nodegroupupgrade", workersChild, "-o", "jsonpath={.spec.drain.force}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(force).To(Equal("true"))
+			}, time.Minute, 2*time.Second).Should(Succeed())
 
 			By("waiting for the upgrade to complete")
 			Eventually(func(g Gomega) {
@@ -713,7 +738,7 @@ spec: {targetVersion: %q}
 				"--field-selector=involvedObject.name="+upgradeName, "-o", "jsonpath={.items[*].reason}")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.Fields(events)).To(ContainElements("PreflightPassed", "EtcdSnapshotTaken", "DrainBlocked",
-				"UpgradeCompleted"))
+				"GroupSettingsUpdated", "UpgradeCompleted"))
 
 			By("checking the workload came back")
 			_, err = kubectl("-n", workloadNS, "rollout", "status", "deployment/web", "--timeout=3m")
