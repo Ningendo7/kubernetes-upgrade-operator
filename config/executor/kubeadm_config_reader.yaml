@@ -1,9 +1,13 @@
 # Lets the operator read the one ConfigMap in which kubeadm keeps the
-# cluster's ClusterConfiguration. A control-plane node's preflight lists the
-# target control-plane images from it and pulls them before any node is
-# touched, and checks the certificates in its certificatesDir. Written out here rather than generated from a +kubebuilder:rbac
-# marker: config/default puts everything it builds in the operator's own
-# namespace, and this Role has to be in kube-system.
+# cluster's ClusterConfiguration. Discovery takes a cluster that has it as
+# set up by kubeadm, so nodes the AWS cloud provider gave an aws:///
+# providerID are upgraded as kubeadm's. A control-plane node's preflight
+# lists the target control-plane images from it and pulls them before any
+# node is touched, and checks the certificates in its certificatesDir. The
+# etcd checks read from it whether etcd is external. Written out here
+# rather than generated from a +kubebuilder:rbac marker: config/default
+# puts everything it builds in the operator's own namespace, and this Role
+# has to be in kube-system.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

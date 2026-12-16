@@ -17,13 +17,16 @@ limitations under the License.
 package upgrade
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -39,9 +42,30 @@ type DiscoveredGroup struct {
 	Nodes       []string
 }
 
+// IsKubeadmCluster reports whether kubeadm set the cluster up, from
+// whether its ClusterConfiguration exists. A ConfigMap the operator may not
+// read counts as missing: the cluster's kubeadm preflight refuses that
+// later, naming the Role.
+func IsKubeadmCluster(ctx context.Context, c client.Reader) (bool, error) {
+	var cm corev1.ConfigMap
+	err := c.Get(ctx, client.ObjectKey{Namespace: KubeadmConfigNamespace, Name: KubeadmConfigName}, &cm)
+	switch {
+	case apierrors.IsNotFound(err), apierrors.IsForbidden(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("getting %s/%s: %w", KubeadmConfigNamespace, KubeadmConfigName, err)
+	}
+	return true, nil
+}
+
 // DiscoverGroups classifies nodes into logical NodeGroupUpgrade groups.
-// scope, if non-nil, limits which nodes are considered.
-func DiscoverGroups(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([]DiscoveredGroup, error) {
+// scope, if non-nil, limits which nodes are considered. kubeadmCluster
+// says whether kubeadm set the cluster up (see IsKubeadmCluster).
+func DiscoverGroups(
+	nodes []corev1.Node,
+	scope *upgradev1alpha1.UpgradeScope,
+	kubeadmCluster bool,
+) ([]DiscoveredGroup, error) {
 	selector := labels.Everything()
 	if scope != nil && scope.NodeSelector != nil {
 		s, err := metav1.LabelSelectorAsSelector(scope.NodeSelector)
@@ -60,7 +84,7 @@ func DiscoverGroups(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([
 		}
 
 		role := classifyRole(node)
-		provider, ref, heuristic := classifyProvider(node)
+		provider, ref, heuristic := classifyProvider(node, kubeadmCluster)
 		name := groupName(role, provider, node)
 
 		g, ok := groups[name]
@@ -96,7 +120,10 @@ func classifyRole(node *corev1.Node) upgradev1alpha1.NodeGroupRole {
 	return upgradev1alpha1.RoleWorker
 }
 
-func classifyProvider(node *corev1.Node) (upgradev1alpha1.ProviderType, *upgradev1alpha1.ProviderRef, bool) {
+func classifyProvider(
+	node *corev1.Node,
+	kubeadmCluster bool,
+) (upgradev1alpha1.ProviderType, *upgradev1alpha1.ProviderRef, bool) {
 	if override, ok := node.Annotations[ProviderOverrideAnnotation]; ok {
 		if p := upgradev1alpha1.ProviderType(override); isKnownProvider(p) {
 			return p, nil, false
@@ -115,10 +142,14 @@ func classifyProvider(node *corev1.Node) (upgradev1alpha1.ProviderType, *upgrade
 				},
 			}, false
 		}
-		// Ambiguous: could be a real self-managed ASG, or a plain EC2
-		// instance manually kubeadm-joined with the AWS cloud provider
-		// integration enabled (which also sets providerID). We can't tell
-		// these apart from Node metadata alone.
+		// The AWS cloud provider sets this providerID on every node of a
+		// kubeadm cluster, control plane included, so there the node is
+		// kubeadm's. Elsewhere it could be a self-managed Auto Scaling
+		// Group's or a plain EC2 instance's, which Node metadata alone
+		// cannot tell apart.
+		if kubeadmCluster {
+			return upgradev1alpha1.ProviderGeneric, nil, false
+		}
 		return upgradev1alpha1.ProviderAWSAutoScalingGroup, &upgradev1alpha1.ProviderRef{
 			AWSASG: &upgradev1alpha1.AWSAutoScalingGroupRef{
 				Region: regionFromAWSProviderID(providerID),

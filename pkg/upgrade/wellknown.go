@@ -31,6 +31,12 @@ const (
 	// classification when the automatic heuristics are ambiguous or wrong.
 	ProviderOverrideAnnotation = "upgrade.k8s-upgrade-operator/provider-override"
 
+	// KubeadmConfigNamespace and KubeadmConfigName name the ConfigMap in
+	// which kubeadm keeps the cluster's ClusterConfiguration. Only a
+	// cluster kubeadm set up has it.
+	KubeadmConfigNamespace = "kube-system"
+	KubeadmConfigName      = "kubeadm-config"
+
 	// ControlPlaneGroupName is the fixed group name for all control-plane
 	// nodes, exported so the KubernetesUpgrade controller can look up this
 	// specific well-known child by name.

@@ -17,12 +17,18 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
@@ -118,6 +124,53 @@ func TestNoAdapter_RefusesProvidersTheManagerCannotUpgrade(t *testing.T) {
 // allow characters an object name does not (an EKS node group may be named
 // "batch_pool"), and the API server refuses to create a child named after
 // one.
+// TestDiscoverGroups_KubeadmOnAWS: the AWS cloud provider gives every node
+// of a kubeadm cluster an aws:/// providerID. Where kubeadm-config exists,
+// read past the cache, such nodes are upgraded as kubeadm's; elsewhere they
+// stay an ambiguous Auto Scaling Group that a human has to confirm.
+func TestDiscoverGroups_KubeadmOnAWS(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	nodes := []corev1.Node{
+		{Name: "cp-1", Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
+			Spec: corev1.NodeSpec{ProviderID: "aws:///eu-west-1a/i-0123456789abcdef0"}},
+		{Name: "w-1", Spec: corev1.NodeSpec{ProviderID: "aws:///eu-west-1a/i-0fedcba9876543210"}},
+	}
+	kubeadmConfig := &corev1.ConfigMap{Name: upgrade.KubeadmConfigName, Namespace: upgrade.KubeadmConfigNamespace}
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "upgrade"}
+
+	for _, tc := range []struct {
+		name          string
+		apiObjects    []client.Object
+		wantProvider  upgradev1alpha1.ProviderType
+		wantHeuristic bool
+	}{
+		{"kubeadm cluster", []client.Object{kubeadmConfig}, upgradev1alpha1.ProviderGeneric, false},
+		{"no kubeadm-config", nil, upgradev1alpha1.ProviderAWSAutoScalingGroup, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &KubernetesUpgradeReconciler{
+				// The cache holds no ConfigMaps: the operator cannot watch them.
+				Client:    fake.NewClientBuilder().WithScheme(scheme).Build(),
+				APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.apiObjects...).Build(),
+			}
+			groups, err := r.discoverGroups(context.Background(), ku, nodes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(groups) != 2 {
+				t.Fatalf("got %d groups, want 2: %+v", len(groups), groups)
+			}
+			for _, g := range groups {
+				if g.Provider != tc.wantProvider || g.Heuristic != tc.wantHeuristic {
+					t.Errorf("group %s: provider %s, heuristic %v; want %s, %v",
+						g.Name, g.Provider, g.Heuristic, tc.wantProvider, tc.wantHeuristic)
+				}
+			}
+		})
+	}
+}
+
 func TestChildName_AlwaysAValidName(t *testing.T) {
 	for _, tc := range []struct{ parent, group string }{
 		{"ku", "batch_pool"},

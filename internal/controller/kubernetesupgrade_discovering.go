@@ -56,7 +56,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 		return ctrl.Result{}, err
 	}
 
-	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
+	groups, err := r.discoverGroups(ctx, ku, nodes.Items)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}
@@ -382,7 +382,7 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 	if err != nil {
 		return false, "", err
 	}
-	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
+	groups, err := r.discoverGroups(ctx, ku, nodes.Items)
 	if err != nil {
 		return false, "", fmt.Errorf("discovering node groups: %w", err)
 	}
@@ -739,6 +739,26 @@ func truncateLabelValue(s string) string {
 // one of its children, and copying every Node each time allocates in
 // proportion to the cluster (about 3 MB per 1,000 Nodes). Callers must not
 // modify what it returns: the Nodes are the cache's own.
+// discoverGroups classifies the nodes into groups. Whether kubeadm set the
+// cluster up is read from the API server on each call, never from the
+// cache: the operator may read that one ConfigMap and no other, so it
+// cannot watch ConfigMaps.
+func (r *KubernetesUpgradeReconciler) discoverGroups(
+	ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade,
+	nodes []corev1.Node,
+) ([]upgrade.DiscoveredGroup, error) {
+	reader := r.APIReader
+	if reader == nil {
+		reader = r.Client
+	}
+	kubeadmCluster, err := upgrade.IsKubeadmCluster(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
+	return upgrade.DiscoverGroups(nodes, ku.Spec.Scope, kubeadmCluster)
+}
+
 func (r *KubernetesUpgradeReconciler) listNodesReadOnly(ctx context.Context) (corev1.NodeList, error) {
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {

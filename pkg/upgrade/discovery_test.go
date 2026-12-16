@@ -17,11 +17,19 @@ limitations under the License.
 package upgrade
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -38,13 +46,14 @@ func node(name string, labels, annotations map[string]string, providerID string)
 
 func TestDiscoverGroups_Classification(t *testing.T) {
 	tests := []struct {
-		name          string
-		node          corev1.Node
-		wantRole      upgradev1alpha1.NodeGroupRole
-		wantProvider  upgradev1alpha1.ProviderType
-		wantGroup     string
-		wantHeuristic bool
-		checkRef      func(t *testing.T, ref *upgradev1alpha1.ProviderRef)
+		name           string
+		node           corev1.Node
+		kubeadmCluster bool
+		wantRole       upgradev1alpha1.NodeGroupRole
+		wantProvider   upgradev1alpha1.ProviderType
+		wantGroup      string
+		wantHeuristic  bool
+		checkRef       func(t *testing.T, ref *upgradev1alpha1.ProviderRef)
 	}{
 		{
 			name:          "kubeadm control-plane node",
@@ -113,6 +122,35 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 			},
 		},
 		{
+			name:           "bare AWS worker on a kubeadm cluster is Generic",
+			node:           node("aws-w-1", nil, nil, "aws:///us-west-2b/i-0fedcba9876543210"),
+			kubeadmCluster: true,
+			wantRole:       upgradev1alpha1.RoleWorker,
+			wantProvider:   upgradev1alpha1.ProviderGeneric,
+			wantGroup:      "workers",
+			wantHeuristic:  false,
+		},
+		{
+			name: "bare AWS control plane on a kubeadm cluster is Generic",
+			node: node("aws-cp-1", map[string]string{k8sutil.ControlPlaneLabelKey: ""}, nil,
+				"aws:///us-west-2b/i-0123456789abcdef0"),
+			kubeadmCluster: true,
+			wantRole:       upgradev1alpha1.RoleControlPlane,
+			wantProvider:   upgradev1alpha1.ProviderGeneric,
+			wantGroup:      "control-plane",
+			wantHeuristic:  false,
+		},
+		{
+			name: "EKS label wins on a kubeadm cluster too",
+			node: node("eks-2", map[string]string{EKSNodeGroupLabel: "ng-2"}, nil,
+				"aws:///us-east-1a/i-0123456789abcdef1"),
+			kubeadmCluster: true,
+			wantRole:       upgradev1alpha1.RoleWorker,
+			wantProvider:   upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
+			wantGroup:      "ng-2",
+			wantHeuristic:  false,
+		},
+		{
 			name:          "unrecognized providerID falls back to Generic",
 			node:          node("mystery-1", nil, nil, "somecloud://abc123"),
 			wantRole:      upgradev1alpha1.RoleWorker,
@@ -135,7 +173,7 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			groups, err := DiscoverGroups([]corev1.Node{tt.node}, nil)
+			groups, err := DiscoverGroups([]corev1.Node{tt.node}, nil, tt.kubeadmCluster)
 			if err != nil {
 				t.Fatalf("DiscoverGroups: %v", err)
 			}
@@ -170,7 +208,7 @@ func TestDiscoverGroups_GroupsMultipleNodesTogether(t *testing.T) {
 		node("eks-a", map[string]string{EKSNodeGroupLabel: "ng-1"}, nil, "aws:///us-east-1a/i-1"),
 	}
 
-	groups, err := DiscoverGroups(nodes, nil)
+	groups, err := DiscoverGroups(nodes, nil, false)
 	if err != nil {
 		t.Fatalf("DiscoverGroups: %v", err)
 	}
@@ -209,7 +247,7 @@ func TestDiscoverGroups_ScopeFiltersNodes(t *testing.T) {
 		NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
 	}
 
-	groups, err := DiscoverGroups(nodes, scope)
+	groups, err := DiscoverGroups(nodes, scope, false)
 	if err != nil {
 		t.Fatalf("DiscoverGroups: %v", err)
 	}
@@ -286,6 +324,42 @@ func TestGroupCurrentVersion(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestIsKubeadmCluster: a cluster kubeadm set up has its ClusterConfiguration
+// ConfigMap. One the operator may not read counts as missing, and any
+// other error is returned, so discovery retries instead of classifying the
+// nodes without it.
+func TestIsKubeadmCluster(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	config := &corev1.ConfigMap{Name: KubeadmConfigName, Namespace: KubeadmConfigNamespace}
+	failing := func(err error) client.Client {
+		return fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return err
+			},
+		}).Build()
+	}
+	gr := schema.GroupResource{Resource: "configmaps"}
+	for _, tc := range []struct {
+		name    string
+		c       client.Client
+		want    bool
+		wantErr bool
+	}{
+		{"present", fake.NewClientBuilder().WithScheme(scheme).WithObjects(config).Build(), true, false},
+		{"missing", fake.NewClientBuilder().WithScheme(scheme).Build(), false, false},
+		{"forbidden", failing(apierrors.NewForbidden(gr, KubeadmConfigName, errors.New("no"))), false, false},
+		{"unreachable", failing(apierrors.NewServiceUnavailable("down")), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := IsKubeadmCluster(context.Background(), tc.c)
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Errorf("got %v, err %v; want %v, error %v", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}
