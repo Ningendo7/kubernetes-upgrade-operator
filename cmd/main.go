@@ -280,6 +280,13 @@ func main() {
 		}
 		setupLog.Info("Passing kubeadm patches to kubeadm upgrade on every node that has them", "directory", value)
 	}
+	if value := os.Getenv("ETCD_SNAPSHOT_KEEP_OTHERS"); value != "" {
+		if err := kubeadm.SetEtcdSnapshotKeepOthers(value); err != nil {
+			setupLog.Error(err, "Invalid ETCD_SNAPSHOT_KEEP_OTHERS")
+			os.Exit(1)
+		}
+		setupLog.Info("Keeping etcd snapshots of earlier upgrades on each control-plane node", "count", value)
+	}
 
 	if err := (&controller.KubernetesUpgradeReconciler{
 		Client:            mgr.GetClient(),

@@ -87,7 +87,10 @@ fits() {
 		echo "Not enough disk space to upgrade this control-plane node: $3 needs $(($2 / 1024)) MiB" \
 			"on the filesystem of $1, and $((keep_kib / 1024)) MiB of it must stay free, but only" \
 			"$((avail_kib / 1024)) MiB is free. kubeadm keeps a copy of etcd's data from each earlier" \
-			"upgrade in /etc/kubernetes/tmp/kubeadm-backup-etcd-*, which can go once it is not needed"
+			"upgrade in /etc/kubernetes/tmp/kubeadm-backup-etcd-*, which can go once it is not needed." \
+			"Both the snapshot and that copy are as large as etcd's database file, free space in it included," \
+			"so when etcdctl endpoint status shows it much larger than the size in use, defragmenting" \
+			"each member in turn shrinks them"
 		exit 1
 	fi
 	echo "Room for $3 ($(($2 / 1024)) MiB) on the filesystem of $1: $((avail_kib / 1024)) MiB free"

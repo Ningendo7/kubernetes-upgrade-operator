@@ -24,6 +24,7 @@ import (
 	"hash/fnv"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,8 +73,21 @@ const (
 const etcdSnapshotJobDeadline = 15 * time.Minute
 
 // etcdSnapshotKeepOthers is how many snapshots of earlier upgrades each
-// node keeps beside the current upgrade's.
-const etcdSnapshotKeepOthers = 2
+// node keeps beside the current upgrade's, all of which it keeps: they are
+// what a problem found days after the upgrade is restored from.
+var etcdSnapshotKeepOthers = 2
+
+// SetEtcdSnapshotKeepOthers sets how many snapshots of earlier upgrades
+// each control-plane node keeps, from the manager's
+// ETCD_SNAPSHOT_KEEP_OTHERS. 0 keeps only the current upgrade's.
+func SetEtcdSnapshotKeepOthers(value string) error {
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 || strconv.Itoa(n) != value {
+		return fmt.Errorf("%q is not a whole number of snapshots, 0 or more", value)
+	}
+	etcdSnapshotKeepOthers = n
+	return nil
+}
 
 // etcdSnapshotFile only allows names that are safe as one file name on
 // the host and in the room script's environment.

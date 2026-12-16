@@ -94,6 +94,26 @@ func TestBuildEtcdSnapshotJob_SavesWithTheNodesOwnEtcd(t *testing.T) {
 	}
 }
 
+// TestSetEtcdSnapshotKeepOthers: the manager's setting reaches the room
+// check, and only a plain whole number of 0 or more is taken.
+func TestSetEtcdSnapshotKeepOthers(t *testing.T) {
+	t.Cleanup(func() { etcdSnapshotKeepOthers = 2 })
+	for _, bad := range []string{"-1", "02", "+2", "two", "1.5", ""} {
+		if err := SetEtcdSnapshotKeepOthers(bad); err == nil {
+			t.Errorf("SetEtcdSnapshotKeepOthers(%q) succeeded, want an error", bad)
+		}
+	}
+	for _, good := range []string{"0", "5"} {
+		if err := SetEtcdSnapshotKeepOthers(good); err != nil {
+			t.Fatalf("SetEtcdSnapshotKeepOthers(%q): %v", good, err)
+		}
+		room := testEtcdSnapshotJob().Spec.Template.Spec.InitContainers[0]
+		if got := envOf(room)["KEEP_OTHERS"]; got != good {
+			t.Errorf("KEEP_OTHERS = %q, want %q", got, good)
+		}
+	}
+}
+
 // TestBuildEtcdSnapshotJob_Unprivileged: the pod shares only the host's
 // network, has no API token, and no container has a capability. Only the
 // snapshot directory is writable. Only the room check sees etcd's data
@@ -321,28 +341,33 @@ func TestEtcdSnapshotRoomScript(t *testing.T) {
 	}
 	setup := roomScriptFixture
 
-	t.Run("makes room", func(t *testing.T) {
-		dir, data, kubeadmDir := setup(t, 0)
-		out, err := run(t, dir, data, kubeadmDir, "MIN_FREE_KIB=0", "MIN_FREE_PERCENT=0")
-		if err != nil {
-			t.Fatalf("room check failed: %v\n%s", err, out)
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		left := make([]string, 0, len(entries))
-		for _, e := range entries {
-			left = append(left, e.Name())
-		}
-		want := []string{"notes.txt", "old-3-v1.31.1.db", "old-4-v1.31.2.db", "up-1234abcd-v1.32.9.db"}
-		if !slices.Equal(left, want) {
-			t.Errorf("left %v, want %v\n%s", left, want, out)
-		}
-		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
-			t.Errorf("the snapshot directory must be readable by root only, got %v (%v)", info.Mode(), err)
-		}
-	})
+	// The current upgrade's snapshot is kept whatever the count.
+	for keep, want := range map[string][]string{
+		"2": {"notes.txt", "old-3-v1.31.1.db", "old-4-v1.31.2.db", "up-1234abcd-v1.32.9.db"},
+		"0": {"notes.txt", "up-1234abcd-v1.32.9.db"},
+	} {
+		t.Run("makes room keeping "+keep, func(t *testing.T) {
+			dir, data, kubeadmDir := setup(t, 0)
+			out, err := run(t, dir, data, kubeadmDir, "MIN_FREE_KIB=0", "MIN_FREE_PERCENT=0", "KEEP_OTHERS="+keep)
+			if err != nil {
+				t.Fatalf("room check failed: %v\n%s", err, out)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			left := make([]string, 0, len(entries))
+			for _, e := range entries {
+				left = append(left, e.Name())
+			}
+			if !slices.Equal(left, want) {
+				t.Errorf("left %v, want %v\n%s", left, want, out)
+			}
+			if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+				t.Errorf("the snapshot directory must be readable by root only, got %v (%v)", info.Mode(), err)
+			}
+		})
+	}
 
 	t.Run("refuses a snapshot that would fill the disk", func(t *testing.T) {
 		dir, data, kubeadmDir := setup(t, 0)
@@ -354,8 +379,9 @@ func TestEtcdSnapshotRoomScript(t *testing.T) {
 		lines := strings.Split(strings.TrimSpace(out), "\n")
 		last := lines[len(lines)-1]
 		if err == nil || !strings.HasPrefix(last, "Not enough disk space to upgrade this control-plane node: ") ||
-			!strings.Contains(last, "needs 1073741824 MiB") || !strings.Contains(last, "kubeadm-backup-etcd-*") {
-			t.Errorf("want a refusal on the last line naming kubeadm's copies, got %v\n%s", err, out)
+			!strings.Contains(last, "needs 1073741824 MiB") || !strings.Contains(last, "kubeadm-backup-etcd-*") ||
+			!strings.Contains(last, "defragmenting each member in turn") {
+			t.Errorf("want a refusal on the last line naming kubeadm's copies and defragmenting, got %v\n%s", err, out)
 		}
 	})
 
