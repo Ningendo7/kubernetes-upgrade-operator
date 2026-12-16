@@ -57,10 +57,13 @@ func CacheOptions(executorNamespace string) cache.Options {
 //   - Leases: every node renews its own Lease every 10 seconds, so a Lease
 //     cache churns constantly for the one Lease this operator reads.
 //   - DaemonSets: read only when a pod of one is not ready after a node's
-//     upgrade.
+//     upgrade, and kube-proxy's after each hop.
+//   - Deployments: only CoreDNS's is read, after each hop.
 func ClientOptions() client.Options {
 	return client.Options{Cache: &client.CacheOptions{
-		DisableFor: []client.Object{&corev1.Pod{}, &coordinationv1.Lease{}, &appsv1.DaemonSet{}},
+		DisableFor: []client.Object{
+			&corev1.Pod{}, &coordinationv1.Lease{}, &appsv1.DaemonSet{}, &appsv1.Deployment{},
+		},
 	}}
 }
 

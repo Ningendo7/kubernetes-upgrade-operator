@@ -9,7 +9,7 @@ kubectl get kubernetesupgrade <name> -o yaml
 kubectl get nodegroupupgrades -l upgrade.k8s-upgrade-operator/kubernetesupgrade=<name>
 ```
 
-`status.message` says what failed. A failure before any node changed is also in a condition: `Preflight` names the node and kubeadm's `[ERROR ...]` line, `EtcdSnapshot` each node that could not save etcd. A failed `NodeGroupUpgrade` names the node in its `status.message`, and `status.nodeProgress[].error` holds each node's reason.
+`status.message` says what failed. A failure before any node changed is also in a condition: `Preflight` names the node and kubeadm's `[ERROR ...]` line, `EtcdSnapshot` each node that could not save etcd. A failure after every node of a hop was upgraded is in `Postchecks`, with the check that did not pass. A failed `NodeGroupUpgrade` names the node in its `status.message`, and `status.nodeProgress[].error` holds each node's reason.
 
 The upgrade Jobs run in `kubernetes-upgrade-operator-executor`, or the namespace set by `EXECUTOR_NAMESPACE`, labelled with their node:
 
@@ -36,6 +36,7 @@ Its `status.etcdSnapshots` is the only list of the etcd snapshots it took, and i
 | `ControlPlaneUpgrade`, group stage `ControlPlaneComponents` | The control-plane nodes before the failed one run the new API server, controller manager, scheduler and, if its version changed, etcd. Every kubelet and every worker is unchanged. When `kubeadm upgrade` fails on a node it puts that node's static Pods back itself. |
 | `ControlPlaneUpgrade`, group stage `Kubelet` | Every control-plane node runs the new components. The control-plane kubelets before the failed one are new; the workers are unchanged. |
 | `WorkersUpgrade` | The control plane is upgraded. The workers before the failed batch are upgraded; the rest are unchanged. |
+| `Postchecks` | Every node of the hop runs its target. What did not stay healthy, such as an API server at the old version or an add-on that did not roll out, is in the `Postchecks` condition. |
 
 The control-plane group's stage is its `status.stage`. Each of these states is within the Kubernetes version skew policy, so the cluster keeps working, but finish the upgrade rather than leave it mixed.
 
@@ -64,6 +65,15 @@ The new upgrade starts over and passes over what is done:
 - etcd is saved again, unless `spec.safety.skipEtcdSnapshot` is set. The failed upgrade's snapshots are then kept as an earlier upgrade's (see [operating.md](operating.md#how-many-are-kept)).
 - A node whose kubelet is already at the target is not cordoned or drained again.
 - On a control plane with any kubelet still below the target, every node goes through the components stage again, since a node's kubelet says nothing about its static Pods, and kubeadm leaves the components already at the target as they are. The first node runs `kubeadm upgrade apply` again, which kubeadm allows at the version the cluster already runs, and which writes the cluster configuration again. Then each node whose kubelet is still below the target has its kubelet upgraded.
+
+An upgrade created again once every node runs the target finds nothing to do and completes without running the checks after a hop, so after a `Postchecks` failure, check the cluster yourself once the cause is dealt with. Ask each control-plane node's API server at its own address, since through a load balancer only one of them answers:
+
+```sh
+kubectl --server https://<node-address>:6443 get --raw /version
+kubectl --server https://<node-address>:6443 get --raw /healthz/etcd
+kubectl -n kube-system rollout status daemonset/kube-proxy
+kubectl -n kube-system rollout status deployment/coredns
+```
 
 To go on without a group, for example a worker pool whose nodes need repair, set `skip: true` for it in `spec.groupOverrides` of the new upgrade. A worker group is never taken to a newer minor version than the control plane, so skipping the control plane holds the workers at its version.
 
@@ -158,6 +168,7 @@ An upgrade that waits has not failed, and its conditions say why. Check them on 
 | `GroupPaused` | A group is paused, by `spec.groupOverrides[].pause`, or because its provider was only guessed (`HeuristicClassification`). | Unpause it, or confirm the guess with a `strategy` override for the group or the node's `upgrade.k8s-upgrade-operator/provider-override` annotation. |
 | `DrainStuck` | Draining a node has been blocked past the drain timeout, usually by a PodDisruptionBudget or a Pod no controller manages. | See [operating.md](operating.md#keeping-the-api-and-workloads-available-during-an-upgrade). |
 | `WaitingForControlPlane` | A worker group's next batch waits for a control-plane node to catch up. | Nothing, unless the control plane is stuck too. |
+| `Postchecks` (`Unknown`) | After a hop, a check of the upgraded cluster has not passed (`Reason=Unhealthy`, with the check's reason), or has passed and must keep passing for a minute (`Holding`). | Act on the reason. The upgrade fails if the checks have not passed and held within 30 minutes. |
 | `Halted` | A group starts no further batch; the reason says why. | Act on the reason. |
 | `Orphaned` | No `KubernetesUpgrade` owns the group, so nothing runs it. | Delete the group. |
 

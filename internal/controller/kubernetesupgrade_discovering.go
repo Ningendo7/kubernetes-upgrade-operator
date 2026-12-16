@@ -145,11 +145,12 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	}
 
 	ku.Status.DiscoveredGroups = discovered
-	// Each hop's preflight checks that hop's target, and each hop saves
-	// etcd before its own control-plane changes, so neither carries over
-	// from the previous hop.
+	// Each hop's preflight and postchecks check that hop's target, and each
+	// hop saves etcd before its own control-plane changes, so none of them
+	// carries over from the previous hop.
 	meta.RemoveStatusCondition(&ku.Status.Conditions, preflightConditionType)
 	meta.RemoveStatusCondition(&ku.Status.Conditions, etcdSnapshotConditionType)
+	meta.RemoveStatusCondition(&ku.Status.Conditions, postchecksConditionType)
 	setKUPhase(ku, upgradev1alpha1.PhasePrechecks)
 	if err := r.updateStatus(ctx, ku); err != nil {
 		return ctrl.Result{}, err

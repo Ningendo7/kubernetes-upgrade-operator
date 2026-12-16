@@ -1170,16 +1170,19 @@ func TestDrainStuck_ShownOnTheUpgrade(t *testing.T) {
 	}
 }
 
-// TestClientOptions_LargeOrChurningTypesAreReadLive: Pods, Leases and
-// DaemonSets are never cached (see ClientOptions), so the operator's memory
-// does not grow with the number of pods or nodes in the cluster, and only
-// Jobs in the executor namespace are cached.
+// TestClientOptions_LargeOrChurningTypesAreReadLive: Pods, Leases,
+// DaemonSets and Deployments are never cached (see ClientOptions), so the
+// operator's memory does not grow with the number of pods or nodes in the
+// cluster, and it needs only get access to the one Deployment it reads.
+// Only Jobs in the executor namespace are cached.
 func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
 	live := map[string]bool{}
 	for _, obj := range ClientOptions().Cache.DisableFor {
 		live[fmt.Sprintf("%T", obj)] = true
 	}
-	for _, want := range []client.Object{&corev1.Pod{}, &coordinationv1.Lease{}, &appsv1.DaemonSet{}} {
+	for _, want := range []client.Object{
+		&corev1.Pod{}, &coordinationv1.Lease{}, &appsv1.DaemonSet{}, &appsv1.Deployment{},
+	} {
 		if !live[fmt.Sprintf("%T", want)] {
 			t.Errorf("%T is cached, want it read live", want)
 		}

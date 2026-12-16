@@ -297,6 +297,7 @@ func main() {
 		APIReader:         mgr.GetAPIReader(),
 		RestConfig:        mgr.GetConfig(),
 		Recorder:          mgr.GetEventRecorder("kubernetesupgrade-controller"),
+		PostcheckHold:     controller.DefaultPostcheckHold,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "kubernetesupgrade")
 		os.Exit(1)

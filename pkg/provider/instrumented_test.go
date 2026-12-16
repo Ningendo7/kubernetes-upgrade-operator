@@ -281,3 +281,41 @@ func TestInstrumentedAdapter_PassesEtcdSnapshotThrough(t *testing.T) {
 			done, snapshots, failure, err)
 	}
 }
+
+type postcheckStubAdapter struct {
+	stubAdapter
+	reason string
+	calls  int
+}
+
+func (s *postcheckStubAdapter) Postcheck(context.Context, UpgradeContext) (bool, string, error) {
+	s.calls++
+	return s.reason == "", s.reason, nil
+}
+
+// TestInstrumentedAdapter_PassesPostcheckThrough: a wrapper hiding
+// Postcheck would finish every upgrade with the control plane unchecked.
+func TestInstrumentedAdapter_PassesPostcheckThrough(t *testing.T) {
+	obs.AdapterOperationTotal.Reset()
+	t.Cleanup(func() { obs.AdapterOperationTotal.Reset() })
+	ctx := context.Background()
+
+	inner := &postcheckStubAdapter{reason: "API server on node cp-1 serves v1.30.14"}
+	healthy, reason, err := Postcheck(ctx, instrument(inner), UpgradeContext{})
+	if inner.calls != 1 || healthy || reason != inner.reason || err != nil {
+		t.Errorf("expected the inner verdict passed through, got (%v, %q, %v) after %d calls",
+			healthy, reason, err, inner.calls)
+	}
+	if got := genericOperationCount(t, "Postcheck", "not_ready"); got != 1 {
+		t.Errorf("Postcheck not_ready = %v, want 1", got)
+	}
+
+	// An adapter with nothing to check passes, and records nothing.
+	healthy, reason, err = Postcheck(ctx, instrument(&stubAdapter{}), UpgradeContext{})
+	if !healthy || reason != "" || err != nil {
+		t.Errorf("an adapter without Postcheck should pass, got (%v, %q, %v)", healthy, reason, err)
+	}
+	if got := genericOperationCount(t, "Postcheck", "ok"); got != 0 {
+		t.Errorf("an adapter without Postcheck should record no operation, ok = %v", got)
+	}
+}

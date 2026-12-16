@@ -35,7 +35,8 @@ const (
 
 // instrumentedAdapter wraps an Adapter and records kuo_adapter_operation_*
 // metrics around its operation methods (Precheck, BeginBatch, PollBatch,
-// Verify, and Preflight when the adapter has it). Type and SupportsStrategy are pure lookups and pass
+// Verify, and Preflight, SnapshotEtcd and Postcheck when the adapter has
+// them). Type and SupportsStrategy are pure lookups and pass
 // straight through. Every Adapter goes through here automatically - see
 // Registry.Register - so a new provider is instrumented the moment it
 // registers, with no per-adapter code.
@@ -92,6 +93,18 @@ func (i *instrumentedAdapter) SnapshotEtcd(ctx context.Context, uc UpgradeContex
 	done, snapshots, failure, err := SnapshotEtcd(ctx, i.inner, uc, name)
 	i.record("SnapshotEtcd", classifyReady(done && failure == "", err), start)
 	return done, snapshots, failure, err
+}
+
+// Postcheck passes the optional Postchecker capability through and
+// records it like Preflight.
+func (i *instrumentedAdapter) Postcheck(ctx context.Context, uc UpgradeContext) (bool, string, error) {
+	if _, ok := i.inner.(Postchecker); !ok {
+		return true, "", nil
+	}
+	start := time.Now()
+	healthy, reason, err := Postcheck(ctx, i.inner, uc)
+	i.record("Postcheck", classifyReady(healthy, err), start)
+	return healthy, reason, err
 }
 
 func (i *instrumentedAdapter) record(operation, outcome string, start time.Time) {

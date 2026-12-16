@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1020,6 +1021,108 @@ func (a *Adapter) Verify(ctx context.Context, uc provider.UpgradeContext) (bool,
 		batch = append(batch, node)
 	}
 	return k8sutil.CheckAPIServersAtVersion(ctx, uc.RestConfig, uc.Reader(), batch, uc.TargetVersion)
+}
+
+// The add-ons `kubeadm upgrade apply` updates to the target version, by
+// the names kubeadm gives them. A cluster that runs either of its own
+// accord, or not at all, has no such object, and nothing to wait for.
+const (
+	kubeProxyDaemonSet = "kube-proxy"
+	coreDNSDeployment  = "coredns"
+)
+
+// Postcheck confirms, once a hop has upgraded every group, what the
+// control-plane upgrade changed beyond each node: the API server on every
+// control-plane node is ready and serves the target, every one of them
+// reaches etcd, and the kube-proxy and CoreDNS add-ons `kubeadm upgrade
+// apply` updates have rolled out. Each batch is checked as it finishes,
+// but a node checked early can fail later, and the add-ons roll out in the
+// background after the first node. A worker group changes nothing beyond
+// its nodes.
+func (a *Adapter) Postcheck(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
+	if uc.Group == nil || uc.Group.Spec.Role != upgradev1alpha1.RoleControlPlane {
+		return true, "", nil
+	}
+	if uc.RestConfig == nil {
+		return false, "", fmt.Errorf(
+			"cannot check the upgraded control plane: no RestConfig configured for the kubeadm adapter",
+		)
+	}
+	reader := uc.Reader()
+	var nodes []corev1.Node
+	for _, name := range uc.Group.Spec.Nodes {
+		var node corev1.Node
+		if err := uc.Client.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return false, "", fmt.Errorf("getting node %q: %w", name, err)
+		}
+		nodes = append(nodes, node)
+	}
+
+	ok, reason, err := k8sutil.CheckAPIServersAtVersion(ctx, uc.RestConfig, reader, nodes, uc.TargetVersion)
+	if err != nil || !ok {
+		return false, reason, err
+	}
+	etcd, err := k8sutil.CheckEtcdQuorumViaAPIServers(ctx, uc.RestConfig, reader, nodes)
+	if err != nil {
+		return false, "", err
+	}
+	for i := range nodes {
+		if !slices.Contains(etcd.HealthyNodes, nodes[i].Name) {
+			return false, fmt.Sprintf("the API server on node %s does not report etcd healthy", nodes[i].Name), nil
+		}
+	}
+	return addOnsRolledOut(ctx, uc.Client)
+}
+
+// addOnsRolledOut reports whether the add-ons `kubeadm upgrade apply`
+// updates have rolled out.
+func addOnsRolledOut(ctx context.Context, c client.Client) (bool, string, error) {
+	var ds appsv1.DaemonSet
+	err := c.Get(ctx, client.ObjectKey{Namespace: metav1.NamespaceSystem, Name: kubeProxyDaemonSet}, &ds)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return false, "", fmt.Errorf("getting DaemonSet %s/%s: %w", metav1.NamespaceSystem, kubeProxyDaemonSet, err)
+	default:
+		notReady, err := countNotReadyNodes(ctx, c)
+		if err != nil {
+			return false, "", err
+		}
+		if ok, reason := k8sutil.DaemonSetRolledOut(&ds, notReady); !ok {
+			return false, reason, nil
+		}
+	}
+
+	var deploy appsv1.Deployment
+	err = c.Get(ctx, client.ObjectKey{Namespace: metav1.NamespaceSystem, Name: coreDNSDeployment}, &deploy)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return false, "", fmt.Errorf("getting Deployment %s/%s: %w", metav1.NamespaceSystem, coreDNSDeployment, err)
+	default:
+		if ok, reason := k8sutil.DeploymentRolledOut(&deploy); !ok {
+			return false, reason, nil
+		}
+	}
+	return true, "", nil
+}
+
+// countNotReadyNodes counts the cluster's nodes that are not Ready.
+func countNotReadyNodes(ctx context.Context, c client.Client) (int32, error) {
+	var nodes corev1.NodeList
+	if err := c.List(ctx, &nodes); err != nil {
+		return 0, fmt.Errorf("listing nodes: %w", err)
+	}
+	var n int32
+	for i := range nodes.Items {
+		if !k8sutil.IsNodeReady(&nodes.Items[i]) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // activeBatchNames names the nodes of the group's current batch: started

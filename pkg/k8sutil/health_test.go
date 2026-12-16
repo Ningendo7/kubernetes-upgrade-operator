@@ -553,3 +553,70 @@ func TestAPIServerProbes_UseTheAdvertisedEndpoint(t *testing.T) {
 		t.Errorf("etcd check: %+v, err %v; want 1 healthy member", status, err)
 	}
 }
+
+// TestDaemonSetRolledOut: as `kubectl rollout status`, except that a pod
+// that cannot start because its node is down does not count against it.
+func TestDaemonSetRolledOut(t *testing.T) {
+	ds := func(generation, observed int64, desired, updated, available int32) *appsv1.DaemonSet {
+		return &appsv1.DaemonSet{
+			Name: "kube-proxy", Namespace: "kube-system", Generation: generation,
+			Status: appsv1.DaemonSetStatus{ObservedGeneration: observed, DesiredNumberScheduled: desired,
+				UpdatedNumberScheduled: updated, NumberAvailable: available},
+		}
+	}
+	onDelete := ds(1, 1, 3, 1, 3)
+	onDelete.Spec.UpdateStrategy.Type = appsv1.OnDeleteDaemonSetStrategyType
+	for _, tc := range []struct {
+		name       string
+		ds         *appsv1.DaemonSet
+		notReady   int32
+		wantOK     bool
+		wantReason string
+	}{
+		{"rolled out", ds(2, 2, 3, 3, 3), 0, true, ""},
+		{"change not seen yet", ds(2, 1, 3, 3, 3), 0, false, "latest change"},
+		{"pods not updated", ds(2, 2, 3, 2, 3), 0, false, "updated 2 of 3"},
+		{"pods not available", ds(2, 2, 3, 3, 2), 0, false, "2 of 3 pods available"},
+		{"the missing pod is on a down node", ds(2, 2, 3, 2, 2), 1, true, ""},
+		{"more missing than down nodes", ds(2, 2, 3, 1, 1), 1, false, "updated 1 of 3"},
+		{"OnDelete checks availability only", onDelete, 0, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, reason := DaemonSetRolledOut(tc.ds, tc.notReady)
+			if ok != tc.wantOK || !strings.Contains(reason, tc.wantReason) {
+				t.Errorf("got (%v, %q), want (%v, %q)", ok, reason, tc.wantOK, tc.wantReason)
+			}
+		})
+	}
+}
+
+// TestDeploymentRolledOut: as `kubectl rollout status`.
+func TestDeploymentRolledOut(t *testing.T) {
+	deploy := func(generation, observed int64, replicas, total, updated, available int32) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			Name: "coredns", Namespace: "kube-system", Generation: generation,
+			Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: observed, Replicas: total,
+				UpdatedReplicas: updated, AvailableReplicas: available},
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		deploy     *appsv1.Deployment
+		wantOK     bool
+		wantReason string
+	}{
+		{"rolled out", deploy(3, 3, 2, 2, 2, 2), true, ""},
+		{"change not seen yet", deploy(3, 2, 2, 2, 2, 2), false, "latest change"},
+		{"replicas not updated", deploy(3, 3, 2, 2, 1, 2), false, "updated 1 of 2"},
+		{"old replicas still running", deploy(3, 3, 2, 3, 2, 2), false, "1 old replicas"},
+		{"replicas not available", deploy(3, 3, 2, 2, 2, 1), false, "1 of 2 replicas available"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, reason := DeploymentRolledOut(tc.deploy)
+			if ok != tc.wantOK || !strings.Contains(reason, tc.wantReason) {
+				t.Errorf("got (%v, %q), want (%v, %q)", ok, reason, tc.wantOK, tc.wantReason)
+			}
+		})
+	}
+}

@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -61,6 +64,7 @@ func adapterTestScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	_ = batchv1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
 	return scheme
 }
 
@@ -979,6 +983,110 @@ func TestAdapter_Verify_ComponentsStageRequiresRestConfig(t *testing.T) {
 	if _, _, err := a.Verify(context.Background(), uc); err == nil {
 		t.Fatal("expected Verify to fail loudly without a RestConfig, not pass the components stage unchecked")
 	}
+}
+
+// TestAdapter_Postcheck: after a hop, a control-plane group passes only
+// when its API server serves the target, reports etcd healthy, and the
+// kube-proxy and CoreDNS add-ons have rolled out. A kube-proxy pod that
+// cannot start because its node is down does not hold it, nor does an
+// add-on the cluster does not run. A worker group has nothing to check.
+func TestAdapter_Postcheck(t *testing.T) {
+	const target = "v1.31.14"
+	kubeProxy := func(desired, updated, available int32) *appsv1.DaemonSet {
+		return &appsv1.DaemonSet{
+			Name: kubeProxyDaemonSet, Namespace: "kube-system", Generation: 2,
+			Status: appsv1.DaemonSetStatus{ObservedGeneration: 2, DesiredNumberScheduled: desired,
+				UpdatedNumberScheduled: updated, NumberAvailable: available},
+		}
+	}
+	coreDNS := func(updated, available int32) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			Name: coreDNSDeployment, Namespace: "kube-system", Generation: 3,
+			Spec: appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2,
+				UpdatedReplicas: updated, AvailableReplicas: available},
+		}
+	}
+	downNode := testNode("w-down")
+	downNode.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionUnknown}}
+
+	for _, tc := range []struct {
+		name       string
+		version    string
+		etcdStatus int
+		objs       []client.Object
+		wantOK     bool
+		wantReason string
+	}{
+		{name: "healthy", version: target, etcdStatus: http.StatusOK,
+			objs: []client.Object{kubeProxy(3, 3, 3), coreDNS(2, 2)}, wantOK: true},
+		{name: "API server behind", version: "v1.30.14", etcdStatus: http.StatusOK,
+			objs: []client.Object{kubeProxy(3, 3, 3), coreDNS(2, 2)}, wantReason: "serves v1.30.14"},
+		{name: "etcd unhealthy", version: target, etcdStatus: http.StatusInternalServerError,
+			objs: []client.Object{kubeProxy(3, 3, 3), coreDNS(2, 2)}, wantReason: "etcd"},
+		{name: "kube-proxy rolling out", version: target, etcdStatus: http.StatusOK,
+			objs: []client.Object{kubeProxy(3, 2, 3), coreDNS(2, 2)}, wantReason: "kube-system/kube-proxy has updated 2 of 3"},
+		{name: "kube-proxy pod on a down node", version: target, etcdStatus: http.StatusOK,
+			objs: []client.Object{kubeProxy(3, 2, 2), coreDNS(2, 2), &downNode}, wantOK: true},
+		{name: "CoreDNS rolling out", version: target, etcdStatus: http.StatusOK,
+			objs: []client.Object{kubeProxy(3, 3, 3), coreDNS(2, 1)}, wantReason: "kube-system/coredns has 1 of 2"},
+		{name: "no add-ons", version: target, etcdStatus: http.StatusOK, wantOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/readyz":
+					_, _ = w.Write([]byte("ok"))
+				case "/version":
+					_, _ = fmt.Fprintf(w, `{"gitVersion":%q}`, tc.version)
+				case "/healthz/etcd":
+					w.WriteHeader(tc.etcdStatus)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			node := testNode("cp-1")
+			node.Labels = map[string]string{k8sutil.ControlPlaneLabelKey: ""}
+			node.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+			apiServer := &corev1.Pod{
+				Name: "kube-apiserver-cp-1", Namespace: "kube-system",
+				Labels: map[string]string{"component": "kube-apiserver"},
+				Annotations: map[string]string{
+					corev1.MirrorPodAnnotationKey:                                     "hash",
+					"kubeadm.kubernetes.io/kube-apiserver.advertise-address.endpoint": strings.TrimPrefix(srv.URL, "https://"),
+				},
+				Spec: corev1.PodSpec{NodeName: "cp-1"},
+			}
+			c := newAdapterTestClient(append([]client.Object{&node, apiServer}, tc.objs...)...)
+			uc := provider.UpgradeContext{
+				Client: c, Group: preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-1", "cp-gone"),
+				TargetVersion: target, RestConfig: &rest.Config{Host: srv.URL, Insecure: true},
+			}
+			ok, reason, err := (&Adapter{}).Postcheck(context.Background(), uc)
+			if err != nil {
+				t.Fatalf("Postcheck: %v", err)
+			}
+			if ok != tc.wantOK || !strings.Contains(reason, tc.wantReason) {
+				t.Errorf("got (%v, %q), want (%v, reason containing %q)", ok, reason, tc.wantOK, tc.wantReason)
+			}
+		})
+	}
+
+	t.Run("a worker group has nothing to check", func(t *testing.T) {
+		uc := provider.UpgradeContext{Client: newAdapterTestClient(coreDNS(0, 0)),
+			Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1"), TargetVersion: target}
+		if ok, reason, err := (&Adapter{}).Postcheck(context.Background(), uc); err != nil || !ok {
+			t.Errorf("got (%v, %q, %v), want a pass", ok, reason, err)
+		}
+	})
+	t.Run("a control plane without a RestConfig is an error", func(t *testing.T) {
+		uc := provider.UpgradeContext{Client: newAdapterTestClient(),
+			Group: preflightGroup(upgradev1alpha1.RoleControlPlane, "cp-1"), TargetVersion: target}
+		if _, _, err := (&Adapter{}).Postcheck(context.Background(), uc); err == nil {
+			t.Error("expected an error, not a pass with the API servers unchecked")
+		}
+	})
 }
 
 func nodeAt(name, kubeletVersion string) *corev1.Node {

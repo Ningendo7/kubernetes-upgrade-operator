@@ -267,6 +267,9 @@ type preflightingAdapter struct {
 	done    bool
 	failure string
 	asked   []provider.UpgradeContext
+	// unhealthy is Postcheck's reason; empty passes.
+	unhealthy   string
+	postchecked []provider.UpgradeContext
 }
 
 func (p *preflightingAdapter) Preflight(_ context.Context, uc provider.UpgradeContext) (bool, string, error) {
@@ -274,10 +277,15 @@ func (p *preflightingAdapter) Preflight(_ context.Context, uc provider.UpgradeCo
 	return p.done, p.failure, nil
 }
 
+func (p *preflightingAdapter) Postcheck(_ context.Context, uc provider.UpgradeContext) (bool, string, error) {
+	p.postchecked = append(p.postchecked, uc)
+	return p.unhealthy == "", p.unhealthy, nil
+}
+
 // newPreflightTestReconciler returns a reconciler for a KubernetesUpgrade
 // in Prechecks with a control-plane and a worker group, each with a Ready
-// node one minor behind the target, and adapter answering preflight for
-// both groups.
+// node one minor behind the target, and adapter answering preflight and
+// postchecks for both groups.
 func newPreflightTestReconciler(t *testing.T, adapter *preflightingAdapter) (*KubernetesUpgradeReconciler, *upgradev1alpha1.KubernetesUpgrade) {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -525,6 +533,90 @@ func TestNodeReadyWait_EndsAfterATimeout(t *testing.T) {
 		if got.Status.Phase != upgradev1alpha1.PhaseComplete {
 			t.Errorf("phase=%s message=%q; want Complete with only a node outside the upgrade NotReady",
 				got.Status.Phase, got.Status.Message)
+		}
+	})
+}
+
+// TestPostchecks_HealthMustHold: after the last hop the upgrade completes
+// only once every group's provider checks have passed, at the hop's
+// target, and kept passing without a break for PostcheckHold. Checks that
+// never pass fail the upgrade with their reason.
+func TestPostchecks_HealthMustHold(t *testing.T) {
+	setup := func(t *testing.T, adapter *preflightingAdapter) (
+		*KubernetesUpgradeReconciler, func() *upgradev1alpha1.KubernetesUpgrade) {
+		t.Helper()
+		r, ku := newPreflightTestReconciler(t, adapter)
+		r.PostcheckHold = time.Minute
+		start := time.Now()
+		r.clock = func() time.Time { return start }
+		for _, n := range []string{"cp-1", "w-1"} {
+			upgradeKubelet(t, r.Client, n)
+		}
+		ku.Status.Phase = upgradev1alpha1.PhasePostchecks
+		ku.Status.StepPlan = []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.30.14", ToVersion: "v1.31.14"}}
+		if err := r.Status().Update(context.Background(), ku); err != nil {
+			t.Fatal(err)
+		}
+		return r, func() *upgradev1alpha1.KubernetesUpgrade {
+			t.Helper()
+			var got upgradev1alpha1.KubernetesUpgrade
+			if err := r.Get(context.Background(), client.ObjectKey{Name: "up"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.reconcilePostchecks(context.Background(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Get(context.Background(), client.ObjectKey{Name: "up"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			return &got
+		}
+	}
+	expect := func(t *testing.T, ku *upgradev1alpha1.KubernetesUpgrade,
+		phase upgradev1alpha1.KubernetesUpgradePhase, reason, text string) {
+		t.Helper()
+		cond := meta.FindStatusCondition(ku.Status.Conditions, postchecksConditionType)
+		if ku.Status.Phase != phase || cond == nil || cond.Reason != reason || !strings.Contains(cond.Message, text) {
+			t.Fatalf("phase=%s Postchecks=%+v; want %s with reason %s naming %q", ku.Status.Phase, cond, phase, reason, text)
+		}
+	}
+
+	t.Run("a break in health starts the hold again", func(t *testing.T) {
+		adapter := &preflightingAdapter{unhealthy: "API server on node cp-1 serves v1.30.14"}
+		r, pass := setup(t, adapter)
+
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Unhealthy", "serves v1.30.14")
+		if got := adapter.postchecked[0]; got.Group.Name != "up-control-plane" || got.TargetVersion != "v1.31.14" {
+			t.Errorf("checked group %q at %q, want up-control-plane at the hop's target", got.Group.Name, got.TargetVersion)
+		}
+
+		adapter.unhealthy = ""
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Holding", "1m0s")
+		advanceKUClock(r, 50*time.Second)
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Holding", "1m0s")
+
+		adapter.unhealthy = "Deployment kube-system/coredns has 1 of 2 replicas available"
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Unhealthy", "coredns")
+		adapter.unhealthy = ""
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Holding", "1m0s")
+		advanceKUClock(r, 50*time.Second)
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Holding", "1m0s")
+
+		advanceKUClock(r, 20*time.Second)
+		expect(t, pass(), upgradev1alpha1.PhaseComplete, "Passed", "v1.31.14")
+	})
+
+	t.Run("checks that never pass fail the upgrade", func(t *testing.T) {
+		adapter := &preflightingAdapter{unhealthy: "API server on node cp-1 serves v1.30.14"}
+		r, pass := setup(t, adapter)
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Unhealthy", "serves v1.30.14")
+		advanceKUClock(r, postcheckTimeout-time.Minute)
+		expect(t, pass(), upgradev1alpha1.PhasePostchecks, "Unhealthy", "serves v1.30.14")
+		advanceKUClock(r, 2*time.Minute)
+		ku := pass()
+		expect(t, ku, upgradev1alpha1.PhaseFailed, "Failed", "serves v1.30.14")
+		if !strings.Contains(ku.Status.Message, "serves v1.30.14") {
+			t.Errorf("message %q does not say why", ku.Status.Message)
 		}
 	})
 }

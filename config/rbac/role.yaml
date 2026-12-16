@@ -42,6 +42,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+- apiGroups:
   - events.k8s.io
   resources:
   - events

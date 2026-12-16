@@ -162,6 +162,13 @@ func (r *KubernetesUpgradeReconciler) notReadyNodeOfUpgrade(ctx context.Context,
 	return "", "", nil
 }
 
+// Reasons shared by the Preflight, EtcdSnapshot and Postchecks conditions.
+const (
+	checkRunningReason = "Running"
+	checkPassedReason  = "Passed"
+	checkFailedReason  = "Failed"
+)
+
 const (
 	preflightConditionType = "Preflight"
 	preflightPollInterval  = 10 * time.Second
@@ -189,7 +196,7 @@ func (r *KubernetesUpgradeReconciler) preflightGroups(ctx context.Context, ku *u
 		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 			Type:    preflightConditionType,
 			Status:  metav1.ConditionUnknown,
-			Reason:  "Running",
+			Reason:  checkRunningReason,
 			Message: "Running preflight checks on every node",
 		})
 		return false, r.updateStatus(ctx, ku)
@@ -225,7 +232,7 @@ func (r *KubernetesUpgradeReconciler) preflightGroups(ctx context.Context, ku *u
 	passed := metav1.Condition{
 		Type:    preflightConditionType,
 		Status:  metav1.ConditionTrue,
-		Reason:  "Passed",
+		Reason:  checkPassedReason,
 		Message: "Every node passed its preflight checks",
 	}
 	if !checked {
@@ -291,7 +298,7 @@ func (r *KubernetesUpgradeReconciler) failPreflight(ctx context.Context, ku *upg
 	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 		Type:    preflightConditionType,
 		Status:  metav1.ConditionFalse,
-		Reason:  "Failed",
+		Reason:  checkFailedReason,
 		Message: msg,
 	})
 	setKUPhase(ku, upgradev1alpha1.PhaseFailed)
@@ -372,7 +379,7 @@ func (r *KubernetesUpgradeReconciler) snapshotEtcd(ctx context.Context, ku *upgr
 		meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 			Type:    etcdSnapshotConditionType,
 			Status:  metav1.ConditionUnknown,
-			Reason:  "Running",
+			Reason:  checkRunningReason,
 			Message: "Saving etcd on each control-plane node",
 		})
 		return false, r.updateStatus(ctx, ku)
@@ -422,7 +429,7 @@ func (r *KubernetesUpgradeReconciler) failEtcdSnapshot(ctx context.Context, ku *
 	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 		Type:    etcdSnapshotConditionType,
 		Status:  metav1.ConditionFalse,
-		Reason:  "Failed",
+		Reason:  checkFailedReason,
 		Message: msg,
 	})
 	setKUPhase(ku, upgradev1alpha1.PhaseFailed)

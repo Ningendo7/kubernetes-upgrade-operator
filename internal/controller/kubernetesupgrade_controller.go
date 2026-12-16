@@ -62,6 +62,11 @@ type KubernetesUpgradeReconciler struct {
 	// it unset.
 	Recorder events.EventRecorder
 
+	// PostcheckHold is how long the checks after each hop must keep
+	// passing, without a break, before the upgrade moves on (see
+	// DefaultPostcheckHold). Zero moves on at the first pass.
+	PostcheckHold time.Duration
+
 	// waits measures the preflight timeout and the upgrade lease's
 	// staleness by this process's own clock; see k8sutil.Sightings.
 	waits k8sutil.Sightings
@@ -125,6 +130,9 @@ const (
 // +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:urls=/version,verbs=get
+// +kubebuilder:rbac:groups="",resources=pods,verbs=list
+// +kubebuilder:rbac:groups=apps,resources=daemonsets;deployments,verbs=get
+// +kubebuilder:rbac:urls=/healthz/etcd,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // The Lease that lets one upgrade run at a time is in the operator's own

@@ -120,6 +120,15 @@ func TestAdapter_InPlace_HasKubeadmSafeguards(t *testing.T) {
 			t.Errorf("expected abandon to stop the preflight job, %d left", n)
 		}
 	})
+
+	t.Run("a control plane is checked after each hop", func(t *testing.T) {
+		g := group(upgradev1alpha1.StrategyInPlace)
+		g.Spec.Role = upgradev1alpha1.RoleControlPlane
+		uc := provider.UpgradeContext{Client: newGenericTestClient(), Group: g, TargetVersion: "v1.31.14"}
+		if healthy, _, err := provider.Postcheck(ctx, a, uc); err == nil || healthy {
+			t.Errorf("got (%v, %v), want kubeadm's checks to refuse a control plane they cannot reach", healthy, err)
+		}
+	})
 }
 
 func TestAdapter_InPlace_DelegatesToKubeadmExecutor(t *testing.T) {

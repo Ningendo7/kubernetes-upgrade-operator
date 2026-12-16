@@ -558,3 +558,54 @@ func describeNotReady(pod *corev1.Pod) string {
 	}
 	return fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 }
+
+// DaemonSetRolledOut reports whether ds runs its current pod template,
+// available, on every node it is meant to, as `kubectl rollout status`
+// does. Up to notReadyNodes pods may be missing from either count: a node
+// that is not Ready can neither start a pod nor have its old one replaced,
+// so one that is down outside the upgrade would otherwise hold it forever.
+// Under OnDelete, pods change only when deleted, so only availability is
+// checked.
+func DaemonSetRolledOut(ds *appsv1.DaemonSet, notReadyNodes int32) (bool, string) {
+	name := ds.Namespace + "/" + ds.Name
+	if ds.Status.ObservedGeneration < ds.Generation {
+		return false, fmt.Sprintf("DaemonSet %s has not acted on its latest change yet", name)
+	}
+	desired := ds.Status.DesiredNumberScheduled
+	want := desired - notReadyNodes
+	if ds.Spec.UpdateStrategy.Type != appsv1.OnDeleteDaemonSetStrategyType && ds.Status.UpdatedNumberScheduled < want {
+		return false, fmt.Sprintf("DaemonSet %s has updated %d of %d pods",
+			name, ds.Status.UpdatedNumberScheduled, desired)
+	}
+	if ds.Status.NumberAvailable < want {
+		return false, fmt.Sprintf("DaemonSet %s has %d of %d pods available",
+			name, ds.Status.NumberAvailable, desired)
+	}
+	return true, ""
+}
+
+// DeploymentRolledOut reports whether d runs only its current pod
+// template, with every replica available, as `kubectl rollout status`
+// does.
+func DeploymentRolledOut(d *appsv1.Deployment) (bool, string) {
+	name := d.Namespace + "/" + d.Name
+	if d.Status.ObservedGeneration < d.Generation {
+		return false, fmt.Sprintf("Deployment %s has not acted on its latest change yet", name)
+	}
+	replicas := int32(1)
+	if d.Spec.Replicas != nil {
+		replicas = *d.Spec.Replicas
+	}
+	switch {
+	case d.Status.UpdatedReplicas < replicas:
+		return false, fmt.Sprintf("Deployment %s has updated %d of %d replicas",
+			name, d.Status.UpdatedReplicas, replicas)
+	case d.Status.Replicas > d.Status.UpdatedReplicas:
+		return false, fmt.Sprintf("Deployment %s still runs %d old replicas",
+			name, d.Status.Replicas-d.Status.UpdatedReplicas)
+	case d.Status.AvailableReplicas < d.Status.UpdatedReplicas:
+		return false, fmt.Sprintf("Deployment %s has %d of %d replicas available",
+			name, d.Status.AvailableReplicas, d.Status.UpdatedReplicas)
+	}
+	return true, ""
+}

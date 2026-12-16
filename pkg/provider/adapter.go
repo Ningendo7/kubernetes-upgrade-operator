@@ -180,6 +180,26 @@ func SnapshotEtcd(ctx context.Context, a Adapter, uc UpgradeContext, name string
 	return true, nil, "", nil
 }
 
+// Postchecker is implemented by adapters whose upgrade changes more than
+// each node: a cluster-wide component such as the API servers, etcd or an
+// add-on the control-plane upgrade rolls. Postcheck runs once a hop has
+// upgraded every group, and reports whether what the hop changed outside
+// the nodes is healthy at uc.TargetVersion. It is called repeatedly, so a
+// check that has not passed yet says why in reason, and must not change
+// anything.
+type Postchecker interface {
+	Postcheck(ctx context.Context, uc UpgradeContext) (healthy bool, reason string, err error)
+}
+
+// Postcheck calls a's Postcheck if it has one. An adapter without one
+// changes nothing beyond the nodes the controller already checks.
+func Postcheck(ctx context.Context, a Adapter, uc UpgradeContext) (bool, string, error) {
+	if p, ok := a.(Postchecker); ok {
+		return p.Postcheck(ctx, uc)
+	}
+	return true, "", nil
+}
+
 // Abandoner is implemented by adapters that leave resources behind for a
 // group, such as executor Jobs, that must not outlive it. Abandon runs
 // when the group is deleted. It must stop work that can no longer finish
