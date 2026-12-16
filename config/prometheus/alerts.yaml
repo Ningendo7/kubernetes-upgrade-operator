@@ -32,11 +32,12 @@ spec:
           annotations:
             summary: "KubernetesUpgrade {{ $labels.namespace }}/{{ $labels.name }} is {{ $labels.phase }}"
             description: >-
-              This operator does not auto-roll-back or auto-resume. A
-              failed upgrade stays that way until a human
-              inspects it, resolves the cause, and either edits or deletes
-              the KubernetesUpgrade. Check its status.conditions and the
-              child NodeGroupUpgrade objects for the specific failure.
+              This operator does not roll back or resume by itself. A
+              failed upgrade ignores edits and stays failed until a human
+              finds the cause in its status.message, status.conditions and
+              child NodeGroupUpgrade objects, fixes it, then deletes the
+              KubernetesUpgrade and creates it again.
+            runbook_url: https://github.com/Ningendo7/kubernetes-upgrade-operator/blob/main/docs/recovery.md
 
         - alert: KubernetesUpgradeStalled
           # Aging phase-start timestamp, excluding objects already in a
@@ -59,6 +60,7 @@ spec:
               GroupPaused), a control-plane precheck that never passes, a
               drain blocked indefinitely by a PodDisruptionBudget, or an
               executor Job stuck retrying.
+            runbook_url: https://github.com/Ningendo7/kubernetes-upgrade-operator/blob/main/docs/recovery.md#an-upgrade-that-is-not-moving
 
         - alert: UpgradeExecutorJobsFailing
           expr: sum(rate(kuo_executor_job_total{outcome="failed"}[15m])) by (provider, kind) > 0

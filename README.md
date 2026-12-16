@@ -54,11 +54,11 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 - AWS EKS, AWS Auto Scaling Groups and Linode LKE. An upgrade that finds a node group of one fails before touching any node, unless that group is skipped or outside `spec.scope`.
 - Kubelets installed from RPM packages: preflight refuses such a node before any node changes.
 - Windows nodes: leave them out with `spec.scope.nodeSelector`.
-- Rolling back: a failed upgrade stops and waits for a human. Restoring etcd from the snapshots the operator takes is a manual procedure.
+- Rolling back: a failed upgrade stops and waits for a human, and is retried by deleting it and creating it again. Restoring etcd from the snapshots the operator takes is a manual procedure. [docs/recovery.md](docs/recovery.md) covers both.
 - The chart ships no Prometheus alert rules or Grafana dashboard. Both are in `config/prometheus` and `config/grafana`.
 - The API is `v1alpha1` and may change between releases without a migration.
 
-Running upgrades without clients noticing depends partly on the load balancer and the workloads; see [docs/operating.md](docs/operating.md).
+Running upgrades without clients noticing depends partly on the load balancer and the workloads; see [docs/operating.md](docs/operating.md). When an upgrade fails or stops moving, see [docs/recovery.md](docs/recovery.md).
 
 ## Development
 
