@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -387,25 +386,26 @@ func TestEtcdSnapshotRoomScript(t *testing.T) {
 
 	// The free space left must cover kubeadm's copy of the data directory
 	// as well as the snapshot: with room for the snapshot and only half
-	// the copy, it refuses.
+	// the copy, it refuses. df reports a fixed free space, since the real
+	// one moves while other tests and builds write to the same disk.
 	t.Run("counts kubeadm's copy of etcd's data", func(t *testing.T) {
 		const walKiB = 64 * 1024
+		const availKiB = 10 * 1024 * 1024
 		dir, data, kubeadmDir := setup(t, walKiB)
-		var fs syscall.Statfs_t
-		if err := syscall.Statfs(dir, &fs); err != nil {
+		bin := t.TempDir()
+		df := fmt.Sprintf("#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n"+
+			"echo '/dev/test %d 0 %d 0%% /'\n", availKiB, availKiB)
+		if err := os.WriteFile(filepath.Join(bin, "df"), []byte(df), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		availKiB := int64(fs.Bavail) * int64(fs.Bsize) / 1024
+		path := "PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH")
 		keep := availKiB - 5 - walKiB/2
-		if keep <= 0 {
-			t.Skip("not enough free disk to run this")
-		}
-		out, err := run(t, dir, data, kubeadmDir, fmt.Sprintf("MIN_FREE_KIB=%d", keep), "MIN_FREE_PERCENT=0")
+		out, err := run(t, dir, data, kubeadmDir, fmt.Sprintf("MIN_FREE_KIB=%d", keep), "MIN_FREE_PERCENT=0", path)
 		if err == nil || !strings.Contains(out, "the etcd snapshot with kubeadm's copy of etcd's data needs") {
 			t.Errorf("want a refusal counting both copies, got %v\n%s", err, out)
 		}
 
-		out, err = run(t, dir, data, kubeadmDir, fmt.Sprintf("MIN_FREE_KIB=%d", keep-walKiB), "MIN_FREE_PERCENT=0")
+		out, err = run(t, dir, data, kubeadmDir, fmt.Sprintf("MIN_FREE_KIB=%d", keep-walKiB), "MIN_FREE_PERCENT=0", path)
 		if err != nil {
 			t.Errorf("want room once the copy fits, got %v\n%s", err, out)
 		}
