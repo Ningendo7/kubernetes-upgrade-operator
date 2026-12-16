@@ -48,8 +48,14 @@ const (
 )
 
 // newNodeProgress builds the progress entry for one node, deciding up front
-// whether this pass has any work to do on it.
-func newNodeProgress(node *corev1.Node, targetVersion string, now metav1.Time) (upgradev1alpha1.NodeProgress, error) {
+// whether this pass has any work to do on it. In a components stage
+// (components true) a node's kubelet says nothing about its static pods,
+// which may still be older after a kubelet upgraded out of band or an
+// earlier upgrade that stopped partway, so only a kubelet past the target
+// marks the node done. kubeadm upgrade leaves components already at the
+// target as they are.
+func newNodeProgress(node *corev1.Node, targetVersion string, now metav1.Time,
+	components bool) (upgradev1alpha1.NodeProgress, error) {
 	np := upgradev1alpha1.NodeProgress{
 		Name:        node.Name,
 		FromVersion: node.Status.NodeInfo.KubeletVersion,
@@ -62,7 +68,7 @@ func newNodeProgress(node *corev1.Node, targetVersion string, now metav1.Time) (
 	if err != nil {
 		return np, fmt.Errorf("comparing version of node %q: %w", node.Name, err)
 	}
-	if cmp >= 0 {
+	if cmp > 0 || (cmp == 0 && !components) {
 		np.Phase = progressAlreadyAtTarget
 		np.StartedAt, np.CompletedAt = &now, &now
 		return np, nil
@@ -79,10 +85,15 @@ func newNodeProgress(node *corev1.Node, targetVersion string, now metav1.Time) (
 }
 
 // seedNodeProgress builds the progress list for a pass from the group's
-// member nodes. Nodes that no longer exist are left out.
-func (r *NodeGroupUpgradeReconciler) seedNodeProgress(ctx context.Context, names []string, targetVersion string) ([]upgradev1alpha1.NodeProgress, error) {
-	now := metav1.Now()
-	progress := make([]upgradev1alpha1.NodeProgress, 0, len(names))
+// member nodes, for a components stage when components is true (see
+// newNodeProgress). When no node's kubelet is below the target, the
+// components stage already ran, since it always comes before the
+// kubelets, so every node is taken as done as for any other group. Nodes
+// that no longer exist are left out.
+func (r *NodeGroupUpgradeReconciler) seedNodeProgress(ctx context.Context, names []string, targetVersion string,
+	components bool) ([]upgradev1alpha1.NodeProgress, error) {
+	nodes := make([]corev1.Node, 0, len(names))
+	anyBelow := false
 	for _, name := range names {
 		var node corev1.Node
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
@@ -91,7 +102,15 @@ func (r *NodeGroupUpgradeReconciler) seedNodeProgress(ctx context.Context, names
 			}
 			return nil, fmt.Errorf("getting node %q: %w", name, err)
 		}
-		np, err := newNodeProgress(&node, targetVersion, now)
+		nodes = append(nodes, node)
+		if cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, targetVersion); err != nil || cmp < 0 {
+			anyBelow = true
+		}
+	}
+	now := metav1.Now()
+	progress := make([]upgradev1alpha1.NodeProgress, 0, len(nodes))
+	for i := range nodes {
+		np, err := newNodeProgress(&nodes[i], targetVersion, now, components && anyBelow)
 		if err != nil {
 			return nil, err
 		}
@@ -204,7 +223,8 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 			}
 			return false, fmt.Errorf("getting node %q: %w", name, err)
 		}
-		np, err := newNodeProgress(&node, ng.Spec.TargetVersion, now)
+		np, err := newNodeProgress(&node, ng.Spec.TargetVersion, now,
+			ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents)
 		if err != nil {
 			return false, err
 		}

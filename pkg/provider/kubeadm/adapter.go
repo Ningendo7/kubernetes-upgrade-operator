@@ -585,9 +585,17 @@ func stageOf(group *upgradev1alpha1.NodeGroupUpgrade) upgradev1alpha1.UpgradeSta
 	return group.Status.Stage
 }
 
+// isFirstControlPlaneUpgrade reports whether no node of the group has had
+// its components upgraded to targetVersion yet, so the next one runs
+// "kubeadm upgrade apply". Only a node the group upgraded counts, Upgraded
+// or Ready: one passed over as already at the target, or deferred to a
+// later pass, says nothing about whether apply has run. Running apply
+// again at the version the cluster already runs is safe; skipping it
+// leaves every node's "upgrade node" with nothing to upgrade to.
 func isFirstControlPlaneUpgrade(group *upgradev1alpha1.NodeGroupUpgrade, targetVersion string) bool {
 	for _, np := range group.Status.NodeProgress {
-		if np.ToVersion == targetVersion && np.CompletedAt != nil {
+		upgraded := np.Phase == "Upgraded" || np.Phase == "Ready"
+		if upgraded && np.ToVersion == targetVersion && np.CompletedAt != nil {
 			return false
 		}
 	}

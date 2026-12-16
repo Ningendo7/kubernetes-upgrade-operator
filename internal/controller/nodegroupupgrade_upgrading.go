@@ -161,7 +161,10 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 // recreated KubernetesUpgrade is revisiting a node it already finished.
 // Dispatching a Job anyway would install an older version over a newer
 // one. NextGroupTarget guards against that for whole groups, but a group
-// has one target for every member, so each node needs its own guard.
+// has one target for every member, so each node needs its own guard. In a
+// components stage only a kubelet past the target is skipped, as in
+// newNodeProgress: one at the target says nothing about the node's static
+// pods.
 func skipNodesAtTarget(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
 	batch []corev1.Node) ([]corev1.Node, bool) {
 	remaining := make([]corev1.Node, 0, len(batch))
@@ -175,7 +178,7 @@ func skipNodesAtTarget(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade
 		// An unparsable version is not skipped: the normal dispatch path
 		// surfaces a clearer error for it.
 		cmp, err := k8sutil.CompareVersions(node.Status.NodeInfo.KubeletVersion, ng.Spec.TargetVersion)
-		if err != nil || cmp < 0 {
+		if err != nil || cmp < 0 || (cmp == 0 && ng.Status.Stage == upgradev1alpha1.StageControlPlaneComponents) {
 			remaining = append(remaining, node)
 			continue
 		}

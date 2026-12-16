@@ -668,24 +668,31 @@ func TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass(t *testing.
 	}
 }
 
-// TestAlreadyAtTarget_NodeIsNeverCordonedOrUpgraded: a node already at the
-// group's target, as after a recreated upgrade or a node replaced at the
-// new version, has nothing to do in either stage. Cordoning and draining it
-// anyway would evict its workloads for nothing.
+// TestAlreadyAtTarget_NodeIsNeverCordonedOrUpgraded: a node whose kubelet
+// is already at the group's target, as after a recreated upgrade or a node
+// replaced at the new version, has no kubelet to upgrade. Cordoning and
+// draining it anyway would evict its workloads for nothing. On a staged
+// control plane its components still go through the components stage,
+// which cordons nothing: its kubelet says nothing about its static pods,
+// which may be older, and kubeadm leaves those already at the target alone.
+// A control plane whose kubelets are all at the target has finished its
+// components stage, which always comes first, so nothing runs at all.
 func TestAlreadyAtTarget_NodeIsNeverCordonedOrUpgraded(t *testing.T) {
 	cases := []struct {
 		name string
 		role upgradev1alpha1.NodeGroupRole
+		n2   string
 		want []string
 	}{
-		{"staged control plane", upgradev1alpha1.RoleControlPlane,
-			[]string{"ControlPlaneComponents:n2", "Kubelet:n2"}},
-		{"workers", upgradev1alpha1.RoleWorker, []string{":n2"}},
+		{"staged control plane", upgradev1alpha1.RoleControlPlane, "v1.30.14",
+			[]string{"ControlPlaneComponents:n1", "ControlPlaneComponents:n2", "Kubelet:n2"}},
+		{"staged control plane already upgraded", upgradev1alpha1.RoleControlPlane, "v1.31.0", nil},
+		{"workers", upgradev1alpha1.RoleWorker, "v1.30.14", []string{":n2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := &stagedSimAdapter{target: "v1.31.0", staged: true, components: map[string]bool{}}
-			r, ng := newGroupHarness(t, adapter, tc.role, readyNode("n1", "v1.31.0"), readyNode("n2", "v1.30.14"))
+			r, ng := newGroupHarness(t, adapter, tc.role, readyNode("n1", "v1.31.0"), readyNode("n2", tc.n2))
 			var cordoned []string
 			inner, ok := r.Client.(client.WithWatch)
 			if !ok {
@@ -717,6 +724,35 @@ func TestAlreadyAtTarget_NodeIsNeverCordonedOrUpgraded(t *testing.T) {
 				t.Errorf("n1 progress = %+v, want %s", ng.Status.NodeProgress, progressAlreadyAtTarget)
 			}
 		})
+	}
+}
+
+// TestNewNodeProgress_ComponentsStage: a kubelet at the target marks a
+// node done except in a components stage, where it says nothing about the
+// node's static pods. A kubelet past the target marks it done in both: an
+// older kubeadm must not run over newer components.
+func TestNewNodeProgress_ComponentsStage(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		kubelet    string
+		components bool
+		want       string
+	}{
+		{"v1.30.14", false, ""},
+		{"v1.30.14", true, ""},
+		{"v1.31.0", false, progressAlreadyAtTarget},
+		{"v1.31.0", true, ""},
+		{"v1.31.2", false, progressAlreadyAtTarget},
+		{"v1.31.2", true, progressAlreadyAtTarget},
+	} {
+		node := readyNode("n1", tc.kubelet)
+		np, err := newNodeProgress(node, "v1.31.0", now, tc.components)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if np.Phase != tc.want {
+			t.Errorf("kubelet %s, components stage %v: phase %q, want %q", tc.kubelet, tc.components, np.Phase, tc.want)
+		}
 	}
 }
 

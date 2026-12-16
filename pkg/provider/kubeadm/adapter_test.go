@@ -257,7 +257,7 @@ func TestAdapter_BeginBatch_SubsequentControlPlaneNodeUsesNode(t *testing.T) {
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane},
 		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
 			NodeProgress: []upgradev1alpha1.NodeProgress{
-				{Name: "cp-1", ToVersion: "v1.30.0", CompletedAt: &completedAt},
+				{Name: "cp-1", Phase: "Ready", ToVersion: "v1.30.0", CompletedAt: &completedAt},
 			},
 		},
 	}
@@ -270,6 +270,37 @@ func TestAdapter_BeginBatch_SubsequentControlPlaneNodeUsesNode(t *testing.T) {
 
 	if mode := jobUpgradeMode(t, c, "cp-2", "v1.30.0"); mode != "node" {
 		t.Errorf("expected subsequent control-plane node to use 'node', got: %s", mode)
+	}
+}
+
+// TestAdapter_BeginBatch_PassedOverNodesDoNotCountAsApply: a node passed
+// over as already at the target, such as one whose kubelet was upgraded
+// out of band, or deferred to a later pass, had no components upgraded by
+// the group, so "kubeadm upgrade apply" has not run and the next node runs
+// it. Given "node" instead, every node would find nothing to upgrade to.
+func TestAdapter_BeginBatch_PassedOverNodesDoNotCountAsApply(t *testing.T) {
+	completedAt := metav1.Now()
+	for _, phase := range []string{"AlreadyAtTarget", "Deferred"} {
+		t.Run(phase, func(t *testing.T) {
+			c := newAdapterTestClient()
+			group := &upgradev1alpha1.NodeGroupUpgrade{
+				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Role: upgradev1alpha1.RoleControlPlane},
+				Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+					Stage: upgradev1alpha1.StageControlPlaneComponents,
+					NodeProgress: []upgradev1alpha1.NodeProgress{
+						{Name: "cp-1", Phase: phase, ToVersion: "v1.30.0", CompletedAt: &completedAt},
+					},
+				},
+			}
+			uc := provider.UpgradeContext{Client: c, Group: group, TargetVersion: "v1.30.0"}
+			if err := (&Adapter{}).BeginBatch(context.Background(), uc, []corev1.Node{testNode("cp-2")}); err != nil {
+				t.Fatalf("BeginBatch: %v", err)
+			}
+			if mode := jobEnv(t, c, "cp-2", "v1.30.0", upgradev1alpha1.StageControlPlaneComponents,
+				"UPGRADE_MODE"); mode != "apply" {
+				t.Errorf("UPGRADE_MODE = %q, want apply", mode)
+			}
+		})
 	}
 }
 
@@ -1074,7 +1105,7 @@ func TestAdapter_Preflight_ModeForEachNode(t *testing.T) {
 	completed := metav1.Now()
 	laterControlPlaneHop := preflightGroup(upgradev1alpha1.RoleControlPlane, "n-1", "n-2")
 	laterControlPlaneHop.Status.NodeProgress = []upgradev1alpha1.NodeProgress{
-		{Name: "n-0", ToVersion: target, CompletedAt: &completed},
+		{Name: "n-0", Phase: "Ready", ToVersion: target, CompletedAt: &completed},
 	}
 	cases := []struct {
 		name  string

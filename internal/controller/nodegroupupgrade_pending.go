@@ -38,25 +38,27 @@ func (r *NodeGroupUpgradeReconciler) reconcilePending(ctx context.Context, ng *u
 			return ctrl.Result{}, r.updateStatus(ctx, ng)
 		}
 	}
+	// Staging upgrades components and kubelets on the same nodes in turn;
+	// a Replace group swaps whole nodes and has no such split.
+	var stage upgradev1alpha1.UpgradeStage
+	if ng.Spec.Role == upgradev1alpha1.RoleControlPlane && ng.Spec.Strategy == upgradev1alpha1.StrategyInPlace {
+		if adapter, ok := r.Adapters.Get(ng.Spec.Provider); ok && provider.StagesControlPlane(adapter) {
+			stage = upgradev1alpha1.StageControlPlaneComponents
+		}
+	}
 	// Nodes already at the target are marked finished here, before any
 	// batch is picked: otherwise they are cordoned and drained, evicting
 	// their workloads, only to be skipped once the upgrade step comes.
-	progress, err := r.seedNodeProgress(ctx, ng.Spec.Nodes, ng.Spec.TargetVersion)
+	progress, err := r.seedNodeProgress(ctx, ng.Spec.Nodes, ng.Spec.TargetVersion,
+		stage == upgradev1alpha1.StageControlPlaneComponents)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	ng.Status.TotalNodes = int32(len(progress))
 	ng.Status.NodeProgress = progress
 	ng.Status.UpgradedNodes = 0
-	ng.Status.Stage = ""
+	ng.Status.Stage = stage
 	ng.Status.WaitingSince = nil
-	// Staging upgrades components and kubelets on the same nodes in turn;
-	// a Replace group swaps whole nodes and has no such split.
-	if ng.Spec.Role == upgradev1alpha1.RoleControlPlane && ng.Spec.Strategy == upgradev1alpha1.StrategyInPlace {
-		if adapter, ok := r.Adapters.Get(ng.Spec.Provider); ok && provider.StagesControlPlane(adapter) {
-			ng.Status.Stage = upgradev1alpha1.StageControlPlaneComponents
-		}
-	}
 	ng.Status.Phase = upgradev1alpha1.NGDraining
 	ng.Status.ObservedGeneration = ng.Generation
 	return ctrl.Result{}, r.updateStatus(ctx, ng)

@@ -62,8 +62,8 @@ The new upgrade starts over and passes over what is done:
 
 - Preflight runs again on every node still below the target.
 - etcd is saved again, unless `spec.safety.skipEtcdSnapshot` is set. The failed upgrade's snapshots are then kept as an earlier upgrade's (see [operating.md](operating.md#how-many-are-kept)).
-- A node already at the target is passed over without being cordoned or drained. A node counts as there when its kubelet is, so a control-plane node with new components and an old kubelet goes through both stages again; each step skips what is already done.
-- On the control plane, the first node still below the target runs `kubeadm upgrade apply` again. kubeadm allows that at the version the cluster already runs, and it writes the cluster configuration again.
+- A node whose kubelet is already at the target is not cordoned or drained again.
+- On a control plane with any kubelet still below the target, every node goes through the components stage again, since a node's kubelet says nothing about its static Pods, and kubeadm leaves the components already at the target as they are. The first node runs `kubeadm upgrade apply` again, which kubeadm allows at the version the cluster already runs, and which writes the cluster configuration again. Then each node whose kubelet is still below the target has its kubelet upgraded.
 
 To go on without a group, for example a worker pool whose nodes need repair, set `skip: true` for it in `spec.groupOverrides` of the new upgrade. A worker group is never taken to a newer minor version than the control plane, so skipping the control plane holds the workers at its version.
 
