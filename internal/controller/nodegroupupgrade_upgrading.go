@@ -83,12 +83,14 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 			return res, err
 		}
 
-		if err := adapter.BeginBatch(ctx, uc, batch); err != nil {
-			return r.handleAdapterError(ctx, ng, "BeginBatch", err)
-		}
-		// Only the nodes actually passed to BeginBatch (batch, post-skip
-		// filtering above) - iterating the original active list here
-		// would stomp the "Upgraded" phase just set on a skipped node.
+		// The batch is recorded as upgrading before it is started. Recorded
+		// after, a write that fails (a conflict, the operator restarting)
+		// would leave the next pass taking the batch for one not yet
+		// started and running Precheck while its upgrade runs. Recorded
+		// first, a failed write means nothing was started, and if the
+		// operator stops before BeginBatch has run, PollBatch starts the
+		// batch's missing work. Only the nodes passed to BeginBatch are
+		// marked, so a node skipped above keeps its "Upgraded" phase.
 		for _, node := range batch {
 			if idx := findNodeProgress(ng.Status.NodeProgress, node.Name); idx != -1 {
 				ng.Status.NodeProgress[idx].Phase = progressUpgrading
@@ -96,6 +98,9 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 		}
 		if err := r.updateStatus(ctx, ng); err != nil {
 			return ctrl.Result{}, err
+		}
+		if err := adapter.BeginBatch(ctx, uc, batch); err != nil {
+			return r.handleAdapterError(ctx, ng, "BeginBatch", err)
 		}
 	}
 

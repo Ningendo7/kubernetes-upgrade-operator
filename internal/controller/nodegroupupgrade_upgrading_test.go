@@ -28,14 +28,17 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	crevent "sigs.k8s.io/controller-runtime/pkg/event"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -294,6 +297,92 @@ func TestReconcileUpgrading_DispatchedBatchIgnoresPrecheck(t *testing.T) {
 	}
 	if ng.Status.Phase != upgradev1alpha1.NGVerifying {
 		t.Errorf("expected the finished batch to move to Verifying, got %q (%s)", ng.Status.Phase, ng.Status.Message)
+	}
+}
+
+// orderAdapter records the order of its Precheck and BeginBatch calls and
+// reports every node it is given as still upgrading.
+type orderAdapter struct {
+	inProgressAdapter
+	calls []string
+}
+
+func (f *orderAdapter) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
+	f.calls = append(f.calls, "Precheck")
+	return true, "", nil
+}
+
+func (f *orderAdapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, batch []corev1.Node) error {
+	f.calls = append(f.calls, "BeginBatch")
+	return f.inProgressAdapter.BeginBatch(ctx, uc, batch)
+}
+
+// TestReconcileUpgrading_FailedWriteNeverPrechecksAStartedBatch: whatever
+// write fails around starting a batch, Precheck never runs once the batch
+// has started, since a control-plane upgrade restarts etcd and the API
+// server under it. Each pass reads the group afresh, as the controller does.
+func TestReconcileUpgrading_FailedWriteNeverPrechecksAStartedBatch(t *testing.T) {
+	const providerType = upgradev1alpha1.ProviderKubeadm
+	node := &corev1.Node{
+		Name:   "cp1",
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.30.14"}},
+	}
+	started := metav1.Now()
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "ng-1",
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: providerType, TargetVersion: "v1.31.14"},
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase:        upgradev1alpha1.NGUpgrading,
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: node.Name, Phase: "Pending", StartedAt: &started}},
+		},
+	}
+	adapter := &orderAdapter{inProgressAdapter: inProgressAdapter{recordingAdapter{providerType: providerType}}}
+	r := newAdapterTestReconciler(t, adapter, ng, node)
+	conflicted := false
+	conflictOnce := func() error {
+		if conflicted {
+			return nil
+		}
+		conflicted = true
+		return apierrors.NewConflict(schema.GroupResource{Resource: "nodegroupupgrades"}, ng.Name, errors.New("modified"))
+	}
+	withWatch, ok := r.Client.(client.WithWatch)
+	if !ok {
+		t.Fatal("the test client cannot be intercepted")
+	}
+	r.Client = interceptor.NewClient(withWatch, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if err := conflictOnce(); err != nil {
+				return err
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
+			opts ...client.SubResourcePatchOption) error {
+			if err := conflictOnce(); err != nil {
+				return err
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	for range 3 {
+		var current upgradev1alpha1.NodeGroupUpgrade
+		if err := r.Get(context.Background(), client.ObjectKeyFromObject(ng), &current); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = r.reconcileUpgrading(context.Background(), &current)
+	}
+	if !conflicted {
+		t.Fatal("no status write was made")
+	}
+	begun := slices.Index(adapter.calls, "BeginBatch")
+	if begun == -1 {
+		t.Fatalf("the batch was never started: %v", adapter.calls)
+	}
+	if slices.Contains(adapter.calls[begun:], "Precheck") {
+		t.Errorf("Precheck ran after the batch started: %v", adapter.calls)
 	}
 }
 

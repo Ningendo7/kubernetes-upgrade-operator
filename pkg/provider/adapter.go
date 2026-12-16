@@ -108,7 +108,9 @@ type Adapter interface {
 
 	// PollBatch reports current progress for a batch previously started
 	// with BeginBatch. Called repeatedly until every node in the batch
-	// reaches a terminal NodePhase.
+	// reaches a terminal NodePhase. The group records a batch as started
+	// before it calls BeginBatch, so PollBatch must start any of the
+	// batch's work it does not find, as for a BeginBatch that never ran.
 	PollBatch(ctx context.Context, uc UpgradeContext, batch []corev1.Node) ([]NodeResult, error)
 
 	// Verify performs any provider-specific post-upgrade validation for
