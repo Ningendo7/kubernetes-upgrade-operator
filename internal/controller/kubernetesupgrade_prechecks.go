@@ -37,6 +37,7 @@ import (
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 const (
@@ -46,6 +47,17 @@ const (
 )
 
 func (r *KubernetesUpgradeReconciler) reconcilePrechecks(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
+	// The checks and the etcd snapshot wait with the first batch, so they
+	// describe the cluster as it is when nodes start to change, and the
+	// snapshot is the latest restore point. The wait stays short enough to
+	// keep renewing the upgrade lease (see markBatchHold for the condition).
+	if reason, _, next := upgrade.BatchHold(&ku.Spec, r.now()); reason != "" {
+		wait := 30 * time.Second
+		if !next.IsZero() {
+			wait = min(wait, max(next.Sub(r.now()), time.Second))
+		}
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
 	if wait, err := r.waitForNodesReady(ctx, ku, "before upgrading"); err != nil || wait {
 		if err != nil {
 			return ctrl.Result{}, err

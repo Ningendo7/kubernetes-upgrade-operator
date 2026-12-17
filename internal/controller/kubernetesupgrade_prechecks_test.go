@@ -1335,3 +1335,146 @@ func TestGroupPaused_NotShownForTheUpgradesOwnPause(t *testing.T) {
 		t.Errorf("GroupPaused set for a group held by its upgrade's pause: %+v", ku.Status.Conditions)
 	}
 }
+
+// TestMarkBatchHold: while its nodes are upgraded, the upgrade says itself
+// why no further batch starts, with an event when that begins or its
+// reason changes, and leaves the status message to another marker that
+// took it, rather than write the status on every pass; outside the node
+// phases, and once nothing holds, the condition is gone.
+func TestMarkBatchHold(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := upgradev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	// 2026-12-14 is a Monday.
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "up",
+		Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+			TargetVersion: "v1.31.0",
+			Deadline:      &metav1.Time{Time: now.Add(-time.Hour)},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku).
+		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).Build()
+	recorder := events.NewFakeRecorder(10)
+	r := &KubernetesUpgradeReconciler{Client: c, Recorder: recorder, clock: func() time.Time { return now }}
+	ctx := context.Background()
+	ku.Status.Phase = upgradev1alpha1.PhaseWorkersUpgrade
+	if err := c.Status().Update(ctx, ku); err != nil {
+		t.Fatal(err)
+	}
+	mark := func() (*upgradev1alpha1.KubernetesUpgrade, bool) {
+		t.Helper()
+		before := ku.ResourceVersion
+		if err := r.markBatchHold(withPassStatus(ctx, *ku.Status.DeepCopy()), ku); err != nil {
+			t.Fatal(err)
+		}
+		var got upgradev1alpha1.KubernetesUpgrade
+		if err := c.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+			t.Fatal(err)
+		}
+		return &got, got.ResourceVersion != before
+	}
+	halted := func(got *upgradev1alpha1.KubernetesUpgrade, reason string) {
+		t.Helper()
+		cond := meta.FindStatusCondition(got.Status.Conditions, haltedConditionType)
+		if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != reason ||
+			!strings.HasPrefix(cond.Message, "No new batch of nodes starts, since ") {
+			t.Fatalf("Halted = %+v, want reason %s", cond, reason)
+		}
+	}
+
+	got, _ := mark()
+	halted(got, upgrade.DeadlinePassedReason)
+	if cond := meta.FindStatusCondition(got.Status.Conditions, haltedConditionType); got.Status.Message != cond.Message {
+		t.Errorf("message %q, want the Halted message", got.Status.Message)
+	}
+	if ev := drainEvents(recorder); len(ev) != 1 || !strings.HasPrefix(ev[0], "Normal Halted No new batch of nodes starts") {
+		t.Errorf("events = %q, want one Halted event", ev)
+	}
+	if _, wrote := mark(); wrote || len(drainEvents(recorder)) != 0 {
+		t.Errorf("a pass that changed nothing wrote the status (%v) or recorded an event", wrote)
+	}
+
+	ku.Spec.Deadline = &metav1.Time{Time: now.Add(-2 * time.Hour)}
+	if err := c.Update(ctx, ku); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := mark(); !strings.Contains(got.Status.Message, "2026-12-14T10:00:00Z") {
+		t.Errorf("message %q, want it to name the deadline as it is now", got.Status.Message)
+	}
+
+	ku.Status.Message = "Group \"workers\": a drain is stuck"
+	if err := c.Status().Update(ctx, ku); err != nil {
+		t.Fatal(err)
+	}
+	if got, wrote := mark(); wrote || got.Status.Message != ku.Status.Message {
+		t.Errorf("wrote %v, message %q; want the other marker's message kept, unwritten", wrote, got.Status.Message)
+	}
+
+	ku.Spec.Deadline = nil
+	ku.Spec.MaintenanceWindow = &upgradev1alpha1.MaintenanceWindow{Windows: []upgradev1alpha1.TimeWindow{{
+		Days: []upgradev1alpha1.Weekday{"Mon"}, Start: "22:00", DurationMinutes: 60,
+	}}}
+	if err := c.Update(ctx, ku); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = mark()
+	halted(got, upgrade.OutsideMaintenanceWindowReason)
+	if !strings.Contains(got.Status.Message, "2026-12-14T22:00:00Z") {
+		t.Errorf("message %q, want it to say when the window opens", got.Status.Message)
+	}
+	if ev := drainEvents(recorder); len(ev) != 1 || !strings.Contains(ev[0], "2026-12-14T22:00:00Z") {
+		t.Errorf("events = %q, want one Halted event for the new reason", ev)
+	}
+
+	now = time.Date(2026, 12, 14, 22, 30, 0, 0, time.UTC)
+	got, _ = mark()
+	if cond := meta.FindStatusCondition(got.Status.Conditions, haltedConditionType); cond != nil || got.Status.Message != "" {
+		t.Errorf("inside the window: Halted = %+v, message %q; want neither", cond, got.Status.Message)
+	}
+
+	now = time.Date(2026, 12, 14, 23, 30, 0, 0, time.UTC)
+	got, _ = mark()
+	halted(got, upgrade.OutsideMaintenanceWindowReason)
+	ku.Status.Phase = upgradev1alpha1.PhaseComplete
+	if err := c.Status().Update(ctx, ku); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = mark(); meta.FindStatusCondition(got.Status.Conditions, haltedConditionType) != nil {
+		t.Errorf("Halted left on a Complete upgrade: %+v", got.Status.Conditions)
+	}
+}
+
+// TestPrechecks_WaitForTheWindow: held by its deadline or window, an
+// upgrade runs no check, and looks again when the window opens, or within
+// 30 seconds, so it keeps renewing the upgrade lease it holds.
+func TestPrechecks_WaitForTheWindow(t *testing.T) {
+	// 2026-12-14 is a Monday.
+	monday := func(h, m, s int) time.Time { return time.Date(2026, 12, 14, h, m, s, 0, time.UTC) }
+	window := &upgradev1alpha1.MaintenanceWindow{Windows: []upgradev1alpha1.TimeWindow{{
+		Days: []upgradev1alpha1.Weekday{"Mon"}, Start: "22:00", DurationMinutes: 60,
+	}}}
+	for _, tc := range []struct {
+		name     string
+		now      time.Time
+		deadline *metav1.Time
+		want     time.Duration
+	}{
+		{"hours before the window", monday(12, 0, 0), nil, 30 * time.Second},
+		{"seconds before the window", monday(21, 59, 50), nil, 10 * time.Second},
+		{"past the deadline", monday(22, 30, 0), &metav1.Time{Time: monday(22, 10, 0)}, 30 * time.Second},
+	} {
+		ku := &upgradev1alpha1.KubernetesUpgrade{Name: "up", Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+			TargetVersion: "v1.31.0", MaintenanceWindow: window, Deadline: tc.deadline}}
+		ku.Status.Phase = upgradev1alpha1.PhasePrechecks
+		// No client: a check that ran would fail on it.
+		r := &KubernetesUpgradeReconciler{clock: func() time.Time { return tc.now }}
+		res, err := r.reconcilePrechecks(context.Background(), ku)
+		if err != nil || res.RequeueAfter != tc.want || ku.Status.Phase != upgradev1alpha1.PhasePrechecks {
+			t.Errorf("%s: requeue after %s, err %v, phase %q; want %s and still Prechecks",
+				tc.name, res.RequeueAfter, err, ku.Status.Phase, tc.want)
+		}
+	}
+}

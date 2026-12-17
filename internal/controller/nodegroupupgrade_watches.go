@@ -21,6 +21,7 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -50,15 +51,19 @@ func (r *NodeGroupUpgradeReconciler) groupsOfUpgrade(ctx context.Context, obj cl
 	return requests
 }
 
-// pausedChanged passes only the update that pauses or resumes an upgrade.
-var pausedChanged = predicate.Funcs{
+// holdChanged passes only the update that pauses or resumes an upgrade, or
+// changes when its groups may start a batch: its deadline or maintenance
+// window.
+var holdChanged = predicate.Funcs{
 	CreateFunc:  func(event.CreateEvent) bool { return false },
 	DeleteFunc:  func(event.DeleteEvent) bool { return false },
 	GenericFunc: func(event.GenericEvent) bool { return false },
 	UpdateFunc: func(e event.UpdateEvent) bool {
 		before, ok1 := e.ObjectOld.(*upgradev1alpha1.KubernetesUpgrade)
 		after, ok2 := e.ObjectNew.(*upgradev1alpha1.KubernetesUpgrade)
-		return ok1 && ok2 && before.Spec.Paused != after.Spec.Paused
+		return ok1 && ok2 && (before.Spec.Paused != after.Spec.Paused ||
+			!equality.Semantic.DeepEqual(before.Spec.Deadline, after.Spec.Deadline) ||
+			!equality.Semantic.DeepEqual(before.Spec.MaintenanceWindow, after.Spec.MaintenanceWindow))
 	},
 }
 

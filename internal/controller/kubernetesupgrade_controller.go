@@ -189,6 +189,9 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 		log.V(1).Info("upgrade is paused, skipping reconciliation")
 		return ctrl.Result{}, nil
 	}
+	if err := r.markBatchHold(ctx, &ku); err != nil {
+		return ctrl.Result{}, err
+	}
 
 	switch ku.Status.Phase {
 	case upgradev1alpha1.PhaseComplete, upgradev1alpha1.PhaseFailed:

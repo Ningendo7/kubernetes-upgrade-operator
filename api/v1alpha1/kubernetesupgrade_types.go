@@ -43,6 +43,22 @@ type KubernetesUpgradeSpec struct {
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
+	// maintenanceWindow limits when a batch of nodes may start: only inside
+	// one of its windows. A batch already started is finished outside it,
+	// so a window should leave room for one batch to finish. Discovery runs
+	// at once; the prechecks and the etcd snapshot wait for the first
+	// batch. Edits apply to a running upgrade.
+	// +optional
+	MaintenanceWindow *MaintenanceWindow `json:"maintenanceWindow,omitempty"`
+
+	// deadline is when the upgrade stops starting batches of nodes, and
+	// running its prechecks. A batch already started is finished, and the
+	// nodes not yet upgraded keep their version. The upgrade then waits,
+	// holding its place, with a Halted condition, until the deadline is
+	// moved or removed. Edits apply to a running upgrade.
+	// +optional
+	Deadline *metav1.Time `json:"deadline,omitempty"`
+
 	// scope narrows which nodes are considered part of this upgrade.
 	// A nil scope means "every node in the cluster".
 	// +optional
@@ -351,6 +367,51 @@ type DiscoveredGroupStatus struct {
 	// guessed provider is wrong for your environment.
 	// +optional
 	Heuristic bool `json:"heuristic,omitempty"`
+}
+
+// MaintenanceWindow is when an upgrade may start batches of nodes.
+type MaintenanceWindow struct {
+	// timeZone is the IANA time zone the windows' days and start times are
+	// in, such as Europe/Berlin. Defaults to UTC.
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_+/-]+$`
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
+
+	// windows are the spans of time in which a batch may start.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=32
+	// +listType=atomic
+	// +required
+	Windows []TimeWindow `json:"windows,omitempty"`
+}
+
+// Weekday is a day of the week.
+// +kubebuilder:validation:Enum=Mon;Tue;Wed;Thu;Fri;Sat;Sun
+type Weekday string
+
+// TimeWindow is a span of time that opens on some days of the week.
+type TimeWindow struct {
+	// days are the days of the week the window opens on.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=7
+	// +listType=set
+	// +required
+	Days []Weekday `json:"days,omitempty"`
+
+	// start is when the window opens, as HH:MM on a 24-hour clock.
+	// +kubebuilder:validation:MinLength=5
+	// +kubebuilder:validation:MaxLength=5
+	// +kubebuilder:validation:Pattern=`^([01][0-9]|2[0-3]):[0-5][0-9]$`
+	// +required
+	Start string `json:"start,omitempty"`
+
+	// durationMinutes is how long the window stays open, up to a week
+	// (10080). A window may run past midnight.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10080
+	// +required
+	DurationMinutes int32 `json:"durationMinutes,omitempty"`
 }
 
 // ExclusionReason says why discovery leaves a node out of every group.

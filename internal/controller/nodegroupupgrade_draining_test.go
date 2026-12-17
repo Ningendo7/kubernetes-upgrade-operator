@@ -44,6 +44,7 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 func newDrainingTestReconciler(objs ...client.Object) *NodeGroupUpgradeReconciler {
@@ -527,6 +528,105 @@ func TestGroup_StartsNoBatchWithoutItsUpgradesLease(t *testing.T) {
 	ng = reconcileUntilDone(t, r, ng)
 	if ng.Status.Phase != upgradev1alpha1.NGComplete || len(adapter.events) != 1 {
 		t.Errorf("phase %q batches %v; want Complete once the upgrade holds the lease", ng.Status.Phase, adapter.events)
+	}
+	if meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType) != nil {
+		t.Errorf("Halted left on the group after it went on: %+v", ng.Status.Conditions)
+	}
+}
+
+// TestGroup_StartsNoBatchPastItsDeadlineOrOutsideItsWindow: a deadline
+// or maintenance window keeps the nodes still to come untouched, while the
+// batch under way finishes, so nothing is left cordoned; the group goes on
+// once the deadline moves or the window opens, and wakes for the opening
+// by itself, since nothing else changes then.
+func TestGroup_StartsNoBatchPastItsDeadlineOrOutsideItsWindow(t *testing.T) {
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker,
+		readyNode("w1", "v1.30.14"), readyNode("w2", "v1.30.14"))
+	// 2026-12-14 is a Monday.
+	now := time.Date(2026, 12, 14, 22, 10, 0, 0, time.UTC)
+	r.clock = func() time.Time { return now }
+	ctx := context.Background()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	reconcile := func() ctrl.Result {
+		t.Helper()
+		res, err := r.Reconcile(ctx, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Get(ctx, req.NamespacedName, ng); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	var parent upgradev1alpha1.KubernetesUpgrade
+	editParent := func(edit func(*upgradev1alpha1.KubernetesUpgradeSpec)) {
+		t.Helper()
+		if err := r.Get(ctx, client.ObjectKey{Name: "upgrade-of-" + ng.Name}, &parent); err != nil {
+			t.Fatal(err)
+		}
+		edit(&parent.Spec)
+		if err := r.Update(ctx, &parent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	halted := func(reason string) {
+		t.Helper()
+		cond := meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType)
+		if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != reason {
+			t.Fatalf("halted %+v, want reason %s", cond, reason)
+		}
+	}
+	editParent(func(s *upgradev1alpha1.KubernetesUpgradeSpec) {
+		s.MaintenanceWindow = &upgradev1alpha1.MaintenanceWindow{Windows: []upgradev1alpha1.TimeWindow{{
+			Days: []upgradev1alpha1.Weekday{"Mon"}, Start: "22:00", DurationMinutes: 60,
+		}}}
+	})
+
+	for i := 0; len(adapter.events) == 0; i++ {
+		if i == 50 {
+			t.Fatalf("no batch began inside the window; phase %q", ng.Status.Phase)
+		}
+		reconcile()
+	}
+	editParent(func(s *upgradev1alpha1.KubernetesUpgradeSpec) {
+		s.Deadline = &metav1.Time{Time: now.Add(-time.Minute)}
+	})
+	for range 50 {
+		reconcile()
+	}
+	halted(upgrade.DeadlinePassedReason)
+	if len(adapter.events) != 1 || ng.Status.Phase == upgradev1alpha1.NGComplete {
+		t.Fatalf("phase %q batches %v; want only the batch under way when the deadline passed",
+			ng.Status.Phase, adapter.events)
+	}
+	if got := activeBatch(ng.Status.NodeProgress); len(got) != 0 {
+		t.Errorf("batch under way never finished: %v", got)
+	}
+	for _, n := range []string{"w1", "w2"} {
+		if node, err := k8sutil.GetNode(ctx, r.Client, n); err != nil || node.Spec.Unschedulable {
+			t.Errorf("%s cordoned while the group was held (err %v)", n, err)
+		}
+	}
+
+	editParent(func(s *upgradev1alpha1.KubernetesUpgradeSpec) { s.Deadline = nil })
+	now = time.Date(2026, 12, 14, 23, 30, 0, 0, time.UTC)
+	res := reconcile()
+	halted(upgrade.OutsideMaintenanceWindowReason)
+	if want := 6*24*time.Hour + 22*time.Hour + 30*time.Minute; res.RequeueAfter != want {
+		t.Errorf("requeue after %s, want %s, when the window next opens", res.RequeueAfter, want)
+	}
+	for range 10 {
+		reconcile()
+	}
+	if len(adapter.events) != 1 {
+		t.Fatalf("batches %v; want none started outside the window", adapter.events)
+	}
+
+	now = time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC)
+	ng = reconcileUntilDone(t, r, ng)
+	if ng.Status.Phase != upgradev1alpha1.NGComplete || len(adapter.events) != 2 {
+		t.Errorf("phase %q batches %v; want Complete once the window opened", ng.Status.Phase, adapter.events)
 	}
 	if meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType) != nil {
 		t.Errorf("Halted left on the group after it went on: %+v", ng.Status.Conditions)

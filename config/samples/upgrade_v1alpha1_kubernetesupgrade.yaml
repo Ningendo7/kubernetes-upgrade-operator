@@ -12,3 +12,13 @@ spec:
   # (spec.groupOverrides, the upgrade.k8s-upgrade-operator/provider-override
   # annotation) for when the defaults don't fit your environment.
   targetVersion: "v1.36.8"
+  # To change nodes only at set times, add a maintenance window and, if
+  # wanted, a deadline after which no further batch starts (see
+  # docs/operating.md):
+  # maintenanceWindow:
+  #   timeZone: Europe/Berlin
+  #   windows:
+  #   - days: [Sat, Sun]
+  #     start: "01:00"
+  #     durationMinutes: 240
+  # deadline: "2026-12-21T05:00:00Z"

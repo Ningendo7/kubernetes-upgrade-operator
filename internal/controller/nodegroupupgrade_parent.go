@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 // parentOf returns the KubernetesUpgrade that created the group, or why
@@ -166,6 +167,8 @@ func (r *NodeGroupUpgradeReconciler) mayRun(ctx context.Context, ng *upgradev1al
 //     failure the target version causes, such as a kubelet flag it
 //     removed, would otherwise go on to every node of every other group
 //     after the upgrade has already been declared failed.
+//   - Its upgrade's deadline has passed, or the time is outside its
+//     maintenance window (see upgrade.BatchHold).
 //   - Its upgrade does not hold the upgrade lease (LeaseNotHeld), which is
 //     what keeps two upgrades off the cluster at once. An upgrade that
 //     lost it, for example while its reconciles kept failing, may find
@@ -190,10 +193,17 @@ func (r *NodeGroupUpgradeReconciler) haltBeforeNextBatch(ctx context.Context,
 		return false, ctrl.Result{}, nil
 	}
 
-	// A failure is final; a lease can be taken back.
+	// A failure is final; a lease can be taken back; a window opens. A
+	// deadline moves, or a window changes, only by an edit to the upgrade,
+	// which wakes the group (see holdChanged).
 	result := ctrl.Result{}
-	if reason == "LeaseNotHeld" {
+	switch reason {
+	case "LeaseNotHeld":
 		result.RequeueAfter = 30 * time.Second
+	case upgrade.OutsideMaintenanceWindowReason:
+		if _, _, next := upgrade.BatchHold(&parent.Spec, r.now()); !next.IsZero() {
+			result.RequeueAfter = max(next.Sub(r.now()), time.Second)
+		}
 	}
 	if meta.SetStatusCondition(&ng.Status.Conditions, metav1.Condition{
 		Type:    haltedConditionType,
@@ -224,6 +234,9 @@ func (r *NodeGroupUpgradeReconciler) whyHalt(ctx context.Context, ng *upgradev1a
 			metav1.IsControlledBy(sibling, parent) {
 			return "UpgradeFailed", fmt.Sprintf("group %s failed: %s", sibling.Name, sibling.Status.Message), nil
 		}
+	}
+	if reason, why, _ := upgrade.BatchHold(&parent.Spec, r.now()); reason != "" {
+		return reason, fmt.Sprintf("%s (KubernetesUpgrade %s)", why, parent.Name), nil
 	}
 
 	if r.LeaseNamespace == "" {

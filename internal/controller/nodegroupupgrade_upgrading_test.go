@@ -1204,3 +1204,47 @@ func TestJobWatch_FinishedJobReconcilesItsGroup(t *testing.T) {
 		t.Error("a created Job passed the filter")
 	}
 }
+
+// TestHoldChanged: a group held back waits for no other event, so an edit
+// to its upgrade that pauses or resumes it, or moves its deadline or
+// window, must wake it; the rest of its updates, such as status writes,
+// must not.
+func TestHoldChanged(t *testing.T) {
+	base := func(edit func(*upgradev1alpha1.KubernetesUpgradeSpec)) *upgradev1alpha1.KubernetesUpgrade {
+		ku := &upgradev1alpha1.KubernetesUpgrade{Name: "up", Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+			TargetVersion: "v1.31.0",
+			Deadline:      &metav1.Time{Time: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)},
+			MaintenanceWindow: &upgradev1alpha1.MaintenanceWindow{Windows: []upgradev1alpha1.TimeWindow{{
+				Days: []upgradev1alpha1.Weekday{"Mon"}, Start: "22:00", DurationMinutes: 60,
+			}}},
+		}}
+		if edit != nil {
+			edit(&ku.Spec)
+		}
+		return ku
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*upgradev1alpha1.KubernetesUpgradeSpec)
+		want bool
+	}{
+		{"nothing", nil, false},
+		{"status only", nil, false},
+		{"another field", func(s *upgradev1alpha1.KubernetesUpgradeSpec) { s.TargetVersion = "v1.32.0" }, false},
+		{"paused", func(s *upgradev1alpha1.KubernetesUpgradeSpec) { s.Paused = true }, true},
+		{"deadline moved", func(s *upgradev1alpha1.KubernetesUpgradeSpec) {
+			s.Deadline = &metav1.Time{Time: s.Deadline.Add(time.Hour)}
+		}, true},
+		{"deadline removed", func(s *upgradev1alpha1.KubernetesUpgradeSpec) { s.Deadline = nil }, true},
+		{"window moved", func(s *upgradev1alpha1.KubernetesUpgradeSpec) { s.MaintenanceWindow.Windows[0].Start = "21:00" }, true},
+		{"window removed", func(s *upgradev1alpha1.KubernetesUpgradeSpec) { s.MaintenanceWindow = nil }, true},
+	} {
+		after := base(tc.edit)
+		if tc.name == "status only" {
+			after.Status.Phase = upgradev1alpha1.PhaseWorkersUpgrade
+		}
+		if got := holdChanged.Update(crevent.UpdateEvent{ObjectOld: base(nil), ObjectNew: after}); got != tc.want {
+			t.Errorf("%s: holdChanged = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

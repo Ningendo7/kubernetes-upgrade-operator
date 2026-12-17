@@ -850,6 +850,117 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			Expect(kubeletVersion("ahead-worker")).To(Equal(v.target))
 		})
 
+		// Past its deadline an upgrade runs no prechecks, so its etcd
+		// snapshot is taken just before the first batch, and a group
+		// finishes the batch it has under way but starts no other. A group
+		// held back waits for nothing but an edit to its upgrade, so
+		// removing the deadline must reach it.
+		It("starts no batch past its deadline, and goes on once the deadline is removed", func() {
+			v := clusterVersions()
+			createTestNode("deadline-cp", true, v.target, "")
+			createTestNode("deadline-worker-a", false, v.old, "")
+			createTestNode("deadline-worker-b", false, v.old, "")
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "deadline-test",
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: v.target,
+					Deadline:      &metav1.Time{Time: time.Now().Add(-time.Minute)},
+					Defaults:      &upgradev1alpha1.UpgradeDefaults{BatchSize: ptr.To(int32(1))},
+					Scope: &upgradev1alpha1.UpgradeScope{NodeSelector: &metav1.LabelSelector{
+						MatchExpressions: []metav1.LabelSelectorRequirement{
+							{Key: k8sutil.ControlPlaneLabelKey, Operator: metav1.LabelSelectorOpDoesNotExist},
+						},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			DeferCleanup(func() {
+				Expect(client.IgnoreNotFound(k8sClient.Delete(context.Background(), ku))).To(Succeed())
+			})
+			sim := newUpgradeSim(ku.Name)
+			setDeadline := func(deadline *metav1.Time) {
+				Eventually(func() error {
+					var got upgradev1alpha1.KubernetesUpgrade
+					if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got); err != nil {
+						return err
+					}
+					got.Spec.Deadline = deadline
+					return k8sClient.Update(ctx, &got)
+				}, 10*time.Second, 250*time.Millisecond).Should(Succeed())
+			}
+			upgradeHalted := func(g Gomega) upgradev1alpha1.KubernetesUpgrade {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				cond := meta.FindStatusCondition(got.Status.Conditions, haltedConditionType)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Reason).To(Equal(upgrade.DeadlinePassedReason))
+				return got
+			}
+			untouched := func(g Gomega, name string) {
+				var node corev1.Node
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: name}, &node)).To(Succeed())
+				g.Expect(node.Spec.Unschedulable).To(BeFalse(), name)
+				g.Expect(node.Status.NodeInfo.KubeletVersion).To(Equal(v.old), name)
+			}
+
+			Eventually(func(g Gomega) {
+				got := upgradeHalted(g)
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhasePrechecks))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			Consistently(func(g Gomega) {
+				got := upgradeHalted(g)
+				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhasePrechecks))
+				g.Expect(meta.FindStatusCondition(got.Status.Conditions, preflightConditionType)).To(BeNil())
+				untouched(g, "deadline-worker-a")
+				untouched(g, "deadline-worker-b")
+			}, 2*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			setDeadline(nil)
+			first, second := "", ""
+			Eventually(func(g Gomega) {
+				sim.observe(g)
+				switch {
+				case sim.awaitingUpgrade(g, "deadline-worker-a"):
+					first, second = "deadline-worker-a", "deadline-worker-b"
+				case sim.awaitingUpgrade(g, "deadline-worker-b"):
+					first, second = "deadline-worker-b", "deadline-worker-a"
+				}
+				g.Expect(first).NotTo(BeEmpty(), "no batch under way")
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			setDeadline(&metav1.Time{Time: time.Now().Add(-time.Minute)})
+			Eventually(func(g Gomega) {
+				sim.observe(g)
+				sim.step(g)
+				g.Expect(upgradeHalted(g).Status.Phase).To(Equal(upgradev1alpha1.PhaseWorkersUpgrade))
+				var group upgradev1alpha1.NodeGroupUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKey{Name: ku.Name + "-workers"}, &group)).To(Succeed())
+				cond := meta.FindStatusCondition(group.Status.Conditions, haltedConditionType)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Reason).To(Equal(upgrade.DeadlinePassedReason))
+				g.Expect(activeBatch(group.Status.NodeProgress)).To(BeEmpty())
+				g.Expect(kubeletVersion(first)).To(Equal(v.target))
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
+			Consistently(func(g Gomega) {
+				sim.observe(g)
+				sim.step(g)
+				untouched(g, second)
+			}, 3*time.Second, 250*time.Millisecond).Should(Succeed())
+
+			setDeadline(nil)
+			Eventually(func(g Gomega) upgradev1alpha1.KubernetesUpgradePhase {
+				sim.observe(g)
+				sim.step(g)
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+				g.Expect(got.Status.Phase).NotTo(Equal(upgradev1alpha1.PhaseFailed), "upgrade failed: %s", got.Status.Message)
+				return got.Status.Phase
+			}, 60*time.Second, 250*time.Millisecond).Should(Equal(upgradev1alpha1.PhaseComplete))
+			Expect(kubeletVersion(second)).To(Equal(v.target))
+			var got upgradev1alpha1.KubernetesUpgrade
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
+			Expect(meta.FindStatusCondition(got.Status.Conditions, haltedConditionType)).To(BeNil())
+		})
+
 		// A skipped group stays at the old version on purpose, so the final
 		// check must not count it as a group still to catch up, or the
 		// upgrade cycles back through every phase forever.
@@ -935,6 +1046,51 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 					return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
 				}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
 			}
+		})
+
+		// A time zone is looked up only when the window is used, so one the
+		// database does not have fails the upgrade before it plans
+		// anything; the rest of a window the schema refuses when written.
+		It("rejects a maintenance window it cannot use", func() {
+			createNodeAtServerVersion("window-node")
+			major, minor, _ := serverMinor()
+			target := fmt.Sprintf("v%d.%d.0", major, minor+1)
+			at := func(zone, start string, d time.Duration, days ...upgradev1alpha1.Weekday) *upgradev1alpha1.MaintenanceWindow {
+				return &upgradev1alpha1.MaintenanceWindow{TimeZone: zone, Windows: []upgradev1alpha1.TimeWindow{{
+					Days: days, Start: start, DurationMinutes: int32(d / time.Minute)}}}
+			}
+			expectSpecFailedWith("bad-zone-test", upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion: target, MaintenanceWindow: at("Nowhere/Town", "22:00", time.Hour, "Sat"),
+			}, `spec.maintenanceWindow: timeZone "Nowhere/Town"`)
+
+			for name, tc := range map[string]struct {
+				window *upgradev1alpha1.MaintenanceWindow
+				want   string
+			}{
+				"bad-start-test":     {at("", "24:00", time.Hour, "Sat"), "spec.maintenanceWindow.windows[0].start"},
+				"short-start-test":   {at("", "2:00", time.Hour, "Sat"), "spec.maintenanceWindow.windows[0].start"},
+				"short-window-test":  {at("", "22:00", 30*time.Second, "Sat"), "spec.maintenanceWindow.windows[0].durationMinutes"},
+				"long-window-test":   {at("", "22:00", 169*time.Hour, "Sat"), "should be less than or equal to 10080"},
+				"bad-day-test":       {at("", "22:00", time.Hour, "Saturday"), "spec.maintenanceWindow.windows[0].days[0]"},
+				"no-day-test":        {at("", "22:00", time.Hour), "spec.maintenanceWindow.windows[0].days"},
+				"repeated-day-test":  {at("", "22:00", time.Hour, "Sat", "Sat"), "Duplicate value"},
+				"no-window-test":     {&upgradev1alpha1.MaintenanceWindow{}, "spec.maintenanceWindow.windows"},
+				"bad-zone-name-test": {at("Europe/Berlin; rm", "22:00", time.Hour, "Sat"), "spec.maintenanceWindow.timeZone"},
+			} {
+				err := k8sClient.Create(ctx, &upgradev1alpha1.KubernetesUpgrade{Name: name,
+					Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: target, MaintenanceWindow: tc.window}})
+				Expect(err).To(HaveOccurred(), name)
+				Expect(err.Error()).To(ContainSubstring(tc.want), name)
+			}
+			ku := &upgradev1alpha1.KubernetesUpgrade{Name: "good-window-test", Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+				TargetVersion: target, Paused: true, MaintenanceWindow: at("America/Argentina/Buenos_Aires", "00:00",
+					168*time.Hour, "Mon", "Sun"),
+				Deadline: &metav1.Time{Time: time.Now().Add(time.Hour)}}}
+			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+			Eventually(func() bool {
+				return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
+			}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
 		})
 
 		It("rejects drain and batch settings that defeat their purpose", func() {

@@ -24,6 +24,30 @@ Restart HAProxy after changing this rather than reloading it. A reload leaves th
 
 **The workloads on drained nodes.** A drain respects PodDisruptionBudgets, but a pod that exits the moment it is told to stop can still drop requests for the second or so before every node stops sending it traffic. A short `preStop` sleep closes that gap. Spreading replicas across nodes (`topologySpreadConstraints`) keeps one node going `NotReady` from taking every replica with it. A pod that no controller manages is not evicted, since nothing would recreate it: it holds the drain until you delete it, or until `spec.defaults.evictUnmanagedPods` allows evicting it. Pods using emptyDir volumes are evicted, and that data is lost, as it is whenever a pod moves.
 
+## Maintenance windows and a deadline
+
+`spec.maintenanceWindow` limits when the nodes are changed, and `spec.deadline` sets a time after which they are not:
+
+```yaml
+spec:
+  targetVersion: "v1.36.8"
+  maintenanceWindow:
+    timeZone: Europe/Berlin   # an IANA time zone; UTC if left out
+    windows:
+    - days: [Sat, Sun]
+      start: "01:00"
+      durationMinutes: 240
+  deadline: "2026-12-21T05:00:00Z"
+```
+
+A window opens on each of its days at `start`, in `timeZone`, and stays open for `durationMinutes`, up to a week (10080), so it can run past midnight. The length is elapsed time: on a night the clocks change, the window closes an hour earlier or later by the clock on the wall. Windows may overlap. A batch of nodes starts only while a window is open and before the deadline. Either can be set alone.
+
+Discovery runs at once. The prechecks, including the etcd snapshot, wait with the first batch, so they describe the cluster as it is when nodes start to change and the snapshot is the latest restore point. A batch under way when a window closes or the deadline passes is finished, so no node is left drained or cordoned; leave room in the window for one batch to drain, upgrade and verify. Between batches the nodes run two versions, which the version skew policy allows, and workers wait for the whole control plane as usual.
+
+While held, the upgrade stays in its phase and keeps the lease that lets one upgrade run at a time, so no other starts in the gap. The `Halted` condition on the upgrade and on its groups says why, and when the next window opens, and the upgrade records a `Halted` event. The upgrade goes on by itself when the window opens. Past the deadline it waits for a person: move or remove `spec.deadline`, or delete the upgrade. Edits to either field act at once, on a running upgrade too.
+
+A time zone the operator does not know fails an upgrade before it plans anything. Set on an upgrade already running, it holds every batch, with `Reason=InvalidMaintenanceWindow`, until it is fixed. The operator carries its own copy of the time zone database, so the zones it knows do not depend on the image.
+
 ## kubeadm patches
 
 kubeadm applies patches (`kubeadm init --patches`, or `patches.directory` in its configuration) only when it is given them. `kubeadm upgrade` writes each node's static Pod manifests and kubelet configuration again from the cluster configuration, so on a node upgraded without its patches, whatever they changed, such as etcd tuning or extra API server flags, is gone.

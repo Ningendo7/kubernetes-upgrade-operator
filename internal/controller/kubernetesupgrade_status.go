@@ -25,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 // updateStatus writes ku's status (see writeStatus), records an event for
@@ -51,6 +52,12 @@ func (r *KubernetesUpgradeReconciler) recordTransitions(
 		was := meta.FindStatusCondition(previous.Conditions, waitingConditionType)
 		if was == nil || was.Status != metav1.ConditionTrue || was.Reason != cond.Reason {
 			r.event(ku, corev1.EventTypeNormal, "Waiting", "Upgrade", "%s", cond.Message)
+		}
+	}
+	if cond := meta.FindStatusCondition(ku.Status.Conditions, haltedConditionType); cond != nil {
+		was := meta.FindStatusCondition(previous.Conditions, haltedConditionType)
+		if was == nil || was.Reason != cond.Reason {
+			r.event(ku, corev1.EventTypeNormal, "Halted", "Upgrade", "%s", cond.Message)
 		}
 	}
 	if becameTrue(ku.Status.Conditions, previous.Conditions, drainStuckConditionType) {
@@ -141,6 +148,42 @@ func clearWaitingCondition(ku *upgradev1alpha1.KubernetesUpgrade) bool {
 		return false
 	}
 	return clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, waitingConditionType)
+}
+
+// markBatchHold keeps the upgrade's Halted condition in step with its
+// deadline and maintenance window from its prechecks until its last node
+// is upgraded, so the upgrade itself says why it is not moving; its groups
+// hold their batches themselves (see the NodeGroupUpgrade's whyHalt), and
+// the prechecks wait in reconcilePrechecks. In every other phase nothing
+// is held, and the condition is removed. These phases poll every few
+// seconds, so the condition follows the window as it opens and closes.
+func (r *KubernetesUpgradeReconciler) markBatchHold(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) error {
+	var reason, why string
+	switch ku.Status.Phase {
+	case upgradev1alpha1.PhasePrechecks, upgradev1alpha1.PhaseControlPlaneUpgrade,
+		upgradev1alpha1.PhaseWorkersUpgrade:
+		reason, why, _ = upgrade.BatchHold(&ku.Spec, r.now())
+	default:
+	}
+	var changed bool
+	if reason == "" {
+		changed = clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, haltedConditionType)
+	} else {
+		// The message follows only a change of the condition, since this
+		// runs before the markers the node phases keep, such as DrainStuck,
+		// which a batch under way can raise while no further one starts;
+		// each claiming the message on every pass would write the status
+		// on every pass.
+		msg := "No new batch of nodes starts, since " + why
+		if cond := meta.FindStatusCondition(ku.Status.Conditions, haltedConditionType); cond == nil ||
+			cond.Reason != reason || cond.Message != msg {
+			changed = setStatusMarker(&ku.Status.Conditions, &ku.Status.Message, haltedConditionType, reason, msg)
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return r.updateStatus(ctx, ku)
 }
 
 // mirrorDrainStuck copies a blocked drain from one of children onto the

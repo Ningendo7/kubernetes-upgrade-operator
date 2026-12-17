@@ -266,7 +266,8 @@ func nothingToUpgrade(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.Di
 
 // invalidSpec returns why ku's spec cannot be acted on, for what its
 // schema cannot check when it is written (see
-// upgrade.ValidateMaxUnavailable), or "".
+// upgrade.ValidateMaxUnavailable and upgrade.ValidateMaintenanceWindow),
+// or "".
 func invalidSpec(ku *upgradev1alpha1.KubernetesUpgrade) string {
 	if ku.Spec.Defaults != nil {
 		if err := upgrade.ValidateMaxUnavailable(ku.Spec.Defaults.MaxUnavailable); err != nil {
@@ -277,6 +278,9 @@ func invalidSpec(ku *upgradev1alpha1.KubernetesUpgrade) string {
 		if err := upgrade.ValidateMaxUnavailable(o.MaxUnavailable); err != nil {
 			return fmt.Sprintf("spec.groupOverrides[%s]: %v", o.GroupName, err)
 		}
+	}
+	if err := upgrade.ValidateMaintenanceWindow(ku.Spec.MaintenanceWindow); err != nil {
+		return "spec.maintenanceWindow: " + err.Error()
 	}
 	return ""
 }

@@ -42,6 +42,15 @@ spec:
           spec:
             description: spec defines the desired state of KubernetesUpgrade
             properties:
+              deadline:
+                description: |-
+                  deadline is when the upgrade stops starting batches of nodes, and
+                  running its prechecks. A batch already started is finished, and the
+                  nodes not yet upgraded keep their version. The upgrade then waits,
+                  holding its place, with a Halted condition, until the deadline is
+                  moved or removed. Edits apply to a running upgrade.
+                format: date-time
+                type: string
               defaults:
                 description: |-
                   defaults are cluster-wide fallbacks inherited by every discovered
@@ -168,6 +177,73 @@ spec:
                 x-kubernetes-list-map-keys:
                 - groupName
                 x-kubernetes-list-type: map
+              maintenanceWindow:
+                description: |-
+                  maintenanceWindow limits when a batch of nodes may start: only inside
+                  one of its windows. A batch already started is finished outside it,
+                  so a window should leave room for one batch to finish. Discovery runs
+                  at once; the prechecks and the etcd snapshot wait for the first
+                  batch. Edits apply to a running upgrade.
+                properties:
+                  timeZone:
+                    description: |-
+                      timeZone is the IANA time zone the windows' days and start times are
+                      in, such as Europe/Berlin. Defaults to UTC.
+                    maxLength: 64
+                    pattern: ^[A-Za-z0-9_+/-]+$
+                    type: string
+                  windows:
+                    description: windows are the spans of time in which a batch may
+                      start.
+                    items:
+                      description: TimeWindow is a span of time that opens on some
+                        days of the week.
+                      properties:
+                        days:
+                          description: days are the days of the week the window opens
+                            on.
+                          items:
+                            description: Weekday is a day of the week.
+                            enum:
+                            - Mon
+                            - Tue
+                            - Wed
+                            - Thu
+                            - Fri
+                            - Sat
+                            - Sun
+                            type: string
+                          maxItems: 7
+                          minItems: 1
+                          type: array
+                          x-kubernetes-list-type: set
+                        durationMinutes:
+                          description: |-
+                            durationMinutes is how long the window stays open, up to a week
+                            (10080). A window may run past midnight.
+                          format: int32
+                          maximum: 10080
+                          minimum: 1
+                          type: integer
+                        start:
+                          description: start is when the window opens, as HH:MM on
+                            a 24-hour clock.
+                          maxLength: 5
+                          minLength: 5
+                          pattern: ^([01][0-9]|2[0-3]):[0-5][0-9]$
+                          type: string
+                      required:
+                      - days
+                      - durationMinutes
+                      - start
+                      type: object
+                    maxItems: 32
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: atomic
+                required:
+                - windows
+                type: object
               paused:
                 description: paused halts all reconciliation for this upgrade when
                   true.

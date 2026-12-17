@@ -214,14 +214,15 @@ func (r *NodeGroupUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// A group waits on its executor Jobs (the upgrade itself, and the etcd
 	// health checks of a control-plane precheck), and is reconciled the
 	// moment one finishes. The periodic requeue stays as the fallback.
-	// A group paused with its upgrade does not requeue at all, so the
-	// upgrade being paused or resumed is what wakes it.
+	// A group paused with its upgrade, or held by its deadline, does not
+	// requeue at all, so an edit to the upgrade's pause, deadline or
+	// maintenance window is what wakes it.
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&upgradev1alpha1.NodeGroupUpgrade{}).
 		Watches(&batchv1.Job{}, handler.EnqueueRequestsFromMapFunc(r.groupOfJob),
 			builder.WithPredicates(jobFinished)).
 		Watches(&upgradev1alpha1.KubernetesUpgrade{}, handler.EnqueueRequestsFromMapFunc(r.groupsOfUpgrade),
-			builder.WithPredicates(pausedChanged)).
+			builder.WithPredicates(holdChanged)).
 		Named("nodegroupupgrade").
 		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Complete(r)
