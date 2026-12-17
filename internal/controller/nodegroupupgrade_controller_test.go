@@ -28,6 +28,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -130,6 +131,54 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 			err := k8sClient.Create(ctx, group)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("maxUnavailable must be a count of 0 or more"))
+		})
+	})
+
+	// A batch of no nodes, a drain timeout of nothing, a negative grace
+	// period, or forcing a drain almost as soon as a PodDisruptionBudget
+	// blocks it, would each do something other than what it reads as.
+	Context("When a group's drain or batch settings defeat their purpose", func() {
+		It("is refused by the API", func() {
+			ctx := context.Background()
+			parent := createInertParent(ctx, "bad-drain")
+			group := func(name string, batchSize *int32, drain upgradev1alpha1.DrainPolicy) *upgradev1alpha1.NodeGroupUpgrade {
+				g := &upgradev1alpha1.NodeGroupUpgrade{
+					Name: name,
+					Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+						TargetVersion: "v1.30.0",
+						Role:          upgradev1alpha1.RoleWorker,
+						Provider:      upgradev1alpha1.ProviderKubeadm,
+						Strategy:      upgradev1alpha1.StrategyInPlace,
+						Nodes:         []string{"envtest-" + name},
+						BatchSize:     batchSize,
+						Drain:         drain,
+					},
+				}
+				setParent(g, parent)
+				return g
+			}
+			for want, g := range map[string]*upgradev1alpha1.NodeGroupUpgrade{
+				"spec.batchSize in body should be greater than or equal to 1": group("no-batch", ptr.To(int32(0)),
+					upgradev1alpha1.DrainPolicy{}),
+				"spec.drain.timeoutSeconds in body should be greater than or equal to 1": group("no-drain-wait", nil,
+					upgradev1alpha1.DrainPolicy{TimeoutSeconds: ptr.To(int32(0))}),
+				"spec.drain.gracePeriodSeconds in body should be greater than or equal to 0": group("negative-grace", nil,
+					upgradev1alpha1.DrainPolicy{GracePeriodSeconds: ptr.To(int32(-1))}),
+				"timeoutSeconds must be at least 60 when force is true": group("short-forced-drain", nil,
+					upgradev1alpha1.DrainPolicy{Force: true, TimeoutSeconds: ptr.To(int32(59))}),
+			} {
+				err := k8sClient.Create(ctx, g)
+				Expect(err).To(HaveOccurred(), g.Name)
+				Expect(err.Error()).To(ContainSubstring(want), g.Name)
+			}
+			for _, g := range []*upgradev1alpha1.NodeGroupUpgrade{
+				group("forced-after-a-minute", ptr.To(int32(1)),
+					upgradev1alpha1.DrainPolicy{Force: true, TimeoutSeconds: ptr.To(int32(60)), GracePeriodSeconds: ptr.To(int32(0))}),
+				group("short-wait-not-forced", nil, upgradev1alpha1.DrainPolicy{TimeoutSeconds: ptr.To(int32(30))}),
+			} {
+				Expect(k8sClient.Create(ctx, g)).To(Succeed(), g.Name)
+				Expect(k8sClient.Delete(ctx, g)).To(Succeed())
+			}
 		})
 	})
 

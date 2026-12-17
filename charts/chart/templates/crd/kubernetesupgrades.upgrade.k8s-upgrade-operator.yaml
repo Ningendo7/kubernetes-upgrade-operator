@@ -56,13 +56,16 @@ spec:
                       batchSize is how many nodes of a worker group are upgraded at once.
                       Takes precedence over maxUnavailable.
                     format: int32
+                    minimum: 1
                     type: integer
                   drainTimeoutSeconds:
                     description: |-
                       drainTimeoutSeconds is how long draining a node may be blocked, for
                       example by a PodDisruptionBudget, before forceDrainAfterTimeout decides
-                      what happens next.
+                      what happens next. Defaults to 600. At least 60 when
+                      forceDrainAfterTimeout is true.
                     format: int32
+                    minimum: 1
                     type: integer
                   evictUnmanagedPods:
                     description: |-
@@ -102,6 +105,13 @@ spec:
                     minimum: 1
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: 'drainTimeoutSeconds must be at least 60 when forceDrainAfterTimeout
+                    is true: a shorter wait deletes pods a PodDisruptionBudget protects
+                    almost at once'
+                  rule: '!has(self.forceDrainAfterTimeout) || !self.forceDrainAfterTimeout
+                    || !has(self.drainTimeoutSeconds) || self.drainTimeoutSeconds
+                    >= 60'
               groupOverrides:
                 description: |-
                   groupOverrides lets you tweak a specific *discovered* node group
@@ -117,6 +127,7 @@ spec:
                       description: batchSize overrides spec.defaults.batchSize for
                         this group.
                       format: int32
+                      minimum: 1
                       type: integer
                     groupName:
                       description: groupName must match a group name produced by discovery.

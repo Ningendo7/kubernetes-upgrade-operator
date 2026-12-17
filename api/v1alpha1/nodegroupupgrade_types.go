@@ -89,6 +89,7 @@ type NodeGroupUpgradeSpec struct {
 	// batchSize is how many nodes are upgraded at once. Takes precedence
 	// over maxUnavailable. Always 1 for a control-plane group.
 	// +optional
+	// +kubebuilder:validation:Minimum=1
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// maxUnavailable is how many nodes may be upgraded at once, as a count
 	// or a percentage of the group, rounded down but never below one node.
@@ -181,10 +182,13 @@ type LinodeLKEPoolRef struct {
 }
 
 // DrainPolicy controls how nodes in this group are cordoned/drained.
+// +kubebuilder:validation:XValidation:rule="!has(self.force) || !self.force || !has(self.timeoutSeconds) || self.timeoutSeconds >= 60",message="timeoutSeconds must be at least 60 when force is true: a shorter wait deletes pods a PodDisruptionBudget protects almost at once"
 type DrainPolicy struct {
 	// timeoutSeconds is how long a drain may stay blocked, for example by a
-	// PodDisruptionBudget, before force decides what happens next.
+	// PodDisruptionBudget, before force decides what happens next. Defaults
+	// to 600. At least 60 when force is true.
 	// +optional
+	// +kubebuilder:validation:Minimum=1
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
 	// force deletes the pods still blocking a drain after timeoutSeconds.
 	// Without it the drain keeps retrying, reported by a DrainStuck
@@ -200,6 +204,7 @@ type DrainPolicy struct {
 	EvictUnmanagedPods bool `json:"evictUnmanagedPods,omitempty"`
 	// gracePeriodSeconds overrides each evicted pod's termination grace period.
 	// +optional
+	// +kubebuilder:validation:Minimum=0
 	GracePeriodSeconds *int32 `json:"gracePeriodSeconds,omitempty"`
 	// ignoreDaemonSets leaves DaemonSet pods on the node; draining them is
 	// pointless because their controller puts them straight back. Defaults

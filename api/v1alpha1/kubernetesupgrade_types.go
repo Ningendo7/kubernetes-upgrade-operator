@@ -84,6 +84,7 @@ type UpgradeScope struct {
 }
 
 // UpgradeDefaults are cluster-wide fallbacks for discovered node groups.
+// +kubebuilder:validation:XValidation:rule="!has(self.forceDrainAfterTimeout) || !self.forceDrainAfterTimeout || !has(self.drainTimeoutSeconds) || self.drainTimeoutSeconds >= 60",message="drainTimeoutSeconds must be at least 60 when forceDrainAfterTimeout is true: a shorter wait deletes pods a PodDisruptionBudget protects almost at once"
 type UpgradeDefaults struct {
 	// maxUnavailable is how many nodes of a worker group may be upgraded at
 	// once, as a count or a percentage of the group, rounded down but never
@@ -95,11 +96,14 @@ type UpgradeDefaults struct {
 	// batchSize is how many nodes of a worker group are upgraded at once.
 	// Takes precedence over maxUnavailable.
 	// +optional
+	// +kubebuilder:validation:Minimum=1
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// drainTimeoutSeconds is how long draining a node may be blocked, for
 	// example by a PodDisruptionBudget, before forceDrainAfterTimeout decides
-	// what happens next.
+	// what happens next. Defaults to 600. At least 60 when
+	// forceDrainAfterTimeout is true.
 	// +optional
+	// +kubebuilder:validation:Minimum=1
 	DrainTimeoutSeconds *int32 `json:"drainTimeoutSeconds,omitempty"`
 	// forceDrainAfterTimeout deletes the pods still blocking a drain once
 	// drainTimeoutSeconds passes. When false, the drain keeps retrying and
@@ -140,6 +144,7 @@ type NodeGroupOverride struct {
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// batchSize overrides spec.defaults.batchSize for this group.
 	// +optional
+	// +kubebuilder:validation:Minimum=1
 	BatchSize *int32 `json:"batchSize,omitempty"`
 	// pause halts only this group, leaving others to proceed.
 	// +optional

@@ -884,6 +884,46 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			}
 		})
 
+		It("rejects drain and batch settings that defeat their purpose", func() {
+			major, minor, _ := serverMinor()
+			target := fmt.Sprintf("v%d.%d.0", major, minor+1)
+			for name, tc := range map[string]struct {
+				defaults  *upgradev1alpha1.UpgradeDefaults
+				overrides []upgradev1alpha1.NodeGroupOverride
+				want      string
+			}{
+				"no-batch-test": {defaults: &upgradev1alpha1.UpgradeDefaults{BatchSize: ptr.To(int32(0))},
+					want: "spec.defaults.batchSize in body should be greater than or equal to 1"},
+				"no-override-batch-test": {overrides: []upgradev1alpha1.NodeGroupOverride{
+					{GroupName: "workers", BatchSize: ptr.To(int32(0))}},
+					want: "batchSize in body should be greater than or equal to 1"},
+				"no-drain-wait-test": {defaults: &upgradev1alpha1.UpgradeDefaults{DrainTimeoutSeconds: ptr.To(int32(0))},
+					want: "spec.defaults.drainTimeoutSeconds in body should be greater than or equal to 1"},
+				"short-forced-drain-test": {defaults: &upgradev1alpha1.UpgradeDefaults{
+					ForceDrainAfterTimeout: ptr.To(true), DrainTimeoutSeconds: ptr.To(int32(59))},
+					want: "drainTimeoutSeconds must be at least 60 when forceDrainAfterTimeout is true"},
+			} {
+				err := k8sClient.Create(ctx, &upgradev1alpha1.KubernetesUpgrade{Name: name, Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: target, Paused: true, Defaults: tc.defaults, GroupOverrides: tc.overrides}})
+				Expect(err).To(HaveOccurred(), name)
+				Expect(err.Error()).To(ContainSubstring(tc.want), name)
+			}
+			for name, defaults := range map[string]upgradev1alpha1.UpgradeDefaults{
+				"forced after a minute":       {ForceDrainAfterTimeout: ptr.To(true), DrainTimeoutSeconds: ptr.To(int32(60))},
+				"short wait, not forced":      {ForceDrainAfterTimeout: ptr.To(false), DrainTimeoutSeconds: ptr.To(int32(30))},
+				"forced after the default":    {ForceDrainAfterTimeout: ptr.To(true)},
+				"one node at a time, at once": {BatchSize: ptr.To(int32(1)), DrainTimeoutSeconds: ptr.To(int32(1))},
+			} {
+				ku := &upgradev1alpha1.KubernetesUpgrade{Name: "good-drain-test", Spec: upgradev1alpha1.KubernetesUpgradeSpec{
+					TargetVersion: target, Paused: true, Defaults: &defaults}}
+				Expect(k8sClient.Create(ctx, ku)).To(Succeed(), name)
+				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
+				Eventually(func() bool {
+					return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &upgradev1alpha1.KubernetesUpgrade{}))
+				}, 30*time.Second, 250*time.Millisecond).Should(BeTrue())
+			}
+		})
+
 		It("rejects changing targetVersion after creation", func() {
 			major, minor, _ := serverMinor()
 			ku := &upgradev1alpha1.KubernetesUpgrade{

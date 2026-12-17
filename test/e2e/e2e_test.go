@@ -571,7 +571,7 @@ kind: KubernetesUpgrade
 metadata: {name: %s}
 spec:
   targetVersion: %q
-  defaults: {drainTimeoutSeconds: 20}
+  defaults: {drainTimeoutSeconds: 60}
 `, upgradeName, target))).To(Succeed())
 			DeferCleanup(func() {
 				_, _ = kubectl("delete", "kubernetesupgrade", upgradeName, queuedName,
@@ -667,6 +667,13 @@ spec: {targetVersion: %q}
 				Expect(err).To(HaveOccurred(), patch)
 				Expect(err.Error()).To(ContainSubstring("cannot change once the upgrade has started"), patch)
 			}
+
+			By("refusing to force a drain after too short a wait")
+			_, err = kubectl("patch", "kubernetesupgrade", upgradeName, "--type=merge", "-p",
+				`{"spec":{"defaults":{"forceDrainAfterTimeout":true,"drainTimeoutSeconds":30}}}`)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(
+				"drainTimeoutSeconds must be at least 60 when forceDrainAfterTimeout is true"))
 
 			By("forcing the stuck drain by editing the running upgrade")
 			_, err = kubectl("patch", "kubernetesupgrade", upgradeName, "--type=merge", "-p",

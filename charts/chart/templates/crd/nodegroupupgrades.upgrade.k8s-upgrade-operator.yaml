@@ -50,6 +50,7 @@ spec:
                   batchSize is how many nodes are upgraded at once. Takes precedence
                   over maxUnavailable. Always 1 for a control-plane group.
                 format: int32
+                minimum: 1
                 type: integer
               controlPlaneHealthTimeoutSeconds:
                 default: 900
@@ -90,6 +91,7 @@ spec:
                     description: gracePeriodSeconds overrides each evicted pod's termination
                       grace period.
                     format: int32
+                    minimum: 0
                     type: integer
                   ignoreDaemonSets:
                     default: true
@@ -102,10 +104,18 @@ spec:
                   timeoutSeconds:
                     description: |-
                       timeoutSeconds is how long a drain may stay blocked, for example by a
-                      PodDisruptionBudget, before force decides what happens next.
+                      PodDisruptionBudget, before force decides what happens next. Defaults
+                      to 600. At least 60 when force is true.
                     format: int32
+                    minimum: 1
                     type: integer
                 type: object
+                x-kubernetes-validations:
+                - message: 'timeoutSeconds must be at least 60 when force is true:
+                    a shorter wait deletes pods a PodDisruptionBudget protects almost
+                    at once'
+                  rule: '!has(self.force) || !self.force || !has(self.timeoutSeconds)
+                    || self.timeoutSeconds >= 60'
               hold:
                 description: |-
                   hold is set/cleared by the parent KubernetesUpgrade controller to
