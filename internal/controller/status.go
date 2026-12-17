@@ -18,6 +18,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -28,6 +30,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -46,6 +49,35 @@ func rateLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
 		workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](5*time.Millisecond, maxErrorBackoff),
 		&workqueue.TypedBucketRateLimiter[reconcile.Request]{Limiter: rate.NewLimiter(rate.Limit(10), 100)},
 	)
+}
+
+// MaxReconcileTimeout is the longest a reconcile pass may be allowed to
+// run. The active upgrade renews its lease on every pass, so a pass held up
+// for longer than leaseDuration would let a queued upgrade take the lease
+// and start alongside it; half of it leaves room for the retry.
+const MaxReconcileTimeout = leaseDuration / 2
+
+// runPass runs one reconcile pass, cut off after timeout when one is set,
+// so that a request that never returns, such as one to an API server that
+// stopped answering, holds up the object's reconciles only that long. The
+// pass is then retried like any that failed.
+func runPass(ctx context.Context, timeout time.Duration,
+	pass func(context.Context) (ctrl.Result, error)) (ctrl.Result, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	result, err := pass(ctx)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("reconcile cut off after %s: %w", timeout, err)
+	}
+	return requeueOnConflict(ctx, result, err)
+}
+
+// controllerOptions are the options both controllers are built with.
+func controllerOptions(maxConcurrentReconciles int) controller.Options {
+	return controller.Options{RateLimiter: rateLimiter(), MaxConcurrentReconciles: maxConcurrentReconciles}
 }
 
 // conflictRequeueDelay backs up the watch event that normally retries a

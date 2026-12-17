@@ -97,7 +97,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 	// what it may not do matters as much as what it may. A Job's pod runs as
 	// any ServiceAccount of its namespace, and Leases decide whether a node
 	// is alive and which kube-controller-manager leads.
-	It("grants the operator Jobs and Leases only in its own namespaces", func() {
+	It("grants the operator Jobs and Leases only where it needs them", func() {
 		ctx := context.Background()
 		const (
 			operatorNamespace = "kubernetes-upgrade-operator-system"
@@ -113,9 +113,9 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, obj))).To(Succeed()) })
 		}
 		subjects := []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: account, Namespace: operatorNamespace}}
-		// config/default binds these to the operator's account, prefixes
-		// their names and puts the Role in the operator's namespace.
-		for _, obj := range configManifests("rbac/role.yaml", "rbac/leader_election_role.yaml") {
+		// config/default binds this to the operator's account and prefixes
+		// its name.
+		for _, obj := range configManifests("rbac/role.yaml") {
 			obj.SetName("rbac-test-" + obj.GetName())
 			ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: obj.GetKind(), Name: obj.GetName()}
 			if obj.GetKind() == "ClusterRole" {
@@ -129,7 +129,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		}
 		// These carry their own namespaces and bindings, and are applied as
 		// they are.
-		for _, obj := range configManifests("executor/executor_jobs_role.yaml", "executor/kubeadm_config_reader.yaml") {
+		for _, obj := range configManifests("executor/executor_jobs_role.yaml", "executor/kubeadm_config_reader.yaml",
+			"executor/leases_role.yaml") {
 			create(obj)
 		}
 
@@ -151,11 +152,20 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		for _, ns := range []string{"kube-system", "default", ""} {
 			Expect(allowed("create", "batch", "jobs", ns, "")).To(BeFalse(), "create jobs in %q", ns)
 		}
-		for _, verb := range []string{"get", "create", "update"} {
-			Expect(allowed(verb, "coordination.k8s.io", "leases", operatorNamespace, "")).To(BeTrue(),
-				"%s leases in the operator's namespace", verb)
+		// The leader-election Lease, named in cmd/main.go, and the upgrade
+		// lease, both in kube-system for every install.
+		Expect(allowed("create", "coordination.k8s.io", "leases", "kube-system", "")).To(BeTrue())
+		for _, name := range []string{"e6f48364.k8s-upgrade-operator", UpgradeLeaseName} {
+			for _, verb := range []string{"get", "update", "delete"} {
+				Expect(allowed(verb, "coordination.k8s.io", "leases", "kube-system", name)).To(BeTrue(),
+					"%s lease %s in kube-system", verb, name)
+			}
 		}
-		for _, ns := range []string{"kube-system", "kube-node-lease", ""} {
+		for _, name := range []string{"kube-controller-manager", "kube-scheduler", ""} {
+			Expect(allowed("update", "coordination.k8s.io", "leases", "kube-system", name)).To(BeFalse(),
+				"update lease %q in kube-system", name)
+		}
+		for _, ns := range []string{operatorNamespace, "kube-node-lease", ""} {
 			Expect(allowed("update", "coordination.k8s.io", "leases", ns, "")).To(BeFalse(), "update leases in %q", ns)
 		}
 		Expect(allowed("get", "", "pods/log", kubeadm.ExecutorNamespace, "")).To(BeTrue(), "read executor pod logs")
@@ -1257,6 +1267,46 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 })
 
 func strategyPtr(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupStrategy { return &s }
+
+var _ = Describe("A reconcile pass that never returns", func() {
+	// hangingClient answers a Get only once its context ends, as a request
+	// to an API server that stopped answering would.
+	ctx := context.Background()
+	hangingClient := func() client.Client {
+		scheme := runtime.NewScheme()
+		Expect(upgradev1alpha1.AddToScheme(scheme)).To(Succeed())
+		return fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object,
+				_ ...client.GetOption) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+					return fmt.Errorf("the pass was never cut off")
+				}
+			},
+		}).Build()
+	}
+
+	It("is cut off after ReconcileTimeout and retried, for either kind", func() {
+		for _, r := range []interface {
+			Reconcile(context.Context, ctrl.Request) (ctrl.Result, error)
+		}{
+			&KubernetesUpgradeReconciler{Client: hangingClient(), ReconcileTimeout: 100 * time.Millisecond},
+			&NodeGroupUpgradeReconciler{Client: hangingClient(), ReconcileTimeout: 100 * time.Millisecond},
+		} {
+			start := time.Now()
+			_, err := r.Reconcile(ctx, ctrl.Request{Name: "hung"})
+			Expect(err).To(MatchError(ContainSubstring("reconcile cut off after 100ms")), "%T", r)
+			Expect(errors.Is(err, context.DeadlineExceeded)).To(BeTrue(), "%T", r)
+			Expect(time.Since(start)).To(BeNumerically("<", 2*time.Second), "%T", r)
+		}
+	})
+
+	It("stays within the upgrade lease, which every pass of the active upgrade renews", func() {
+		Expect(2 * MaxReconcileTimeout).To(BeNumerically("<=", leaseDuration))
+	})
+})
 
 var _ = Describe("Write conflicts", func() {
 	ctx := context.Background()

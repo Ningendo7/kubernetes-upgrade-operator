@@ -30,7 +30,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -80,6 +79,16 @@ type NodeGroupUpgradeReconciler struct {
 	// adapters as provider.UpgradeContext.APIReader. Nil in tests means
 	// adapters read through Client.
 	APIReader client.Reader
+
+	// MaxConcurrentReconciles is how many groups are reconciled at once.
+	// Worker groups upgrade in parallel, so with one at a time a long pass
+	// of one group, such as a drain of many pods, holds up all the others.
+	// Zero means one. A group is never reconciled twice at once.
+	MaxConcurrentReconciles int
+
+	// ReconcileTimeout cuts off a reconcile pass that runs longer; zero
+	// means no limit. At most MaxReconcileTimeout.
+	ReconcileTimeout time.Duration
 
 	// LeaseNamespace holds the upgrade lease, which a group's upgrade
 	// must hold for the group to start a batch. Empty skips that check,
@@ -132,8 +141,9 @@ func (r *NodeGroupUpgradeReconciler) now() time.Time {
 // Pending -> Draining -> Upgrading -> Verifying -> (loop back to Draining
 // for the next batch, or) Complete/Failed.
 func (r *NodeGroupUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	result, err := r.reconcile(ctx, req)
-	return requeueOnConflict(ctx, result, err)
+	return runPass(ctx, r.ReconcileTimeout, func(ctx context.Context) (ctrl.Result, error) {
+		return r.reconcile(ctx, req)
+	})
 }
 
 // reconcile does one pass of Reconcile.
@@ -213,6 +223,6 @@ func (r *NodeGroupUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&upgradev1alpha1.KubernetesUpgrade{}, handler.EnqueueRequestsFromMapFunc(r.groupsOfUpgrade),
 			builder.WithPredicates(pausedChanged)).
 		Named("nodegroupupgrade").
-		WithOptions(controller.Options{RateLimiter: rateLimiter()}).
+		WithOptions(controllerOptions(r.MaxConcurrentReconciles)).
 		Complete(r)
 }

@@ -109,6 +109,50 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 		})
 	})
 
+	// Worker groups upgrade in parallel, so a long pass of one group, such
+	// as a drain of many pods, must not hold up another's.
+	Context("When two groups are under way at once", func() {
+		It("reconciles them at the same time", func() {
+			ctx := context.Background()
+			for _, name := range []string{overlapGroupPrefix + "a", overlapGroupPrefix + "b"} {
+				node := &corev1.Node{Name: name + "-node"}
+				Expect(k8sClient.Create(ctx, node)).To(Succeed())
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, node)).To(Succeed()) })
+				node.Status = corev1.NodeStatus{
+					Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+					NodeInfo:   corev1.NodeSystemInfo{KubeletVersion: "v1.30.0"},
+				}
+				Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
+
+				group := &upgradev1alpha1.NodeGroupUpgrade{
+					Name: name,
+					Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+						TargetVersion: "v1.30.0",
+						Role:          upgradev1alpha1.RoleWorker,
+						Provider:      upgradev1alpha1.ProviderKubeadm,
+						Strategy:      upgradev1alpha1.StrategyInPlace,
+						Nodes:         []string{node.Name},
+					},
+				}
+				setParent(group, createInertParent(ctx, name))
+				Expect(k8sClient.Create(ctx, group)).To(Succeed())
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, group)).To(Succeed()) })
+			}
+
+			for _, name := range []string{overlapGroupPrefix + "a", overlapGroupPrefix + "b"} {
+				Eventually(func() upgradev1alpha1.NodeGroupUpgradePhase {
+					var got upgradev1alpha1.NodeGroupUpgrade
+					if err := k8sClient.Get(ctx, types.NamespacedName{Name: name}, &got); err != nil {
+						return ""
+					}
+					return got.Status.Phase
+				}, time.Minute, 250*time.Millisecond).Should(Equal(upgradev1alpha1.NGComplete))
+			}
+			Expect(groupOverlap.most.Load()).To(BeNumerically("==", 2),
+				"the two groups' passes never ran at the same time")
+		})
+	})
+
 	// Picking a batch would otherwise fail on every pass, and a running
 	// group takes edits to its settings, so a malformed value is refused
 	// when it is written.

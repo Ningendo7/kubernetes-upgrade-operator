@@ -19,6 +19,7 @@ package k8sutil
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -140,32 +141,37 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 		return DrainResult{}, fmt.Errorf("listing pods on node %q: %w", nodeName, err)
 	}
 
-	result := DrainResult{}
+	// Each pod's state goes in its own slot, so the result lists pods in
+	// the order they were listed, whatever order the evictions finish in.
+	// A pod the eviction finds already gone keeps an empty slot.
+	states := make([]*PodStatus, len(pods.Items))
+	record := func(i int, status PodStatus) { states[i] = &status }
+	var toEvict []int
 
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 
 		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
-			result.Pods = append(result.Pods, skipped(pod, "pod has already terminated"))
+			record(i, skipped(pod, "pod has already terminated"))
 			continue
 		}
 		if isMirrorPod(pod) {
-			result.Pods = append(result.Pods, skipped(pod, "static/mirror pod, managed directly by kubelet"))
+			record(i, skipped(pod, "static/mirror pod, managed directly by kubelet"))
 			continue
 		}
 		if isExemptPod(pod, opts.ExemptPods) {
-			result.Pods = append(result.Pods, skipped(pod, "exempt from drain (the upgrade operator's own pod)"))
+			record(i, skipped(pod, "exempt from drain (the upgrade operator's own pod)"))
 			continue
 		}
 		if opts.IgnoreDaemonSets && isDaemonSetPod(pod) {
-			result.Pods = append(result.Pods, skipped(pod, "DaemonSet-owned pod, ignored per drain policy"))
+			record(i, skipped(pod, "DaemonSet-owned pod, ignored per drain policy"))
 			continue
 		}
 
 		// Before the policy checks: a pod already being deleted leaves the
 		// node whatever the policy says about evicting it.
 		if pod.DeletionTimestamp != nil {
-			result.Pods = append(result.Pods, PodStatus{
+			record(i, PodStatus{
 				Namespace: pod.Namespace, Name: pod.Name,
 				State: PodDrainEvicting, Reason: "eviction already in progress",
 			})
@@ -173,53 +179,80 @@ func DrainNode(ctx context.Context, c client.Client, nodeName string, opts Drain
 		}
 
 		if !opts.EvictUnmanagedPods && metav1.GetControllerOf(pod) == nil {
-			result.Pods = append(result.Pods, heldBack(pod,
+			record(i, heldBack(pod,
 				"no controller manages this pod, so evicting it would delete it for good; "+
 					"delete it, or set spec.defaults.evictUnmanagedPods on the KubernetesUpgrade"))
 			continue
 		}
 
 		if !opts.DeleteEmptyDirData && usesEmptyDir(pod) {
-			result.Pods = append(result.Pods,
-				heldBack(pod, "pod uses emptyDir volumes; set drain.deleteEmptyDirData to allow eviction"))
+			record(i, heldBack(pod, "pod uses emptyDir volumes; set drain.deleteEmptyDirData to allow eviction"))
 			continue
 		}
 
-		eviction := &policyv1.Eviction{
-			Name:      pod.Name,
-			Namespace: pod.Namespace,
-			DeleteOptions: &metav1.DeleteOptions{
-				GracePeriodSeconds: opts.GracePeriodSeconds,
-			},
-		}
-
-		if err := c.SubResource("eviction").Create(ctx, pod, eviction); err != nil {
-			switch {
-			case apierrors.IsTooManyRequests(err):
-				result.Pods = append(
-					result.Pods,
-					blocked(pod, fmt.Sprintf("eviction blocked, likely by a PodDisruptionBudget: %v", err)),
-				)
-			case apierrors.IsNotFound(err):
-				// Already gone - not this node's concern anymore.
-			default:
-				// Such as a pod covered by two PodDisruptionBudgets, which
-				// the eviction API refuses, or a webhook denying it. It
-				// blocks this pod like a budget does, so the drain's
-				// timeout reports it and force can delete it, instead of
-				// failing every pass with nothing in status to say why.
-				result.Pods = append(result.Pods, blocked(pod, fmt.Sprintf("eviction refused: %v", err)))
-			}
-			continue
-		}
-
-		result.Pods = append(result.Pods, PodStatus{
-			Namespace: pod.Namespace, Name: pod.Name,
-			State: PodDrainEvicting, Reason: "eviction just requested",
-		})
+		toEvict = append(toEvict, i)
 	}
 
+	// Evictions are sent up to evictionsInFlight at a time (kubectl drain
+	// sends them all at once), so a pass over a node with many pods takes
+	// a few requests' time rather than a request's time per pod, and holds
+	// its reconcile worker that much less.
+	var wg sync.WaitGroup
+	inFlight := make(chan struct{}, evictionsInFlight)
+	for _, i := range toEvict {
+		inFlight <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-inFlight }()
+			if status, ok := evict(ctx, c, &pods.Items[i], opts.GracePeriodSeconds); ok {
+				record(i, status)
+			}
+		})
+	}
+	wg.Wait()
+
+	result := DrainResult{}
+	for _, status := range states {
+		if status != nil {
+			result.Pods = append(result.Pods, *status)
+		}
+	}
 	return result, nil
+}
+
+// evictionsInFlight bounds how many eviction requests one drain pass has
+// open at once.
+const evictionsInFlight = 10
+
+// evict asks the eviction API to evict pod and reports the pod's state, or
+// false when the pod is already gone.
+func evict(ctx context.Context, c client.Client, pod *corev1.Pod, gracePeriodSeconds *int64) (PodStatus, bool) {
+	eviction := &policyv1.Eviction{
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		DeleteOptions: &metav1.DeleteOptions{
+			GracePeriodSeconds: gracePeriodSeconds,
+		},
+	}
+	err := c.SubResource("eviction").Create(ctx, pod, eviction)
+	switch {
+	case err == nil:
+		return PodStatus{
+			Namespace: pod.Namespace, Name: pod.Name,
+			State: PodDrainEvicting, Reason: "eviction just requested",
+		}, true
+	case apierrors.IsTooManyRequests(err):
+		return blocked(pod, fmt.Sprintf("eviction blocked, likely by a PodDisruptionBudget: %v", err)), true
+	case apierrors.IsNotFound(err):
+		// Already gone - not this node's concern anymore.
+		return PodStatus{}, false
+	default:
+		// Such as a pod covered by two PodDisruptionBudgets, which the
+		// eviction API refuses, or a webhook denying it. It blocks this pod
+		// like a budget does, so the drain's timeout reports it and force
+		// can delete it, instead of failing every pass with nothing in
+		// status to say why.
+		return blocked(pod, fmt.Sprintf("eviction refused: %v", err)), true
+	}
 }
 
 func skipped(pod *corev1.Pod, reason string) PodStatus {

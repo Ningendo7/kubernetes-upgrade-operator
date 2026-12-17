@@ -19,8 +19,13 @@ package k8sutil
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -298,11 +303,14 @@ func TestDrainNode_HoldsBackUnmanagedPods(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		ctx := context.Background()
 		var evicted []string
+		var mu sync.Mutex
 		funcs := interceptor.Funcs{
 			SubResourceCreate: func(ctx context.Context, cl client.Client, sub string,
 				obj client.Object, subObj client.Object, opts ...client.SubResourceCreateOption) error {
 				if sub == "eviction" {
+					mu.Lock()
 					evicted = append(evicted, obj.GetName())
+					mu.Unlock()
 				}
 				return cl.SubResource(sub).Create(ctx, obj, subObj, opts...)
 			},
@@ -331,5 +339,74 @@ func TestDrainNode_HoldsBackUnmanagedPods(t *testing.T) {
 		if !allow && len(evicted) != 0 {
 			t.Errorf("EvictUnmanagedPods=false: evicted %v, want none", evicted)
 		}
+	}
+}
+
+// TestDrainNode_EvictsSeveralPodsAtOnce: a node's evictions are sent up to
+// evictionsInFlight at a time, never more, and the result still lists the
+// pods in the order they were listed, with each one's own outcome, and
+// without a pod the eviction found gone.
+func TestDrainNode_EvictsSeveralPodsAtOnce(t *testing.T) {
+	ctx := context.Background()
+	pods := make([]client.Object, 0, 3*evictionsInFlight)
+	var want []string
+	for i := range 3 * evictionsInFlight {
+		name := fmt.Sprintf("p%02d", i)
+		pods = append(pods, testPod(name))
+		if name != "p07" {
+			want = append(want, name)
+		}
+	}
+
+	var inFlight, most atomic.Int32
+	full := make(chan struct{})
+	var once sync.Once
+	funcs := interceptor.Funcs{
+		SubResourceCreate: func(ctx context.Context, cl client.Client, sub string,
+			obj client.Object, subObj client.Object, opts ...client.SubResourceCreateOption) error {
+			n := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+			}
+			if n == evictionsInFlight {
+				once.Do(func() { close(full) })
+			}
+			// Held until the limit is reached, so evictions sent one after
+			// another would show here as one in flight at a time.
+			select {
+			case <-full:
+			case <-time.After(2 * time.Second):
+			}
+			switch obj.GetName() {
+			case "p07":
+				return apierrors.NewNotFound(corev1.Resource("pods"), "p07")
+			case "p03", "p21":
+				return apierrors.NewTooManyRequests("disruption budget", 0)
+			}
+			return cl.SubResource(sub).Create(ctx, obj, subObj, opts...)
+		},
+	}
+	c := newDrainTestClient(t, funcs, pods...)
+
+	result, err := DrainNode(ctx, c, "node-1", DrainOptions{IgnoreDaemonSets: true, DeleteEmptyDirData: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := most.Load(); got < 2 || got != evictionsInFlight {
+		t.Errorf("at most %d evictions were in flight at once, want %d", got, evictionsInFlight)
+	}
+	got := make([]string, 0, len(result.Pods))
+	for _, p := range result.Pods {
+		got = append(got, p.Name)
+		wantState := PodDrainEvicting
+		if p.Name == "p03" || p.Name == "p21" {
+			wantState = PodDrainBlocked
+		}
+		if p.State != wantState {
+			t.Errorf("pod %s is %s, want %s", p.Name, p.State, wantState)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("result lists %v, want %v", got, want)
 	}
 }

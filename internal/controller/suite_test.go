@@ -20,6 +20,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,12 +131,14 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	Expect((&NodeGroupUpgradeReconciler{
-		Client:         k8sManager.GetClient(),
+		Client:         overlapGate{Client: k8sManager.GetClient()},
 		Scheme:         k8sManager.GetScheme(),
 		LeaseNamespace: "kube-system",
 		Adapters:       testAdapters,
-		Recorder:       k8sManager.GetEventRecorder("test"),
-		RestConfig:     cfg,
+		// As the manager runs it, so groups are reconciled concurrently.
+		MaxConcurrentReconciles: 4,
+		Recorder:                k8sManager.GetEventRecorder("test"),
+		RestConfig:              cfg,
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	go func() {
@@ -171,4 +176,42 @@ func getFirstFoundEnvTestBinaryDir() string {
 		}
 	}
 	return ""
+}
+
+// overlapGroupPrefix marks the groups whose reconciles overlapGate holds.
+const overlapGroupPrefix = "overlap-"
+
+// groupOverlap records how many overlap- groups were being read at once.
+var groupOverlap struct {
+	inFlight, most atomic.Int32
+	once           sync.Once
+	both           chan struct{}
+}
+
+func init() { groupOverlap.both = make(chan struct{}) }
+
+// overlapGate holds a read of an overlap- group, which starts every
+// reconcile of it, until another such read is under way too, or 3 seconds
+// pass, and records the most under way at once: whether groups are
+// reconciled at the same time.
+type overlapGate struct {
+	client.Client
+}
+
+func (c overlapGate) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*upgradev1alpha1.NodeGroupUpgrade); ok && strings.HasPrefix(key.Name, overlapGroupPrefix) {
+		o := &groupOverlap
+		n := o.inFlight.Add(1)
+		defer o.inFlight.Add(-1)
+		for m := o.most.Load(); n > m && !o.most.CompareAndSwap(m, n); m = o.most.Load() {
+		}
+		if n >= 2 {
+			o.once.Do(func() { close(o.both) })
+		}
+		select {
+		case <-o.both:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }

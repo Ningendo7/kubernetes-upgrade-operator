@@ -26,7 +26,6 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -43,6 +42,10 @@ type KubernetesUpgradeReconciler struct {
 	// authoritative source for "what version is the cluster currently on,"
 	// used to compute status.startingVersion and status.stepPlan.
 	DiscoveryClient discovery.DiscoveryInterface
+
+	// ReconcileTimeout cuts off a reconcile pass that runs longer; zero
+	// means no limit. At most MaxReconcileTimeout.
+	ReconcileTimeout time.Duration
 
 	// LeaseNamespace is where the mutual-exclusion Lease lives, which
 	// lets only one upgrade run at a time across the cluster. It is the
@@ -152,8 +155,9 @@ const (
 // WorkersUpgrade -> Postchecks -> (loop back to Discovering for the next
 // step, or) Complete/Failed.
 func (r *KubernetesUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	result, err := r.reconcile(ctx, req)
-	return requeueOnConflict(ctx, result, err)
+	return runPass(ctx, r.ReconcileTimeout, func(ctx context.Context) (ctrl.Result, error) {
+		return r.reconcile(ctx, req)
+	})
 }
 
 // reconcile does one pass of Reconcile.
@@ -234,6 +238,8 @@ func (r *KubernetesUpgradeReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&upgradev1alpha1.KubernetesUpgrade{}).
 		Owns(&upgradev1alpha1.NodeGroupUpgrade{}).
 		Named("kubernetesupgrade").
-		WithOptions(controller.Options{RateLimiter: rateLimiter()}).
+		// One at a time: the lease lets only one upgrade run, and the
+		// others' passes are short.
+		WithOptions(controllerOptions(1)).
 		Complete(r)
 }

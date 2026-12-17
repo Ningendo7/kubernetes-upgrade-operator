@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -128,6 +129,20 @@ func main() {
 			"reach another; over the shared HTTP/2 connection every retry returns to the same API server.")
 	flag.DurationVar(&leaderElectionRequestTimeout, "leader-elect-request-timeout", 3*time.Second,
 		"Timeout of each lease request when --leader-elect-http1 is set.")
+	var nodeGroupConcurrency, kubeAPIBurst int
+	var kubeAPIQPS float64
+	var reconcileTimeout time.Duration
+	flag.IntVar(&nodeGroupConcurrency, "nodegroup-concurrency", 4,
+		"How many NodeGroupUpgrades are reconciled at once. Worker groups upgrade in parallel, so with one at a "+
+			"time a long pass of one group, such as a drain of many pods, holds up all the others.")
+	flag.Float64Var(&kubeAPIQPS, "kube-api-qps", 20,
+		"Requests per second the manager may send the API server, sustained.")
+	flag.IntVar(&kubeAPIBurst, "kube-api-burst", 30,
+		"Requests the manager may send the API server at once, above --kube-api-qps.")
+	flag.DurationVar(&reconcileTimeout, "reconcile-timeout", 2*time.Minute,
+		"How long one reconcile may run before it is cut off and retried, so that a request that never returns "+
+			"holds up an object only that long. At most "+controller.MaxReconcileTimeout.String()+
+			": the active upgrade renews its lease on every reconcile.")
 	var leaseNamespace string
 	flag.StringVar(&leaseNamespace, "lease-namespace", defaultLeaseNamespace,
 		"Namespace of the leader-election Lease and of the Lease that lets one upgrade run at a time. "+
@@ -139,6 +154,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	if err := checkFlags(nodeGroupConcurrency, kubeAPIQPS, kubeAPIBurst, reconcileTimeout); err != nil {
+		setupLog.Error(err, "Invalid flag")
+		os.Exit(1)
+	}
 	setMemoryLimit(os.Getenv("MEMORY_LIMIT"), os.Getenv("GOMEMLIMIT"))
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -192,6 +211,8 @@ func main() {
 	}
 
 	restConfig := ctrl.GetConfigOrDie()
+	restConfig.QPS = float32(kubeAPIQPS)
+	restConfig.Burst = kubeAPIBurst
 	leaderElectionConfig := restConfig
 	if leaderElectionHTTP1 {
 		leaderElectionConfig = rest.CopyConfig(restConfig)
@@ -312,27 +333,30 @@ func main() {
 	}
 
 	if err := (&controller.KubernetesUpgradeReconciler{
-		Client:          mgr.GetClient(),
-		Scheme:          mgr.GetScheme(),
-		DiscoveryClient: discoveryClient,
-		LeaseNamespace:  leaseNamespace,
-		Adapters:        provider.DefaultRegistry,
-		APIReader:       mgr.GetAPIReader(),
-		RestConfig:      mgr.GetConfig(),
-		Recorder:        mgr.GetEventRecorder("kubernetesupgrade-controller"),
-		PostcheckHold:   controller.DefaultPostcheckHold,
+		Client:           mgr.GetClient(),
+		Scheme:           mgr.GetScheme(),
+		DiscoveryClient:  discoveryClient,
+		LeaseNamespace:   leaseNamespace,
+		Adapters:         provider.DefaultRegistry,
+		APIReader:        mgr.GetAPIReader(),
+		RestConfig:       mgr.GetConfig(),
+		Recorder:         mgr.GetEventRecorder("kubernetesupgrade-controller"),
+		PostcheckHold:    controller.DefaultPostcheckHold,
+		ReconcileTimeout: reconcileTimeout,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "kubernetesupgrade")
 		os.Exit(1)
 	}
 	if err := (&controller.NodeGroupUpgradeReconciler{
-		Client:         mgr.GetClient(),
-		Scheme:         mgr.GetScheme(),
-		LeaseNamespace: leaseNamespace,
-		Adapters:       provider.DefaultRegistry,
-		Recorder:       mgr.GetEventRecorder("nodegroupupgrade-controller"),
-		RestConfig:     mgr.GetConfig(),
-		APIReader:      mgr.GetAPIReader(),
+		Client:                  mgr.GetClient(),
+		Scheme:                  mgr.GetScheme(),
+		LeaseNamespace:          leaseNamespace,
+		Adapters:                provider.DefaultRegistry,
+		MaxConcurrentReconciles: nodeGroupConcurrency,
+		ReconcileTimeout:        reconcileTimeout,
+		Recorder:                mgr.GetEventRecorder("nodegroupupgrade-controller"),
+		RestConfig:              mgr.GetConfig(),
+		APIReader:               mgr.GetAPIReader(),
 		// Set from the downward API in config/manager/manager.yaml; empty
 		// (no drain exemption) when running outside the cluster.
 		SelfPod: types.NamespacedName{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("POD_NAME")},
@@ -356,6 +380,24 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// checkFlags refuses settings the manager cannot run with: no worker for
+// the groups, no requests to the API server, or a reconcile that may run
+// long enough to let the upgrade lease lapse.
+func checkFlags(nodeGroupConcurrency int, kubeAPIQPS float64, kubeAPIBurst int, reconcileTimeout time.Duration) error {
+	switch {
+	case nodeGroupConcurrency < 1:
+		return fmt.Errorf("--nodegroup-concurrency must be at least 1, not %d", nodeGroupConcurrency)
+	case kubeAPIQPS <= 0:
+		return fmt.Errorf("--kube-api-qps must be above 0, not %g", kubeAPIQPS)
+	case kubeAPIBurst < 1:
+		return fmt.Errorf("--kube-api-burst must be at least 1, not %d", kubeAPIBurst)
+	case reconcileTimeout <= 0 || reconcileTimeout > controller.MaxReconcileTimeout:
+		return fmt.Errorf("--reconcile-timeout must be above 0 and at most %s, not %s",
+			controller.MaxReconcileTimeout, reconcileTimeout)
+	}
+	return nil
 }
 
 // setMemoryLimit gives the Go runtime a soft memory limit below the

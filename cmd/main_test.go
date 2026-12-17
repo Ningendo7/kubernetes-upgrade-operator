@@ -295,3 +295,35 @@ func TestLeasesRole_GrantsOnlyTheOperatorsLeases(t *testing.T) {
 		t.Errorf("Role grants %+v, want %+v", got, want)
 	}
 }
+
+// TestCheckFlags: the manager refuses to start with no worker for the
+// groups, no requests to the API server, or a reconcile timeout that is
+// off or long enough to let the active upgrade's lease lapse.
+func TestCheckFlags(t *testing.T) {
+	if err := checkFlags(4, 20, 30, 2*time.Minute); err != nil {
+		t.Errorf("the defaults are refused: %v", err)
+	}
+	if err := checkFlags(1, 0.5, 1, controller.MaxReconcileTimeout); err != nil {
+		t.Errorf("the smallest settings are refused: %v", err)
+	}
+	for _, tc := range []struct {
+		concurrency int
+		qps         float64
+		burst       int
+		timeout     time.Duration
+		flag        string
+	}{
+		{0, 20, 30, time.Minute, "--nodegroup-concurrency"},
+		{4, 0, 30, time.Minute, "--kube-api-qps"},
+		{4, -1, 30, time.Minute, "--kube-api-qps"},
+		{4, 20, 0, time.Minute, "--kube-api-burst"},
+		{4, 20, 30, 0, "--reconcile-timeout"},
+		{4, 20, 30, controller.MaxReconcileTimeout + time.Second, "--reconcile-timeout"},
+	} {
+		err := checkFlags(tc.concurrency, tc.qps, tc.burst, tc.timeout)
+		if err == nil || !strings.Contains(err.Error(), tc.flag) {
+			t.Errorf("checkFlags(%d, %g, %d, %s) = %v, want an error naming %s",
+				tc.concurrency, tc.qps, tc.burst, tc.timeout, err, tc.flag)
+		}
+	}
+}
