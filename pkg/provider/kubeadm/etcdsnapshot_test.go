@@ -297,6 +297,17 @@ func TestAdapter_SnapshotEtcd_SaysWhyANodeCouldNotSave(t *testing.T) {
 			t.Errorf("failure %q does not say %q", failure, want)
 		}
 	}
+	for node, wantKept := range map[string]bool{"cp-1": true, "cp-2": false} {
+		var job batchv1.Job
+		key := client.ObjectKey{Namespace: ExecutorNamespace,
+			Name: etcdSnapshotJobName(node, etcdSnapshotFileName(snapshotName, "v1.33.2"))}
+		if err := c.Get(context.Background(), key, &job); err != nil {
+			t.Fatal(err)
+		}
+		if kept := job.Spec.TTLSecondsAfterFinished == nil; kept != wantKept {
+			t.Errorf("%s snapshot job kept until the upgrade is deleted: %v, want %v", node, kept, wantKept)
+		}
+	}
 }
 
 // TestAdapter_SnapshotEtcd_NothingToSave: only a control-plane group saves

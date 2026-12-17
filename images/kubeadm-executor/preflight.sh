@@ -17,6 +17,7 @@ esac
 export TARGET_VERSION PREFLIGHT_MODE
 # Same pinned-checksum rules as upgrade.sh (see pkg/checksums).
 export KUBEADM_SHA256="${KUBEADM_SHA256:-}"
+export KUBELET_DEB_SHA256="${KUBELET_DEB_SHA256:-}"
 export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Checks the cluster admin chose to ignore, the same ones upgrade.sh
 # ignores, so preflight passes exactly when the upgrade's checks will.
@@ -49,6 +50,108 @@ set -eu
 # a large file on a slow link still finishes.
 fetch() { curl -fsSL --connect-timeout 20 --speed-limit 1024 --speed-time 60 --retry 3 --retry-delay 5 --retry-connrefused "$@"; }
 
+# kubelet_unit_binary prints the file the kubelet systemd unit runs, with
+# links resolved. It is the one to replace and to ask for its version: the
+# first kubelet on PATH can be another, such as a copy left in
+# /usr/local/bin, and replacing that would leave the unit running the old
+# one. A unit that runs no kubelet, such as one started through a shell,
+# is refused, so nothing else is ever replaced.
+kubelet_unit_binary() {
+  unit_bin="$(systemctl show -p ExecStart --value kubelet 2>/dev/null |
+    sed -n "s/^{ path=\([^ ;]*\) ;.*/\1/p" | head -1)"
+  if [ -z "${unit_bin}" ]; then
+    echo "could not read from systemd which file the kubelet unit on $(hostname) runs" >&2
+    return 1
+  fi
+  unit_bin="$(readlink -f "${unit_bin}")"
+  case "$("${unit_bin}" --version 2>/dev/null)" in
+    "Kubernetes v"*) echo "${unit_bin}" ;;
+    *) echo "the kubelet unit on $(hostname) runs ${unit_bin}, which is not a kubelet" >&2; return 1 ;;
+  esac
+}
+
+# kubelet_deb_repo prints the Kubernetes package repository the kubelet
+# KUBE_VERSION package comes from. The repository is per minor version, so
+# one setting serves every hop of an upgrade through the {minor}
+# placeholder. The default is a variable of its own: inside
+# ${...:-default} the shell would end the default at the brace that
+# closes {minor}.
+kubelet_deb_repo() {
+  deb_repo_default="https://pkgs.k8s.io/core:/stable:/{minor}/deb"
+  printf "%s" "${KUBE_DEB_REPO_BASE_URL:-${deb_repo_default}}" |
+    sed "s|{minor}|v$(printf "%s" "${KUBE_VERSION}" | cut -d. -f1,2)|g"
+}
+
+# kubelet_deb_field prints a field of the kubelet KUBE_VERSION package for
+# ARCH from the repository index on stdin, and fails if the index has no
+# such package.
+kubelet_deb_field() {
+  awk -v arch="${ARCH}" -v ver="${KUBE_VERSION}-" -v field="$1" "
+    BEGIN { RS=\"\"; FS=\"\n\" }
+    {
+      p=\"\"; a=\"\"; v=\"\"; f=\"\"
+      for (i=1;i<=NF;i++) {
+        if (\$i ~ /^Package: /)                { p=substr(\$i, 10) }
+        else if (\$i ~ /^Architecture: /)      { a=substr(\$i, 15) }
+        else if (\$i ~ /^Version: /)           { v=substr(\$i, 10) }
+        if (index(\$i, field \": \") == 1)      { f=substr(\$i, length(field)+3) }
+      }
+      if (p==\"kubelet\" && a==arch && index(v, ver)==1) { print f; found=1; exit }
+    }
+    END { exit !found }
+  "
+}
+
+# dep_names reads a Depends field on stdin and prints one package name per
+# line, without version constraints or architecture qualifiers, and only
+# the first of any alternatives.
+dep_names() {
+  tr "," "\n" | sed -e "s/|.*//" -e "s/^ *//" -e "s/[ (:].*//" | grep -v "^$" || true
+}
+
+# satisfied reports whether a package, or one that provides it, is
+# installed. dpkg -s alone is not enough: it also succeeds for a package
+# that was removed but left its configuration files behind.
+satisfied() {
+  dpkg-query -W -f="\${Status}\n" "$1" 2>/dev/null | grep -q "ok installed$" && return 0
+  dpkg-query -W -f="\${Status}|\${Provides}\n" 2>/dev/null | grep " ok installed|" |
+    cut -d"|" -f2 | dep_names | grep -qxF "$1"
+}
+
+# use_os_archive sets OS_ARCHIVE_BASE_URL and OS_KEYRING to the distro
+# archive the missing dependencies of kubelet come from and the keyring
+# that signs it, and fails if gpgv or the keyring is missing.
+use_os_archive() {
+  . /etc/os-release
+  case "${ARCH}" in
+    amd64) os_archive_default="http://archive.ubuntu.com/ubuntu" ;;
+    arm64) os_archive_default="http://ports.ubuntu.com/ubuntu-ports" ;;
+  esac
+  os_keyring_default=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+  if [ "${ID:-}" = "debian" ]; then
+    os_archive_default="http://deb.debian.org/debian"
+    os_keyring_default=/usr/share/keyrings/debian-archive-keyring.gpg
+  fi
+  OS_ARCHIVE_BASE_URL="${OS_PACKAGE_ARCHIVE_BASE_URL:-${os_archive_default}}"
+  OS_KEYRING="${OS_PACKAGE_ARCHIVE_KEYRING:-${os_keyring_default}}"
+  if ! command -v gpgv >/dev/null 2>&1; then
+    echo "gpgv is needed to verify ${OS_ARCHIVE_BASE_URL} but is not installed" >&2
+    return 1
+  fi
+  if [ ! -r "${OS_KEYRING}" ]; then
+    echo "archive keyring ${OS_KEYRING} not found; set OS_PACKAGE_ARCHIVE_KEYRING to the keyring that signs ${OS_ARCHIVE_BASE_URL}" >&2
+    return 1
+  fi
+}
+
+# verified_os_release fetches the InRelease of the distro archive into the
+# directory given, and writes the part its signature covers to Release
+# there. It fails unless the keyring vouches for it.
+verified_os_release() {
+  fetch -o "$1/InRelease" "${OS_ARCHIVE_BASE_URL}/dists/${VERSION_CODENAME}/InRelease"
+  gpgv --keyring "${OS_KEYRING}" --output "$1/Release" "$1/InRelease"
+}
+
 case "$(uname -m)" in
   x86_64)  ARCH=amd64 ;;
   aarch64) ARCH=arm64 ;;
@@ -64,7 +167,7 @@ BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
 # excludes it from dnf and serves one minor version, so the upgrade would
 # run kubeadm on the node and then fail to install its kubelet, leaving it
 # half upgraded. This cannot be ignored.
-KUBELET_BIN="$(readlink -f "$(command -v kubelet)")"
+KUBELET_BIN="$(kubelet_unit_binary)"
 if ! { command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; } &&
   command -v rpm >/dev/null 2>&1 && KUBELET_RPM="$(rpm -qf "${KUBELET_BIN}" 2>/dev/null)"; then
   echo "the kubelet on $(hostname) is installed from the rpm package ${KUBELET_RPM}, which this operator cannot upgrade yet; leave its node group out of the upgrade, or upgrade it by hand" >&2
@@ -102,6 +205,58 @@ mkdir -p "${STATE_DIR}"
 WORKDIR="$(mktemp -d "${STATE_DIR}/preflight.XXXXXX")"
 trap "rm -rf ${WORKDIR}; rmdir ${STATE_DIR} 2>/dev/null || true" EXIT
 KUBEADM="${WORKDIR}/kubeadm"
+
+# The kubelet the upgrade installs, and where. Found missing only by the
+# upgrade, the node would already be cordoned and drained, and on a
+# control-plane node kubeadm would already have upgraded its components.
+# So what the upgrade fetches is looked up here from the same sources: the
+# release binary for a kubelet no package owns, or for one dpkg owns, its
+# package in the Kubernetes repository, and when that package needs some
+# the node lacks, the signed distro archive they come from. Only the first
+# byte of a download is fetched, to show it is there. The directories the
+# kubelet and kubeadm are replaced in must be writable, which they are not
+# on a host whose /usr is read-only.
+KUBE_VERSION="${TARGET_VERSION#v}"
+KUBEADM_BIN="$(command -v kubeadm || echo /usr/bin/kubeadm)"
+if ! { [ -n "${KUBEADM_SHA256}" ] && echo "${KUBEADM_SHA256}  ${KUBEADM_BIN}" | sha256sum -c - >/dev/null 2>&1; } &&
+  [ ! -w "$(dirname "${KUBEADM_BIN}")" ]; then
+  echo "kubeadm on $(hostname) is in $(dirname "${KUBEADM_BIN}"), which cannot be written, so the upgrade cannot replace it" >&2
+  exit 1
+fi
+CURRENT_KUBELET="$("${KUBELET_BIN}" --version | awk "{print \$2}")"
+if [ "${CURRENT_KUBELET#v}" != "${KUBE_VERSION}" ]; then
+  if [ ! -w "$(dirname "${KUBELET_BIN}")" ]; then
+    echo "the kubelet on $(hostname) is in $(dirname "${KUBELET_BIN}"), which cannot be written, so the upgrade cannot replace it" >&2
+    exit 1
+  fi
+  if command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; then
+    DEB_BASE_URL="$(kubelet_deb_repo)"
+    PKG_INDEX="$(fetch "${DEB_BASE_URL}/Packages")"
+    if ! DEB_PATH="$(printf "%s" "${PKG_INDEX}" | kubelet_deb_field Filename)"; then
+      echo "could not find a kubelet ${KUBE_VERSION} package for ${ARCH} in ${DEB_BASE_URL}" >&2
+      exit 1
+    fi
+    INDEX_DEB_SHA256="$(printf "%s" "${PKG_INDEX}" | kubelet_deb_field SHA256)"
+    if [ -n "${KUBELET_DEB_SHA256}" ] && [ "${INDEX_DEB_SHA256}" != "${KUBELET_DEB_SHA256}" ]; then
+      echo "the kubelet ${KUBE_VERSION} package in ${DEB_BASE_URL} has checksum ${INDEX_DEB_SHA256}, not the pinned ${KUBELET_DEB_SHA256}" >&2
+      exit 1
+    fi
+    fetch -r 0-0 -o /dev/null "${DEB_BASE_URL}/${DEB_PATH}"
+    MISSING_DEPS="$(
+      printf "%s" "${PKG_INDEX}" | kubelet_deb_field Depends | dep_names |
+        while read -r dep; do
+          satisfied "$dep" || echo "$dep"
+        done
+    )"
+    if [ -n "${MISSING_DEPS}" ]; then
+      echo "kubelet ${KUBE_VERSION} needs packages $(hostname) lacks:" ${MISSING_DEPS}
+      use_os_archive
+      verified_os_release "${WORKDIR}"
+    fi
+  else
+    fetch -r 0-0 -o /dev/null "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet"
+  fi
+fi
 
 echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
 fetch -o "${KUBEADM}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"

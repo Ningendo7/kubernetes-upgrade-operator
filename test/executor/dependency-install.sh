@@ -13,23 +13,31 @@ export DEBIAN_FRONTEND=noninteractive
 # The block is cut from upgrade.sh itself, so this tests the script that
 # ships, not a copy of it.
 BLOCK=/tmp/dependency-block.sh
-sed -n '/# dpkg -i does not resolve dependencies the way apt-get/,/^  dpkg_install \/tmp\/kubelet.new.deb$/p' \
+# The markers are upgrade.sh's own text, ${WORKDIR} included.
+# shellcheck disable=SC2016
+sed -n '/# dpkg -i does not resolve dependencies the way apt-get/,/^  dpkg_install "${WORKDIR}\/kubelet.deb"$/p' \
   /upgrade.sh > "${BLOCK}"
-if ! tail -n 1 "${BLOCK}" | grep -q "dpkg_install /tmp/kubelet.new.deb"; then
+# shellcheck disable=SC2016
+if ! tail -n 1 "${BLOCK}" | grep -qF 'dpkg_install "${WORKDIR}/kubelet.deb"'; then
   echo "could not find the dependency block in upgrade.sh; update the markers in $0" >&2
   exit 1
 fi
 # Installing kubelet itself is not part of what is tested.
 sed -i '$d' "${BLOCK}"
-# The block downloads and installs with the functions upgrade.sh defines
-# for that.
+# The block runs with the functions upgrade.sh defines, every one of them.
 FETCH="$(grep '^fetch() ' /upgrade.sh)"
-DPKG_INSTALL="$(sed -n '/^dpkg_install() {$/,/^}$/p' /upgrade.sh)"
-if [ -z "${FETCH}" ] || [ -z "${DPKG_INSTALL}" ]; then
-  echo "could not find fetch() or dpkg_install() in upgrade.sh; update $0" >&2
+FUNCTIONS="$(sed -n '/^[a-z_]*() {$/,/^}$/p' /upgrade.sh)"
+for f in dpkg_install dep_names satisfied use_os_archive verified_os_release; do
+  if ! printf '%s\n' "${FUNCTIONS}" | grep -q "^${f}() {$"; then
+    echo "could not find ${f}() in upgrade.sh; update $0" >&2
+    exit 1
+  fi
+done
+if [ -z "${FETCH}" ]; then
+  echo "could not find fetch() in upgrade.sh; update $0" >&2
   exit 1
 fi
-{ echo "${FETCH}"; echo "${DPKG_INSTALL}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
+{ echo "${FETCH}"; echo "${FUNCTIONS}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
 
 apt-get -qq update >/dev/null && apt-get -qq install -y curl >/dev/null
 ARCH="$(dpkg --print-architecture)"
@@ -56,7 +64,11 @@ result() {
 mkdir -p /fake/DEBIAN
 printf 'Package: fake-kubelet\nVersion: 1.0\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in for kubelet\nDepends: conntrack (>= 1:1.4), netbase, debconf-2.0, libc6 (>= 2.34)\n' \
   > /fake/DEBIAN/control
-dpkg-deb --build /fake /tmp/kubelet.new.deb >/dev/null
+# The block finds the package, and keeps what it fetches, in the work
+# directory upgrade.sh makes.
+WORKDIR="$(mktemp -d)"
+export WORKDIR
+dpkg-deb --build /fake "${WORKDIR}/kubelet.deb" >/dev/null
 DEPS_UNDER_TEST="conntrack libnetfilter-conntrack3 libnfnetlink0 libmnl0 netbase"
 
 # run_block <archive URL> runs the block with the dependencies under test
@@ -64,6 +76,8 @@ DEPS_UNDER_TEST="conntrack libnetfilter-conntrack3 libnfnetlink0 libmnl0 netbase
 run_block() {
   # shellcheck disable=SC2086
   dpkg --purge --force-depends ${DEPS_UNDER_TEST} >/dev/null 2>&1 || true
+  # What an earlier run fetched, as a fresh work directory would not have.
+  rm -rf "${WORKDIR}/archive"
   # shellcheck disable=SC1090
   (set -eu; export OS_PACKAGE_ARCHIVE_BASE_URL="$1"; . "${BLOCK}") >/tmp/out 2>&1
   rc=$?

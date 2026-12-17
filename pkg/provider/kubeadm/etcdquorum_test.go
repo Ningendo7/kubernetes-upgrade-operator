@@ -41,9 +41,10 @@ import (
 // tag given and kubeadm's certs volume.
 func testEtcdPod(node, tag string) *corev1.Pod {
 	return &corev1.Pod{
-		Name:      "etcd-" + node,
-		Namespace: "kube-system",
-		Labels:    map[string]string{"component": "etcd", "tier": "control-plane"},
+		Name:        "etcd-" + node,
+		Namespace:   "kube-system",
+		Labels:      map[string]string{"component": "etcd", "tier": "control-plane"},
+		Annotations: map[string]string{corev1.MirrorPodAnnotationKey: "hash"},
 		Spec: corev1.PodSpec{
 			NodeName: node,
 			Containers: []corev1.Container{{
@@ -493,6 +494,41 @@ func TestCheckEtcdQuorumViaEtcdctl_CountsEtcdsOwnMembers(t *testing.T) {
 	})
 }
 
+// TestEtcdPodsByNode_OnlyKubeadmsStaticPod: the pod found supplies the
+// image, cert paths and data path used on the node, so another pod in
+// kube-system carrying etcd's component label is not taken for it.
+func TestEtcdPodsByNode_OnlyKubeadmsStaticPod(t *testing.T) {
+	ctx := context.Background()
+	decoy := func(name, node string, mutate func(*corev1.Pod)) *corev1.Pod {
+		pod := testEtcdPod(node, "3.4.0-0")
+		pod.Name = name
+		mutate(pod)
+		return pod
+	}
+	notMirror := func(p *corev1.Pod) { p.Annotations = nil }
+	noTier := func(p *corev1.Pod) { delete(p.Labels, "tier") }
+	c := newAdapterTestClient(
+		testEtcdPod("cp-1", "3.6.5-0"),
+		// Named to list after cp-1's etcd pod, so a decoy that counted
+		// would replace it.
+		decoy("zz-etcd-backup", "cp-1", notMirror),
+		decoy("zz-etcd-defrag", "cp-1", noTier),
+		decoy("zz-etcd-backup-2", "cp-2", notMirror),
+		decoy("zz-etcd-defrag-2", "cp-2", noTier),
+	)
+
+	byNode, err := etcdPodsByNode(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod, ok := byNode["cp-1"]; !ok || pod.Name != "etcd-cp-1" {
+		t.Errorf("cp-1 has %q (found %v), want etcd-cp-1", pod.GetName(), ok)
+	}
+	if pod, ok := byNode["cp-2"]; ok {
+		t.Errorf("cp-2 has %s, want no etcd pod: it has only pods that are not kubeadm's", pod.Name)
+	}
+}
+
 // TestCheckEtcdQuorumViaEtcdctl_WaitsForAMissingEtcdPod: the kubelet
 // replaces a static pod's mirror pod when its manifest changes, so a node
 // can briefly have none. That is waited out and named, not counted as an
@@ -641,6 +677,7 @@ func TestCheckEtcdQuorumViaEtcdctl_MajorityArithmetic(t *testing.T) {
 				job := &batchv1.Job{
 					Name: etcdctlCheckJobName(o.name), Namespace: ExecutorNamespace,
 					Annotations: map[string]string{createdAtAnnotation: time.Now().UTC().Format(time.RFC3339)},
+					Spec:        batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: o.name}}},
 				}
 				if o.complete {
 					job.Status.Conditions = []batchv1.JobCondition{

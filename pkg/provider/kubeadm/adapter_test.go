@@ -22,12 +22,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -133,7 +135,7 @@ func TestAdapter_Precheck_WaitsForAnUpgradeJobOfADeletedGroup(t *testing.T) {
 		}
 		return j
 	}
-	preflight := buildPreflightJob("w2", "v1.32.13", "node", "", "")
+	preflight := buildPreflightJob("w2", "v1.32.13", "node", pinnedChecksums{}, "")
 	preflight.Labels[groupUIDLabel] = "old"
 
 	for name, tc := range map[string]struct {
@@ -346,12 +348,17 @@ func TestAdapter_BeginBatch_IdempotentOnRetry(t *testing.T) {
 func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 	completeJob := &batchv1.Job{
 		Name: jobNameFor("done-node", "v1.30.0", ""), Namespace: ExecutorNamespace,
+		Spec: batchv1.JobSpec{
+			TTLSecondsAfterFinished: ptr.To(int32(600)),
+			Template:                corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "done-node"}},
+		},
 		Status: batchv1.JobStatus{
 			Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}},
 		},
 	}
 	failedJob := &batchv1.Job{
 		Name: jobNameFor("failed-node", "v1.30.0", ""), Namespace: ExecutorNamespace,
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "failed-node"}}},
 		Status: batchv1.JobStatus{
 			Conditions: []batchv1.JobCondition{
 				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "boom"},
@@ -360,6 +367,7 @@ func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 	}
 	runningJob := &batchv1.Job{
 		Name: jobNameFor("running-node", "v1.30.0", ""), Namespace: ExecutorNamespace,
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "running-node"}}},
 	}
 
 	c := newAdapterTestClient(completeJob, failedJob, runningJob)
@@ -386,6 +394,110 @@ func TestAdapter_PollBatch_MapsJobConditions(t *testing.T) {
 		if r.Phase != want[r.NodeName] {
 			t.Errorf("node %q: got phase %v, want %v", r.NodeName, r.Phase, want[r.NodeName])
 		}
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(completeJob), completeJob); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := completeJob.Spec.TTLSecondsAfterFinished; ttl == nil || *ttl != 600 {
+		t.Errorf("completed upgrade job TTL = %v, want its 600s kept", ttl)
+	}
+}
+
+// TestAdapter_AJobOfAnotherNodeIsNotThisNodes: executor Jobs are found by
+// a name derived from the node and step. Should another node's Job ever
+// hold that name, its result must not be taken as this node's: each place
+// that looks a Job up by name refuses it, naming both nodes.
+func TestAdapter_AJobOfAnotherNodeIsNotThisNodes(t *testing.T) {
+	ctx := context.Background()
+	// misplaced returns job, finished, as if it ran on node other.
+	misplaced := func(job *batchv1.Job, other string) *batchv1.Job {
+		job.Spec.Template.Spec.NodeName = other
+		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+		return job
+	}
+	const wantSaid = `runs on node "elsewhere"`
+
+	t.Run("preflight", func(t *testing.T) {
+		job := misplaced(buildPreflightJob("w-1", preflightTarget, "node", pinnedChecksums{}, ""), "elsewhere")
+		c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), kubeadmConfig(), job)
+		uc := provider.UpgradeContext{Client: c, Log: logr.Discard(),
+			Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1"), TargetVersion: preflightTarget}
+		done, failure, err := (&Adapter{}).Preflight(ctx, uc)
+		if err != nil || !done || !strings.Contains(failure, wantSaid) {
+			t.Errorf("got (%v, %q, %v), want a refusal saying %s", done, failure, err, wantSaid)
+		}
+	})
+	t.Run("upgrade poll", func(t *testing.T) {
+		job := misplaced(buildUpgradeJob("w-1", "v1.31.14", "", upgradeSteps{kubeadmMode: "node", kubelet: true},
+			pinnedChecksums{}), "elsewhere")
+		c := newAdapterTestClient(job)
+		uc := provider.UpgradeContext{Client: c, Log: logr.Discard(), TargetVersion: "v1.31.14"}
+		results, err := (&Adapter{}).PollBatch(ctx, uc, []corev1.Node{testNode("w-1")})
+		if err != nil || len(results) != 1 || results[0].Phase != provider.NodePhaseFailed ||
+			!strings.Contains(results[0].Error.Error(), wantSaid) {
+			t.Errorf("got %+v (%v), want w-1 failed saying %s", results, err, wantSaid)
+		}
+	})
+	t.Run("upgrade start", func(t *testing.T) {
+		job := buildUpgradeJob("w-1", "v1.31.14", "", upgradeSteps{kubeadmMode: "node", kubelet: true}, pinnedChecksums{})
+		c := newAdapterTestClient(misplaced(job.DeepCopy(), "elsewhere"))
+		uc := provider.UpgradeContext{Client: c, Log: logr.Discard(), TargetVersion: "v1.31.14"}
+		job.Labels[groupUIDLabel] = "uid-mine"
+		if err := createOrClaimJob(ctx, uc, job); err == nil || !strings.Contains(err.Error(), wantSaid) {
+			t.Errorf("err = %v, want one saying %s", err, wantSaid)
+		}
+	})
+	t.Run("etcd check", func(t *testing.T) {
+		job := misplaced(buildEtcdctlHealthCheckJob("cp-1", testEtcdPod("cp-1", "3.6.5-0")), "elsewhere")
+		job.Annotations = map[string]string{createdAtAnnotation: time.Now().UTC().Format(time.RFC3339)}
+		c := newEtcdTestClient("cp-1")
+		if err := c.Create(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := CheckEtcdQuorumViaEtcdctl(ctx, c, roomyEtcd, []corev1.Node{testNode("cp-1")}, "")
+		if err == nil || !strings.Contains(err.Error(), wantSaid) {
+			t.Errorf("err = %v, want one saying %s", err, wantSaid)
+		}
+	})
+	t.Run("etcd snapshot", func(t *testing.T) {
+		file := etcdSnapshotFileName(snapshotName, "v1.33.2")
+		job := misplaced(buildEtcdSnapshotJob("cp-1", file, snapshotName+"-", testEtcdPod("cp-1", "3.6.5-0")), "elsewhere")
+		c := newEtcdTestClient("cp-1")
+		if err := c.Create(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		a := &Adapter{output: fixedOutput(etcdutlStatus)}
+		done, snapshots, failure, err := a.SnapshotEtcd(ctx, snapshotContext(c, "cp-1"), snapshotName)
+		if err != nil || !done || snapshots != nil || !strings.Contains(failure, wantSaid) {
+			t.Errorf("got (%v, %v, %q, %v), want a failure saying %s", done, snapshots, failure, err, wantSaid)
+		}
+	})
+}
+
+// TestExecutorJobNames_CarryA64BitHash: a Job name is the only link from a
+// node and step to its Job, so it carries 64 bits of hash, and differs for
+// each node, target, stage and kind of Job.
+func TestExecutorJobNames_CarryA64BitHash(t *testing.T) {
+	names := map[string]string{
+		"upgrade":   jobNameFor("w-1", "v1.31.14", ""),
+		"stage":     jobNameFor("w-1", "v1.31.14", upgradev1alpha1.StageKubelet),
+		"target":    jobNameFor("w-1", "v1.32.13", ""),
+		"node":      jobNameFor("w-2", "v1.31.14", ""),
+		"preflight": preflightJobName("w-1", "v1.31.14"),
+		"etcdctl":   etcdctlCheckJobName("w-1"),
+		"snapshot":  etcdSnapshotJobName("w-1", "up-1234abcd-v1.31.14.db"),
+	}
+	hash := regexp.MustCompile(`^kuo-[a-z-]+-([0-9a-f]+)$`)
+	seen := map[string]string{}
+	for what, name := range names {
+		m := hash.FindStringSubmatch(name)
+		if m == nil || len(m[1]) != 16 {
+			t.Errorf("%s job name %q does not end in 64 bits of hex", what, name)
+		}
+		if other, dup := seen[name]; dup {
+			t.Errorf("%s and %s jobs share the name %s", what, other, name)
+		}
+		seen[name] = what
 	}
 }
 
@@ -489,6 +601,10 @@ func TestAdapter_PollBatch_ReportsWhyTheJobFailed(t *testing.T) {
 	name := jobNameFor("cp1", "v1.31.14", upgradev1alpha1.StageControlPlaneComponents)
 	job := &batchv1.Job{
 		Name: name, Namespace: ExecutorNamespace,
+		Spec: batchv1.JobSpec{
+			TTLSecondsAfterFinished: ptr.To(int32(600)),
+			Template:                corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "cp1"}},
+		},
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
 			Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "Job has reached the specified backoff limit",
 		}}},
@@ -541,6 +657,14 @@ func TestAdapter_PollBatch_ReportsWhyTheJobFailed(t *testing.T) {
 	if strings.Contains(msg, "stack trace") || strings.Contains(msg, "earlier") {
 		t.Errorf("failure %q picked the wrong line", msg)
 	}
+	// The status keeps one line; the Job keeps the rest until the upgrade
+	// is deleted.
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(job), job); err != nil {
+		t.Fatal(err)
+	}
+	if ttl := job.Spec.TTLSecondsAfterFinished; ttl != nil {
+		t.Errorf("failed upgrade job keeps a TTL of %ds, want none so its log stays", *ttl)
+	}
 }
 
 // TestAdapter_PollBatch_ReportsARolledBackKubeadm: a Job failed by its pod
@@ -550,6 +674,7 @@ func TestAdapter_PollBatch_ReportsARolledBackKubeadm(t *testing.T) {
 	name := jobNameFor("cp1", "v1.35.11", upgradev1alpha1.StageControlPlaneComponents)
 	job := &batchv1.Job{
 		Name: name, Namespace: ExecutorNamespace,
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "cp1"}}},
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{
 			Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: batchv1.JobReasonPodFailurePolicy,
 			Message: "Container kubeadm-upgrade for pod kube-system/" + name + "-abcde failed with exit code 112 " +
@@ -840,7 +965,7 @@ func TestAdapter_Abandon(t *testing.T) {
 		"on a live node":   job("live", "mine", ""),
 		"of another group": job("other", "theirs", batchv1.JobFailed),
 	}
-	preflight := buildPreflightJob("live", "v1.32.13", "node", "", "")
+	preflight := buildPreflightJob("live", "v1.32.13", "node", pinnedChecksums{}, "")
 	preflight.Labels[groupUIDLabel] = "mine"
 	jobs["preflight on a live node"] = preflight
 	etcdCheck := buildEtcdctlHealthCheckJob("live", testEtcdPod("live", "3.5.24-0"))
@@ -849,7 +974,7 @@ func TestAdapter_Abandon(t *testing.T) {
 	// A node name may be longer than a label value, so its Jobs' labels
 	// cannot carry it whole.
 	jobs["on a live node with a long name"] = job(longNodeName, "mine", "")
-	longPreflight := buildPreflightJob(longNodeName, "v1.32.13", "node", "", "")
+	longPreflight := buildPreflightJob(longNodeName, "v1.32.13", "node", pinnedChecksums{}, "")
 	longPreflight.Labels[groupUIDLabel] = "mine"
 	jobs["preflight on a live node with a long name"] = longPreflight
 	wantKept := map[string]bool{"on a live node": true, "of another group": true, "on a live node with a long name": true}
@@ -1378,8 +1503,15 @@ func TestAdapter_Preflight_ReportsWhichNodeRefusedAndWhy(t *testing.T) {
 	if strings.Contains(failure, "w-1") {
 		t.Errorf("failure %q blames a node that passed", failure)
 	}
-	if _, ok := getPreflightJob(t, c, "w-2", target); !ok {
-		t.Errorf("expected the failed preflight job to be kept for its logs")
+	failed, ok := getPreflightJob(t, c, "w-2", target)
+	if !ok {
+		t.Fatalf("expected the failed preflight job to be kept for its logs")
+	}
+	if ttl := failed.Spec.TTLSecondsAfterFinished; ttl != nil {
+		t.Errorf("failed preflight job keeps a TTL of %ds, want none so its log stays", *ttl)
+	}
+	if passed, _ := getPreflightJob(t, c, "w-1", target); passed.Spec.TTLSecondsAfterFinished == nil {
+		t.Errorf("passed preflight job lost its TTL, want it cleaned up as before")
 	}
 }
 
@@ -1388,7 +1520,7 @@ func TestAdapter_Preflight_ReportsWhichNodeRefusedAndWhy(t *testing.T) {
 // result says nothing about the node now.
 func TestAdapter_Preflight_ReplacesAnotherUpgradesJob(t *testing.T) {
 	const target = preflightTarget
-	old := buildPreflightJob("w-1", target, "node", "", "")
+	old := buildPreflightJob("w-1", target, "node", pinnedChecksums{}, "")
 	old.Labels[groupUIDLabel] = "old-group"
 	old.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
 	c := newAdapterTestClient(nodeAt("w-1", "v1.30.14"), old, kubeadmConfig())

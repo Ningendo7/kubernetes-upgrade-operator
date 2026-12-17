@@ -18,7 +18,7 @@ kubectl -n kubernetes-upgrade-operator-executor get jobs -l upgrade.k8s-upgrade-
 kubectl -n kubernetes-upgrade-operator-executor logs job/<job>
 ```
 
-A finished Job is deleted 10 minutes after it ends, and at once when its upgrade is deleted, so read its log first. The reason it failed is also in the node's `status.nodeProgress[].error`.
+A failed upgrade, preflight or etcd snapshot Job is kept, with its pod and log, until its upgrade is deleted, so read its log before deleting the upgrade to retry. One that succeeded is deleted 10 minutes after it ends. The reason a Job failed is also in the node's `status.nodeProgress[].error`, as one line.
 
 Before deleting anything, save the upgrade:
 

@@ -203,10 +203,10 @@ func (a *Adapter) Precheck(ctx context.Context, uc provider.UpgradeContext) (boo
 // verdict, so asking again gives the same answer without rerunning
 // anything. That matters because the caller waits for every group, and a
 // group that cleared its Jobs on reaching its own verdict would start over
-// on the next pass while another group was still running. Their TTL
-// removes them, as does Abandon; a failed one stays readable until then. A
-// later upgrade replaces them, since a Job made for another group says
-// nothing about this one.
+// on the next pass while another group was still running. A passed one's
+// TTL removes it, as does Abandon; a failed one is kept until Abandon (see
+// keepFailedJob). A later upgrade replaces them, since a Job made for
+// another group says nothing about this one.
 func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bool, string, error) {
 	if uc.Group == nil {
 		return true, "", nil
@@ -267,7 +267,7 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			if isControlPlane {
 				nodeConfig = clusterConfig
 			}
-			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums.kubeadm, nodeConfig)
+			newJob := buildPreflightJob(node.Name, uc.TargetVersion, mode, sums, nodeConfig)
 			if owner != "" {
 				newJob.Labels[groupUIDLabel] = owner
 			}
@@ -278,6 +278,9 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			continue
 		case getErr != nil:
 			return false, "", fmt.Errorf("getting preflight job for node %q: %w", node.Name, getErr)
+		}
+		if err := checkJobNode(&job, node.Name); err != nil {
+			return true, err.Error(), nil //nolint:nilerr // a refusal is the verdict, not a retryable error
 		}
 
 		// A preflight Job changes nothing but the images on its node, so one
@@ -308,6 +311,7 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 		if jobConditionState(job) == jobComplete {
 			continue
 		}
+		keepFailedJob(ctx, uc, job)
 		detail := jobFailureDetail(ctx, uc.Client, job)
 		if detail == "" {
 			detail = fmt.Sprintf("preflight job %s failed", job.Name)
@@ -436,6 +440,9 @@ func createOrClaimJob(ctx context.Context, uc provider.UpgradeContext, job *batc
 	var existing batchv1.Job
 	if err := uc.Reader().Get(ctx, client.ObjectKeyFromObject(job), &existing); err != nil {
 		return fmt.Errorf("reading existing job %s: %w", job.Name, err)
+	}
+	if err := checkJobNode(&existing, jobNode(job)); err != nil {
+		return err
 	}
 	owner := job.Labels[groupUIDLabel]
 	if owner == "" || existing.Labels[groupUIDLabel] == owner {
@@ -630,6 +637,10 @@ func (a *Adapter) PollBatch(
 			}
 			return nil, fmt.Errorf("getting upgrade job for node %q: %w", node.Name, err)
 		}
+		if err := checkJobNode(&job, node.Name); err != nil {
+			results = append(results, provider.NodeResult{NodeName: node.Name, Phase: provider.NodePhaseFailed, Error: err})
+			continue
+		}
 		// BeginBatch always leaves this group owning the Job, so a Job
 		// owned by another group means something replaced it since.
 		// Unlabelled Jobs predate ownership labels and are accepted.
@@ -659,6 +670,9 @@ func (a *Adapter) PollBatch(
 			}
 		}
 		if result.Phase == provider.NodePhaseFailed {
+			if jobConditionState(&job) == jobFailed {
+				keepFailedJob(ctx, uc, &job)
+			}
 			if detail := jobFailureDetail(ctx, uc.Client, &job); detail != "" {
 				result.Error = fmt.Errorf("%w: %s", result.Error, detail)
 			}
@@ -907,6 +921,23 @@ func jobFailureDetail(ctx context.Context, c client.Client, job *batchv1.Job) st
 		return waiting
 	}
 	return explainingLine(latest.Message)
+}
+
+// keepFailedJob takes the TTL off a failed Job, so it and its pod's log
+// stay until the upgrade is deleted, which removes them (see Abandon). The
+// status keeps only one line of why it failed, and a failure found 10
+// minutes after the fact would otherwise have nothing more to read. Jobs
+// that succeed keep their TTL. A failed patch only costs the Job's
+// longer life, so it is logged, not returned.
+func keepFailedJob(ctx context.Context, uc provider.UpgradeContext, job *batchv1.Job) {
+	if job.Spec.TTLSecondsAfterFinished == nil {
+		return
+	}
+	patch := client.MergeFrom(job.DeepCopy())
+	job.Spec.TTLSecondsAfterFinished = nil
+	if err := uc.Client.Patch(ctx, job, patch); err != nil && !apierrors.IsNotFound(err) {
+		uc.Log.Error(err, "Failed to keep failed executor Job", "job", job.Name)
+	}
 }
 
 // explainingLine picks the line of a failed Job's output that says why it

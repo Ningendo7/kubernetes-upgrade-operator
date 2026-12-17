@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"maps"
 	"net/http"
@@ -47,9 +46,7 @@ import (
 // etcdctlCheckJobName deterministically names the per-node etcdctl health
 // check Job, the same way jobNameFor does for upgrade Jobs.
 func etcdctlCheckJobName(nodeName string) string {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte("etcdctl-health@" + nodeName))
-	return fmt.Sprintf("kuo-etcdctl-%x", h.Sum32())
+	return executorJobName("kuo-etcdctl-", "etcdctl-health@"+nodeName)
 }
 
 // The etcd client files the check reads, mounted one by one so the
@@ -237,18 +234,24 @@ func usesExternalEtcd(config string) (external bool, refusal string) {
 }
 
 // etcdPodsByNode maps each node to the kubeadm etcd static pod running on
-// it.
+// it. Only mirror pods count, with both labels kubeadm sets: the image,
+// cert paths and data path of the pod found are used on the node, so an
+// ordinary pod that shares the component label, such as a backup or
+// defrag tool, must not be taken for etcd.
 func etcdPodsByNode(ctx context.Context, c client.Client) (map[string]*corev1.Pod, error) {
 	var pods corev1.PodList
 	if err := c.List(ctx, &pods,
-		client.InNamespace("kube-system"),
-		client.MatchingLabels{"component": "etcd"},
+		client.InNamespace(metav1.NamespaceSystem),
+		client.MatchingLabels{"component": "etcd", "tier": "control-plane"},
 	); err != nil {
 		return nil, fmt.Errorf("listing etcd pods: %w", err)
 	}
 	byNode := make(map[string]*corev1.Pod, len(pods.Items))
 	for i := range pods.Items {
 		pod := &pods.Items[i]
+		if _, isMirror := pod.Annotations[corev1.MirrorPodAnnotationKey]; !isMirror {
+			continue
+		}
 		if pod.Spec.NodeName != "" && len(pod.Spec.Containers) > 0 && pod.DeletionTimestamp == nil {
 			byNode[pod.Spec.NodeName] = pod
 		}
@@ -335,6 +338,9 @@ func CheckEtcdQuorumViaEtcdctl(
 				node.Name,
 				getErr,
 			)
+		}
+		if err := checkJobNode(&job, node.Name); err != nil {
+			return false, k8sutil.EtcdQuorumStatus{}, err
 		}
 
 		if jobConditionState(&job) == jobRunning {

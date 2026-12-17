@@ -21,7 +21,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"path"
 	"regexp"
 	"strconv"
@@ -102,9 +101,7 @@ func etcdSnapshotFileName(name, targetVersion string) string {
 // etcdSnapshotJobName names a node's snapshot Job for one file, the same
 // way jobNameFor does for upgrade Jobs.
 func etcdSnapshotJobName(nodeName, file string) string {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte("etcd-snapshot@" + nodeName + "@" + file))
-	return fmt.Sprintf("kuo-etcd-snapshot-%x", h.Sum32())
+	return executorJobName("kuo-etcd-snapshot-", "etcd-snapshot@"+nodeName+"@"+file)
 }
 
 // etcdDataDir is the host directory holding a kubeadm etcd pod's data,
@@ -238,8 +235,9 @@ func buildEtcdSnapshotJob(nodeName, file, upgradePrefix string, etcdPod *corev1.
 // A group whose nodes run no etcd pod uses an external etcd, which the
 // operator does not upgrade, so there is nothing to save.
 //
-// The Jobs are left in place once all have finished, until their TTL, so
-// asking again gives the same result without saving again.
+// The Jobs are left in place once all have finished, so asking again gives
+// the same result without saving again: one that succeeded until its TTL,
+// one that failed until the upgrade is deleted (see keepFailedJob).
 func (a *Adapter) SnapshotEtcd(ctx context.Context, uc provider.UpgradeContext, name string) (
 	bool, []upgradev1alpha1.EtcdSnapshot, string, error) {
 	if uc.Group == nil || uc.Group.Spec.Role != upgradev1alpha1.RoleControlPlane {
@@ -279,6 +277,9 @@ func (a *Adapter) SnapshotEtcd(ctx context.Context, uc provider.UpgradeContext, 
 		case getErr != nil:
 			return false, nil, "", fmt.Errorf("getting etcd snapshot job for node %q: %w", nodeName, getErr)
 		}
+		if err := checkJobNode(&job, nodeName); err != nil {
+			return true, nil, err.Error(), nil //nolint:nilerr // a failed snapshot is the verdict, not a retryable error
+		}
 		if jobConditionState(&job) == jobRunning {
 			pending++
 			continue
@@ -300,6 +301,7 @@ func (a *Adapter) SnapshotEtcd(ctx context.Context, uc provider.UpgradeContext, 
 		node := jobNode(job)
 		if jobConditionState(job) != jobComplete {
 			obs.ExecutorJobTotal.WithLabelValues("Kubeadm", "etcd_snapshot", "failed").Inc()
+			keepFailedJob(ctx, uc, job)
 			detail := jobFailureDetail(ctx, uc.Client, job)
 			if detail == "" {
 				detail = fmt.Sprintf("etcd snapshot job %s failed", job.Name)

@@ -17,6 +17,8 @@ limitations under the License.
 package kubeadm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"path"
@@ -273,9 +275,28 @@ func jobNameFor(nodeName, targetVersion string, stage upgradev1alpha1.UpgradeSta
 	if stage != "" {
 		key += "#" + string(stage)
 	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return fmt.Sprintf("kuo-upgrade-%x", h.Sum32())
+	return executorJobName("kuo-upgrade-", key)
+}
+
+// executorJobName names an executor Job: prefix, then the first 64 bits of
+// the SHA-256 of key, which says what the Job does and on which node. The
+// name is derived, not generated, so that the next pass finds the Job from
+// the node and step alone. A Job found by name is still checked against
+// the node it runs on (see checkJobNode).
+func executorJobName(prefix, key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return prefix + hex.EncodeToString(sum[:8])
+}
+
+// checkJobNode returns an error unless job, found by the name derived for
+// node, runs on node. Two keys giving one name is not expected, but a Job
+// of another node must never stand for this one: its result would be
+// taken as this node's.
+func checkJobNode(job *batchv1.Job, node string) error {
+	if got := jobNode(job); got != node {
+		return fmt.Errorf("job %s, found for node %q, runs on node %q", job.Name, node, got)
+	}
+	return nil
 }
 
 // upgradeSteps selects what an executor Job does on its node.
@@ -398,9 +419,7 @@ const (
 // preflightJobName names the preflight Job for a node and target, the same
 // way jobNameFor does for upgrade Jobs.
 func preflightJobName(nodeName, targetVersion string) string {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte("preflight@" + nodeName + "@" + targetVersion))
-	return fmt.Sprintf("kuo-preflight-%x", h.Sum32())
+	return executorJobName("kuo-preflight-", "preflight@"+nodeName+"@"+targetVersion)
 }
 
 // buildPreflightJob constructs the Job that runs the target kubeadm's
@@ -410,8 +429,9 @@ func preflightJobName(nodeName, targetVersion string) string {
 // still fail the upgrade. mode is the kubeadm command the upgrade will run
 // on the node, "apply" or "node". clusterConfig, the cluster's
 // ClusterConfiguration, is given for a control-plane node only, and has the
-// Job pull the target control-plane images; it changes nothing else.
-func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA, clusterConfig string) *batchv1.Job {
+// Job pull the target control-plane images; it changes nothing else. sums
+// are the checksums the upgrade will check what it fetches against.
+func buildPreflightJob(nodeName, targetVersion, mode string, sums pinnedChecksums, clusterConfig string) *batchv1.Job {
 	var pullEnv []corev1.EnvVar
 	if clusterConfig != "" {
 		pullEnv = []corev1.EnvVar{
@@ -434,7 +454,8 @@ func buildPreflightJob(nodeName, targetVersion, mode, kubeadmSHA, clusterConfig 
 		env: append([]corev1.EnvVar{
 			{Name: "TARGET_VERSION", Value: targetVersion},
 			{Name: "PREFLIGHT_MODE", Value: mode},
-			{Name: "KUBEADM_SHA256", Value: kubeadmSHA},
+			{Name: "KUBEADM_SHA256", Value: sums.kubeadm},
+			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
 		}, append(kubeadmSettingsEnv(), pullEnv...)...),
 	})
@@ -596,8 +617,6 @@ func newExecutorJob(spec executorJobSpec) *batchv1.Job {
 	return job
 }
 
-// sanitizeLabelValue guards against a version string exceeding the
-// 63-character Kubernetes label-value limit.
 // jobNode returns the node an executor Job runs on. Its node label holds
 // only a shortened form of a long node name (see sanitizeLabelValue), so
 // the pod template's nodeName is the one place with the full name.
