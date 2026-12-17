@@ -6,12 +6,12 @@ metadata:
     app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "leader-election-rolebinding" "context" $) }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "leases-rolebinding" "context" $) }}
+  namespace: {{ index .Values.rbac.roleNamespaces "leases-rolebinding" | default "kube-system" }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "leader-election-role" "context" $) }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "leases-role" "context" $) }}
 subjects:
 - kind: ServiceAccount
   name: {{ include "kubernetes-upgrade-operator.serviceAccountName" . }}

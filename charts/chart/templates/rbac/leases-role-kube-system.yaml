@@ -6,37 +6,23 @@ metadata:
     app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
     helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
     app.kubernetes.io/instance: {{ .Release.Name }}
-  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "leader-election-role" "context" $) }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "leases-role" "context" $) }}
+  namespace: {{ index .Values.rbac.roleNamespaces "leases-role" | default "kube-system" }}
 rules:
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
 - apiGroups:
   - coordination.k8s.io
   resources:
   - leases
   verbs:
-  - get
-  - list
-  - watch
   - create
-  - update
-  - patch
-  - delete
 - apiGroups:
-  - ""
+  - coordination.k8s.io
+  resourceNames:
+  - e6f48364.k8s-upgrade-operator
+  - kubernetes-upgrade-operator-active-upgrade
   resources:
-  - events
+  - leases
   verbs:
-  - create
-  - patch
+  - get
+  - update
+  - delete

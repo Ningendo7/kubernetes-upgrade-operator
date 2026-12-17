@@ -226,11 +226,11 @@ func (r *NodeGroupUpgradeReconciler) whyHalt(ctx context.Context, ng *upgradev1a
 		}
 	}
 
-	if r.OperatorNamespace == "" {
+	if r.LeaseNamespace == "" {
 		return "", "", nil
 	}
 	var lease coordinationv1.Lease
-	err = r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
+	err = r.Get(ctx, client.ObjectKey{Namespace: r.LeaseNamespace, Name: UpgradeLeaseName}, &lease)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return "", "", fmt.Errorf("reading the upgrade lease: %w", err)
 	}

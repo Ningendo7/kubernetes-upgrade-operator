@@ -46,13 +46,13 @@ func newLeaseTestReconciler(objs ...client.Object) *KubernetesUpgradeReconciler 
 	scheme := runtime.NewScheme()
 	_ = coordinationv1.AddToScheme(scheme)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
-	return &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns"}
+	return &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns"}
 }
 
 func getLease(t *testing.T, r *KubernetesUpgradeReconciler) coordinationv1.Lease {
 	t.Helper()
 	var lease coordinationv1.Lease
-	key := client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}
+	key := client.ObjectKey{Namespace: "operator-ns", Name: UpgradeLeaseName}
 	if err := r.Get(context.Background(), key, &lease); err != nil {
 		t.Fatalf("getting lease: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestAcquireLease_StaleLeaseIsReclaimed(t *testing.T) {
 	staleTime := metav1.NewMicroTime(time.Now().Add(-2 * leaseDuration))
 	holder := "ns/upgrade-a"
 	existing := &coordinationv1.Lease{
-		Name: upgradeLeaseName, Namespace: "operator-ns",
+		Name: UpgradeLeaseName, Namespace: "operator-ns",
 		Spec: coordinationv1.LeaseSpec{
 			HolderIdentity: &holder,
 			RenewTime:      &staleTime,
@@ -152,7 +152,7 @@ func TestAcquireLease_ClockStepDoesNotStealAnActiveLease(t *testing.T) {
 	renewed := metav1.NewMicroTime(time.Now().Add(-20 * time.Minute))
 	holder := "ns/upgrade-a"
 	r := newLeaseTestReconciler(&coordinationv1.Lease{
-		Name: upgradeLeaseName, Namespace: "operator-ns",
+		Name: UpgradeLeaseName, Namespace: "operator-ns",
 		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &renewed},
 	})
 	ctx := context.Background()
@@ -209,7 +209,7 @@ func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 		t.Fatalf("releaseLease (owner): %v", err)
 	}
 	var deleted coordinationv1.Lease
-	key := client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}
+	key := client.ObjectKey{Namespace: "operator-ns", Name: UpgradeLeaseName}
 	if err := r.Get(ctx, key, &deleted); err == nil {
 		t.Errorf("expected lease to be deleted after the actual owner released it")
 	}
@@ -243,7 +243,7 @@ func TestFailedUpgrade_KeepsTheLeaseWhileABatchIsUnderWay(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku, child).
 		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}, &upgradev1alpha1.NodeGroupUpgrade{}).
 		Build()
-	r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns"}
+	r := &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns"}
 	ctx := context.Background()
 	if acquired, err := r.acquireLease(ctx, ku.Name); err != nil || !acquired {
 		t.Fatalf("acquire: acquired=%v err=%v", acquired, err)
@@ -273,7 +273,7 @@ func TestFailedUpgrade_KeepsTheLeaseWhileABatchIsUnderWay(t *testing.T) {
 	}
 	reconcile()
 	var lease coordinationv1.Lease
-	if err := r.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}, &lease); err == nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: UpgradeLeaseName}, &lease); err == nil {
 		t.Errorf("lease still held by %q after the last batch finished", ptr.Deref(lease.Spec.HolderIdentity, ""))
 	}
 	if n := testutil.CollectAndCount(obs.EtcdQuorumHealthy); n != 0 {
@@ -1058,7 +1058,7 @@ func TestReconcile_QueuedUpgradeShowsWhatItWaitsFor(t *testing.T) {
 	holder := "active"
 	now := metav1.NowMicro()
 	lease := &coordinationv1.Lease{
-		Name: upgradeLeaseName, Namespace: "operator-ns",
+		Name: UpgradeLeaseName, Namespace: "operator-ns",
 		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &now},
 	}
 	queued := &upgradev1alpha1.KubernetesUpgrade{
@@ -1071,7 +1071,7 @@ func TestReconcile_QueuedUpgradeShowsWhatItWaitsFor(t *testing.T) {
 		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
 		Build()
 	recorder := events.NewFakeRecorder(10)
-	r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns", Recorder: recorder}
+	r := &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns", Recorder: recorder}
 	ctx := context.Background()
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(queued)}
 	get := func() upgradev1alpha1.KubernetesUpgrade {
@@ -1150,7 +1150,7 @@ func TestReconcile_QueuedUpgradeWaitsForAStoppedOne(t *testing.T) {
 				WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).
 				Build()
 			recorder := events.NewFakeRecorder(10)
-			r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns", Recorder: recorder}
+			r := &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns", Recorder: recorder}
 			ctx := context.Background()
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(queued)}
 			get := func() upgradev1alpha1.KubernetesUpgrade {
@@ -1175,7 +1175,7 @@ func TestReconcile_QueuedUpgradeWaitsForAStoppedOne(t *testing.T) {
 					ku.Status.Phase, ku.Status.Conditions, ku.Status.Message, tc.want)
 			}
 			var lease coordinationv1.Lease
-			if err := c.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}, &lease); err == nil {
+			if err := c.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: UpgradeLeaseName}, &lease); err == nil {
 				t.Errorf("queued upgrade took the lease (holder %v) while %s", lease.Spec.HolderIdentity, tc.want)
 			}
 			if got := drainEvents(recorder); len(got) != 1 || !strings.Contains(got[0], tc.want) {

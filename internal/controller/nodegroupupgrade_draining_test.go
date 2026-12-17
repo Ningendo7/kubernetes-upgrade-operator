@@ -488,10 +488,10 @@ func TestFailedUpgrade_HaltsItsOtherGroups(t *testing.T) {
 func TestGroup_StartsNoBatchWithoutItsUpgradesLease(t *testing.T) {
 	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
 	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, readyNode("w1", "v1.30.14"))
-	r.OperatorNamespace = "operator-ns"
+	r.LeaseNamespace = "operator-ns"
 	ctx := context.Background()
 	lease := &coordinationv1.Lease{
-		Name: upgradeLeaseName, Namespace: r.OperatorNamespace,
+		Name: UpgradeLeaseName, Namespace: r.LeaseNamespace,
 		Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("another-upgrade")},
 	}
 	if err := r.Create(ctx, lease); err != nil {

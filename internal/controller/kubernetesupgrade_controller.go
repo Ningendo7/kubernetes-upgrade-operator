@@ -44,9 +44,11 @@ type KubernetesUpgradeReconciler struct {
 	// used to compute status.startingVersion and status.stepPlan.
 	DiscoveryClient discovery.DiscoveryInterface
 
-	// OperatorNamespace is where the mutual-exclusion Lease lives, which
-	// lets only one upgrade run at a time across the cluster.
-	OperatorNamespace string
+	// LeaseNamespace is where the mutual-exclusion Lease lives, which
+	// lets only one upgrade run at a time across the cluster. It is the
+	// same for every install of the operator on a cluster, not each
+	// install's own namespace.
+	LeaseNamespace string
 
 	// Adapters runs each group's provider preflight during Prechecks (see
 	// provider.Preflighter). Nil skips preflight.
@@ -138,11 +140,12 @@ const (
 // +kubebuilder:rbac:urls=/healthz/etcd,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// The Lease that lets one upgrade run at a time is in the operator's own
-// namespace, so it needs no rule here: the leader-election Role in
-// config/rbac already grants Leases there. A ClusterRole rule would also
-// let the operator rewrite every other Lease, such as the nodes' heartbeats
-// and the leader election of kube-controller-manager and kube-scheduler.
+// The Lease that lets one upgrade run at a time needs no rule here: the
+// Role in config/executor/leases_role.yaml lets the operator create Leases
+// in kube-system and change only its own two there. A ClusterRole rule
+// would also let it rewrite every other Lease, such as the nodes'
+// heartbeats and the leader election of kube-controller-manager and
+// kube-scheduler.
 
 // Reconcile drives a KubernetesUpgrade through its state machine:
 // Pending -> Discovering -> Prechecks -> ControlPlaneUpgrade ->

@@ -33,12 +33,16 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/client-go/discovery"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	coordinationv1client "k8s.io/client-go/kubernetes/typed/coordination/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -58,7 +62,17 @@ var (
 	setupLog = ctrl.Log.WithName("setup")
 )
 
-const defaultOperatorNamespace = "kubernetes-upgrade-operator-system"
+// leaderElectionID names the Lease the manager's replicas elect a leader
+// with.
+const leaderElectionID = "e6f48364.k8s-upgrade-operator"
+
+// defaultLeaseNamespace holds both of the operator's Leases: the one its
+// replicas elect a leader with, and the one that lets one upgrade run at a
+// time. The operator's objects are cluster-scoped, so every install on a
+// cluster acts on the same ones. With the Leases in one fixed namespace
+// rather than in each install's own, a second install waits as a standby
+// instead of acting alongside the first.
+const defaultLeaseNamespace = "kube-system"
 
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
@@ -114,6 +128,10 @@ func main() {
 			"reach another; over the shared HTTP/2 connection every retry returns to the same API server.")
 	flag.DurationVar(&leaderElectionRequestTimeout, "leader-elect-request-timeout", 3*time.Second,
 		"Timeout of each lease request when --leader-elect-http1 is set.")
+	var leaseNamespace string
+	flag.StringVar(&leaseNamespace, "lease-namespace", defaultLeaseNamespace,
+		"Namespace of the leader-election Lease and of the Lease that lets one upgrade run at a time. "+
+			"Every install of the operator on a cluster must use the same one, so that only one of them acts.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -174,16 +192,26 @@ func main() {
 	}
 
 	restConfig := ctrl.GetConfigOrDie()
-	var leaderElectionConfig *rest.Config
+	leaderElectionConfig := restConfig
 	if leaderElectionHTTP1 {
 		leaderElectionConfig = rest.CopyConfig(restConfig)
 		leaderElectionConfig.NextProtos = []string{"http/1.1"}
-		// controller-runtime overwrites Timeout with half the renew
-		// deadline, so a hung request would still use up half the window.
-		// The transport enforces the shorter limit instead.
+		// The lock's client sets Timeout to half the renew deadline, so a
+		// hung request would still use up half the window. The transport
+		// enforces the shorter limit instead.
 		leaderElectionConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 			return requestTimeout{next: rt, timeout: leaderElectionRequestTimeout, log: ctrl.Log.WithName("leader-election")}
 		})
+	}
+	var leaderLock resourcelock.Interface
+	if enableLeaderElection {
+		var err error
+		leaderLock, err = leaderElectionLock(leaderElectionConfig, leaseNamespace, os.Getenv("POD_NAMESPACE"),
+			renewDeadline, ctrl.Log.WithName("leader-election"))
+		if err != nil {
+			setupLog.Error(err, "Failed to set up leader election")
+			os.Exit(1)
+		}
 	}
 
 	// Before the manager: its cache holds Jobs only in this namespace.
@@ -192,18 +220,17 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
-		Scheme:                 scheme,
-		Cache:                  controller.CacheOptions(kubeadm.ExecutorNamespace),
-		Client:                 controller.ClientOptions(),
-		Metrics:                metricsServerOptions,
-		HealthProbeBindAddress: probeAddr,
-		PprofBindAddress:       pprofAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "e6f48364.k8s-upgrade-operator",
-		LeaderElectionConfig:   leaderElectionConfig,
-		LeaseDuration:          &leaseDuration,
-		RenewDeadline:          &renewDeadline,
-		RetryPeriod:            &retryPeriod,
+		Scheme:                              scheme,
+		Cache:                               controller.CacheOptions(kubeadm.ExecutorNamespace),
+		Client:                              controller.ClientOptions(),
+		Metrics:                             metricsServerOptions,
+		HealthProbeBindAddress:              probeAddr,
+		PprofBindAddress:                    pprofAddr,
+		LeaderElection:                      enableLeaderElection,
+		LeaderElectionResourceLockInterface: leaderLock,
+		LeaseDuration:                       &leaseDuration,
+		RenewDeadline:                       &renewDeadline,
+		RetryPeriod:                         &retryPeriod,
 		// A leader that is stopped, as when a drain the upgrade itself started
 		// evicts it or a rollout replaces it, gives up its lease, so a standby
 		// takes over within a retry period instead of waiting out the lease.
@@ -237,10 +264,6 @@ func main() {
 			apiServerWait, 2*time.Second)
 	}
 
-	operatorNamespace := os.Getenv("POD_NAMESPACE")
-	if operatorNamespace == "" {
-		operatorNamespace = defaultOperatorNamespace
-	}
 	if executorImage := os.Getenv("EXECUTOR_IMAGE"); executorImage != "" {
 		kubeadm.SetExecutorImage(executorImage)
 	}
@@ -289,27 +312,27 @@ func main() {
 	}
 
 	if err := (&controller.KubernetesUpgradeReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		DiscoveryClient:   discoveryClient,
-		OperatorNamespace: operatorNamespace,
-		Adapters:          provider.DefaultRegistry,
-		APIReader:         mgr.GetAPIReader(),
-		RestConfig:        mgr.GetConfig(),
-		Recorder:          mgr.GetEventRecorder("kubernetesupgrade-controller"),
-		PostcheckHold:     controller.DefaultPostcheckHold,
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		DiscoveryClient: discoveryClient,
+		LeaseNamespace:  leaseNamespace,
+		Adapters:        provider.DefaultRegistry,
+		APIReader:       mgr.GetAPIReader(),
+		RestConfig:      mgr.GetConfig(),
+		Recorder:        mgr.GetEventRecorder("kubernetesupgrade-controller"),
+		PostcheckHold:   controller.DefaultPostcheckHold,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "kubernetesupgrade")
 		os.Exit(1)
 	}
 	if err := (&controller.NodeGroupUpgradeReconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		OperatorNamespace: operatorNamespace,
-		Adapters:          provider.DefaultRegistry,
-		Recorder:          mgr.GetEventRecorder("nodegroupupgrade-controller"),
-		RestConfig:        mgr.GetConfig(),
-		APIReader:         mgr.GetAPIReader(),
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		LeaseNamespace: leaseNamespace,
+		Adapters:       provider.DefaultRegistry,
+		Recorder:       mgr.GetEventRecorder("nodegroupupgrade-controller"),
+		RestConfig:     mgr.GetConfig(),
+		APIReader:      mgr.GetAPIReader(),
 		// Set from the downward API in config/manager/manager.yaml; empty
 		// (no drain exemption) when running outside the cluster.
 		SelfPod: types.NamespacedName{Namespace: os.Getenv("POD_NAMESPACE"), Name: os.Getenv("POD_NAME")},
@@ -355,9 +378,6 @@ func setMemoryLimit(containerLimit, goMemLimit string) {
 	setupLog.Info("Set Go memory limit", "bytes", soft, "containerLimit", limit)
 }
 
-// requestTimeout bounds each request sent through next. Over HTTP/1.1 a
-// request cut off mid-flight also closes its connection, so the next
-// attempt dials again instead of waiting on the same API server.
 // apiServerWait bounds the wait for an API server at startup. It stays
 // inside the liveness probe's budget (config/manager/manager.yaml: 15s
 // initial delay plus three failures 20s apart), since no probe is served
@@ -384,6 +404,61 @@ func waitForAPIServer(ping func() error, timeout, interval time.Duration) {
 	setupLog.Info("API server still not answering; starting anyway", "error", err.Error())
 }
 
+// leaderElectionLock is the Lease the manager's replicas elect a leader
+// with, in namespace. Its holder is named by the install's namespace as
+// well as the pod, so with more than one install on a cluster the Lease
+// says which one leads. Becoming and ceasing to be the leader are logged
+// rather than recorded as events, which would need the right to create
+// events in the Lease's namespace.
+func leaderElectionLock(cfg *rest.Config, namespace, podNamespace string, renewDeadline time.Duration,
+	log logr.Logger) (resourcelock.Interface, error) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return nil, err
+	}
+	cfg = rest.AddUserAgent(rest.CopyConfig(cfg), "leader-election")
+	// As controller-runtime sets it: a hung request may take half the
+	// renew deadline, which leaves room for one retry.
+	cfg.Timeout = max(renewDeadline/2, time.Second)
+	client, err := coordinationv1client.NewForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return loggedLock{
+		LeaseLock: &resourcelock.LeaseLock{
+			LeaseMeta:  metav1.ObjectMeta{Namespace: namespace, Name: leaderElectionID},
+			Client:     client,
+			LockConfig: resourcelock.ResourceLockConfig{Identity: leaderIdentity(podNamespace, hostname)},
+		},
+		log: log,
+	}, nil
+}
+
+// leaderIdentity names a replica as controller-runtime does, by its
+// hostname (the pod's name) and a UUID unique to this run, after the
+// namespace it was installed in, when it has one.
+func leaderIdentity(podNamespace, hostname string) string {
+	id := hostname + "_" + string(uuid.NewUUID())
+	if podNamespace == "" {
+		return id
+	}
+	return podNamespace + "/" + id
+}
+
+// loggedLock logs the leadership changes a LeaseLock would record as
+// events.
+type loggedLock struct {
+	*resourcelock.LeaseLock
+	log logr.Logger
+}
+
+func (l loggedLock) RecordEvent(event string) {
+	l.log.Info("Leadership changed", "event", event, "identity", l.Identity(), "lease", l.Describe())
+}
+
+// requestTimeout bounds each request sent through next. Over HTTP/1.1 a
+// request cut off mid-flight also closes its connection, so the next
+// attempt dials again instead of waiting on the same API server.
 type requestTimeout struct {
 	next    http.RoundTripper
 	timeout time.Duration

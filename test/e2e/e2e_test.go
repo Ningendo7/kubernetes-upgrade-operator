@@ -214,6 +214,18 @@ var _ = Describe("Manager", Ordered, func() {
 				}
 			}
 			Eventually(verifyControllerUp).Should(Succeed())
+
+			By("checking the leader holds the lease in kube-system, under its install's namespace")
+			Eventually(func(g Gomega) {
+				holder, err := kubectl("-n", "kube-system", "get", "lease", "e6f48364.k8s-upgrade-operator",
+					"-o", "jsonpath={.spec.holderIdentity}")
+				g.Expect(err).NotTo(HaveOccurred())
+				pod, ok := strings.CutPrefix(holder, namespace+"/")
+				g.Expect(ok).To(BeTrue(), "holder %q does not name the namespace %s", holder, namespace)
+				pod, _, _ = strings.Cut(pod, "_")
+				_, err = kubectl("-n", namespace, "get", "pod", pod)
+				g.Expect(err).NotTo(HaveOccurred(), "holder %q is not a manager pod", holder)
+			}).Should(Succeed())
 		})
 
 		It("should ensure the metrics endpoint is serving metrics", func() {
@@ -601,6 +613,10 @@ spec: {targetVersion: %q}
 				g.Expect(upgradeField(g, queuedName, `{.status.conditions[?(@.type=="Waiting")].status}`)).
 					To(Equal("True"))
 			}, time.Minute, 2*time.Second).Should(Succeed())
+			holder, err := kubectl("-n", "kube-system", "get", "lease", "kubernetes-upgrade-operator-active-upgrade",
+				"-o", "jsonpath={.spec.holderIdentity}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(holder).To(Equal(upgradeName), "the upgrade lease in kube-system is not the running upgrade's")
 
 			// The replacement pod must have somewhere to run: during the
 			// control-plane upgrade the worker is still schedulable.

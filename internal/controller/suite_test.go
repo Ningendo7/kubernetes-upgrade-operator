@@ -119,21 +119,21 @@ var _ = BeforeSuite(func() {
 	}
 
 	Expect((&KubernetesUpgradeReconciler{
-		Client:            k8sManager.GetClient(),
-		Scheme:            k8sManager.GetScheme(),
-		DiscoveryClient:   discoveryClient,
-		OperatorNamespace: "default",
-		Recorder:          k8sManager.GetEventRecorder("test"),
-		Adapters:          testAdapters,
+		Client:          k8sManager.GetClient(),
+		Scheme:          k8sManager.GetScheme(),
+		DiscoveryClient: discoveryClient,
+		LeaseNamespace:  "kube-system",
+		Recorder:        k8sManager.GetEventRecorder("test"),
+		Adapters:        testAdapters,
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	Expect((&NodeGroupUpgradeReconciler{
-		Client:            k8sManager.GetClient(),
-		Scheme:            k8sManager.GetScheme(),
-		OperatorNamespace: "default",
-		Adapters:          testAdapters,
-		Recorder:          k8sManager.GetEventRecorder("test"),
-		RestConfig:        cfg,
+		Client:         k8sManager.GetClient(),
+		Scheme:         k8sManager.GetScheme(),
+		LeaseNamespace: "kube-system",
+		Adapters:       testAdapters,
+		Recorder:       k8sManager.GetEventRecorder("test"),
+		RestConfig:     cfg,
 	}).SetupWithManager(k8sManager)).To(Succeed())
 
 	go func() {

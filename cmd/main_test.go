@@ -23,7 +23,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,8 +33,12 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/yaml"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/internal/controller"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 )
 
@@ -187,5 +193,105 @@ func TestManagerRegistersOnlyProvidersItCanUpgrade(t *testing.T) {
 		if _, ok := provider.DefaultRegistry.Get(p); ok {
 			t.Errorf("%s is registered, but its adapter is a placeholder", p)
 		}
+	}
+}
+
+// TestLeaderElectionLock_SharedByEveryInstall: the replicas elect their
+// leader with a Lease at a fixed name in the lease namespace, not in the
+// install's own namespace, so a second install on the cluster contends for
+// the same Lease and waits as a standby. The holder names the install's
+// namespace, so the Lease says which install leads, and a change of leader
+// is logged, since no event is recorded for it.
+func TestLeaderElectionLock_SharedByEveryInstall(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged []string
+	log := funcr.New(func(prefix, args string) { logged = append(logged, args) }, funcr.Options{})
+
+	for _, tc := range []struct{ podNamespace, wantPrefix string }{
+		{"ops-a", "ops-a/" + hostname + "_"},
+		{"", hostname + "_"},
+	} {
+		lock, err := leaderElectionLock(&rest.Config{Host: "https://127.0.0.1:6443"}, "kube-system",
+			tc.podNamespace, 10*time.Second, log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, ok := lock.(loggedLock)
+		if !ok {
+			t.Fatalf("lock is a %T, want loggedLock", lock)
+		}
+		if lease.LeaseMeta.Namespace != "kube-system" || lease.LeaseMeta.Name != leaderElectionID {
+			t.Errorf("lock is on Lease %s/%s, want kube-system/%s",
+				lease.LeaseMeta.Namespace, lease.LeaseMeta.Name, leaderElectionID)
+		}
+		id := lock.Identity()
+		if !strings.HasPrefix(id, tc.wantPrefix) || len(id) == len(tc.wantPrefix) {
+			t.Errorf("holder identity %q, want %q and a UUID", id, tc.wantPrefix)
+		}
+		if tc.podNamespace == "" && strings.Contains(id, "/") {
+			t.Errorf("holder identity %q names a namespace, with none given", id)
+		}
+	}
+
+	logged = nil
+	lock, err := leaderElectionLock(&rest.Config{Host: "https://127.0.0.1:6443"}, "kube-system", "ops-a",
+		10*time.Second, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.RecordEvent("became leader")
+	if len(logged) != 1 || !strings.Contains(logged[0], `"became leader"`) ||
+		!strings.Contains(logged[0], lock.Identity()) {
+		t.Errorf("logged %q, want one line saying %s became leader", logged, lock.Identity())
+	}
+}
+
+// TestLeasesRole_GrantsOnlyTheOperatorsLeases: the Role installed in the
+// lease namespace lets the manager renew and release its two Leases, by
+// their names in the code, and no other Lease there, such as the leader
+// election of kube-controller-manager and kube-scheduler.
+func TestLeasesRole_GrantsOnlyTheOperatorsLeases(t *testing.T) {
+	raw, err := os.ReadFile("../config/executor/leases_role.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var role *rbacv1.Role
+	for doc := range strings.SplitSeq(string(raw), "\n---\n") {
+		var r rbacv1.Role
+		if err := yaml.Unmarshal([]byte(doc), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Kind == "Role" {
+			role = &r
+		}
+	}
+	if role == nil {
+		t.Fatal("no Role in config/executor/leases_role.yaml")
+	}
+	if role.Namespace != defaultLeaseNamespace {
+		t.Errorf("Role is in %s, but the manager takes its Leases from %s", role.Namespace, defaultLeaseNamespace)
+	}
+	type grant struct{ verbs, names string }
+	var got []grant
+	for _, rule := range role.Rules {
+		if !slices.Equal(rule.APIGroups, []string{"coordination.k8s.io"}) ||
+			!slices.Equal(rule.Resources, []string{"leases"}) {
+			t.Errorf("rule %+v grants something other than Leases", rule)
+			continue
+		}
+		names := slices.Clone(rule.ResourceNames)
+		slices.Sort(names)
+		got = append(got, grant{strings.Join(rule.Verbs, ","), strings.Join(names, ",")})
+	}
+	want := []grant{
+		{"create", ""},
+		{"get,update,delete", strings.Join(slices.Sorted(slices.Values(
+			[]string{leaderElectionID, controller.UpgradeLeaseName})), ",")},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("Role grants %+v, want %+v", got, want)
 	}
 }

@@ -81,10 +81,10 @@ type NodeGroupUpgradeReconciler struct {
 	// adapters read through Client.
 	APIReader client.Reader
 
-	// OperatorNamespace holds the upgrade lease, which a group's upgrade
+	// LeaseNamespace holds the upgrade lease, which a group's upgrade
 	// must hold for the group to start a batch. Empty skips that check,
 	// for tests that run a group on its own.
-	OperatorNamespace string
+	LeaseNamespace string
 
 	// SelfPod identifies the operator's own pod (from the downward API),
 	// which draining always leaves in place - see k8sutil.DrainOptions.

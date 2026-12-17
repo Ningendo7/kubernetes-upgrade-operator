@@ -40,7 +40,8 @@ import (
 )
 
 const (
-	upgradeLeaseName = "kubernetes-upgrade-operator-active-upgrade"
+	// UpgradeLeaseName names the Lease that lets one upgrade run at a time.
+	UpgradeLeaseName = "kubernetes-upgrade-operator-active-upgrade"
 	leaseDuration    = 5 * time.Minute
 )
 
@@ -450,7 +451,7 @@ func nextPhaseAfterPrechecks(groups []upgradev1alpha1.DiscoveredGroupStatus) upg
 }
 
 // acquireLease implements mutual exclusion via a coordination.k8s.io Lease
-// in the operator's own namespace, held by the KubernetesUpgrade's name,
+// in LeaseNamespace, held by the KubernetesUpgrade's name,
 // enforcing only one active KubernetesUpgrade cluster-wide at a time. A
 // lease not renewed within leaseDuration is treated as abandoned (e.g. its
 // holder crashed) and can be reclaimed by another KubernetesUpgrade.
@@ -458,11 +459,11 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 	now := metav1.NewMicroTime(r.now())
 
 	var lease coordinationv1.Lease
-	err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
+	err := r.Get(ctx, client.ObjectKey{Namespace: r.LeaseNamespace, Name: UpgradeLeaseName}, &lease)
 	if apierrors.IsNotFound(err) {
 		lease = coordinationv1.Lease{
-			Name:      upgradeLeaseName,
-			Namespace: r.OperatorNamespace,
+			Name:      UpgradeLeaseName,
+			Namespace: r.LeaseNamespace,
 			Spec: coordinationv1.LeaseSpec{
 				HolderIdentity: &holderID,
 				RenewTime:      &now,
@@ -546,7 +547,7 @@ func (r *KubernetesUpgradeReconciler) holdLeaseForBatchesUnderWay(ctx context.Co
 // when that cannot be read; it only feeds a status message.
 func (r *KubernetesUpgradeReconciler) leaseHolder(ctx context.Context) string {
 	var lease coordinationv1.Lease
-	if err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: r.LeaseNamespace, Name: UpgradeLeaseName}, &lease); err != nil {
 		return ""
 	}
 	return ptr.Deref(lease.Spec.HolderIdentity, "")
@@ -558,7 +559,7 @@ func (r *KubernetesUpgradeReconciler) leaseHolder(ctx context.Context) string {
 // lease rather than stay exported, and alerted on, with nothing checking.
 func (r *KubernetesUpgradeReconciler) releaseLease(ctx context.Context, holderID string) error {
 	var lease coordinationv1.Lease
-	err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
+	err := r.Get(ctx, client.ObjectKey{Namespace: r.LeaseNamespace, Name: UpgradeLeaseName}, &lease)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}

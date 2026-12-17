@@ -1,0 +1,46 @@
+# Lets the operator hold its two Leases in kube-system: the one its
+# replicas elect a leader with, and the one that lets one upgrade run at a
+# time. They are in one fixed namespace, not the operator's own, because
+# the operator's objects are cluster-scoped: every install on a cluster acts
+# on the same ones, so every install must take the same Leases, and a
+# second install waits as a standby instead of acting alongside the first.
+# The manager's --lease-namespace flag names the namespace; this Role must
+# be in the same one.
+#
+# Creating cannot be limited to a name, so the operator may create any
+# Lease in kube-system, but it may read, renew and delete only its own two.
+# The names are cmd/main.go's leaderElectionID and
+# internal/controller's UpgradeLeaseName.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubernetes-upgrade-operator-leases-role
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubernetes-upgrade-operator
+    app.kubernetes.io/managed-by: kustomize
+rules:
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["create"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  resourceNames: ["e6f48364.k8s-upgrade-operator", "kubernetes-upgrade-operator-active-upgrade"]
+  verbs: ["get", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubernetes-upgrade-operator-leases-rolebinding
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubernetes-upgrade-operator
+    app.kubernetes.io/managed-by: kustomize
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubernetes-upgrade-operator-leases-role
+subjects:
+- kind: ServiceAccount
+  name: kubernetes-upgrade-operator-controller-manager
+  namespace: kubernetes-upgrade-operator-system

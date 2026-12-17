@@ -83,6 +83,12 @@ jobs:
           refused --set rbac.namespaced=true
           refused --set 'rbac.roleNamespaces.executor-jobs-role=default'
           refused --set 'rbac.roleNamespaces.kubeadm-config-reader-role=default'
+          refused --set 'rbac.roleNamespaces.leases-role=default'
+          refused --set 'manager.args={--leader-elect,--lease-namespace=ops}'
+          refused --set 'manager.args={--leader-elect,--lease-namespace,ops}' \
+            --set rbac.roleNamespaces.leases-role=ops --set rbac.roleNamespaces.leases-rolebinding=ops
+          helm template t ./charts/chart --set 'manager.args={--leader-elect,--lease-namespace=ops}' \
+            --set rbac.roleNamespaces.leases-role=ops --set rbac.roleNamespaces.leases-rolebinding=ops >/dev/null
 
       - name: Create kind cluster
         run: kind create cluster
@@ -109,11 +115,15 @@ jobs:
           allowed get pods/log -n kubernetes-upgrade-operator-executor
           allowed get configmap/kubeadm-config -n kube-system
           allowed patch nodes
-          allowed update leases -n kubernetes-upgrade-operator-system
+          allowed create leases -n kube-system
+          allowed update lease/e6f48364.k8s-upgrade-operator -n kube-system
+          allowed delete lease/kubernetes-upgrade-operator-active-upgrade -n kube-system
           denied create jobs -n kube-system
           denied create jobs -n default
           denied get configmap/kube-proxy -n kube-system
           denied update leases -n kube-node-lease
+          denied update lease/kube-controller-manager -n kube-system
+          denied update leases -n kubernetes-upgrade-operator-system
 
       - name: The manager runs without a forbidden request
         run: |
@@ -126,12 +136,13 @@ jobs:
           grep -q "became leader" <<<"$logs"
 
       # Every node is cordoned first, so the leader's replacement stays
-      # Pending and only the standby can take the lease.
+      # Pending and only the standby can take the lease. The lease is in
+      # kube-system, and its holder is <install namespace>/<pod>_<uuid>.
       - name: The standby takes the lease when the leader goes
         run: |
           ns=kubernetes-upgrade-operator-system
-          holder() { kubectl -n "$ns" get lease e6f48364.k8s-upgrade-operator \
-            -o jsonpath='{.spec.holderIdentity}' | cut -d_ -f1; }
+          holder() { kubectl -n kube-system get lease e6f48364.k8s-upgrade-operator \
+            -o jsonpath='{.spec.holderIdentity}' | sed -n "s|^$ns/\([^_]*\)_.*|\1|p"; }
           pods=$(kubectl -n "$ns" get pods -l control-plane=controller-manager \
             -o jsonpath='{.items[*].metadata.name}')
           [ "$(wc -w <<<"$pods")" -eq 2 ] || { echo "want 2 manager pods, got: $pods"; exit 1; }

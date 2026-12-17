@@ -1284,7 +1284,7 @@ var _ = Describe("Write conflicts", func() {
 			Finalizers: []string{kubernetesUpgradeFinalizer},
 			Spec:       upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
 		}
-		r := &KubernetesUpgradeReconciler{Client: conflictingStatusClient(ku), OperatorNamespace: "operator-ns"}
+		r := &KubernetesUpgradeReconciler{Client: conflictingStatusClient(ku), LeaseNamespace: "operator-ns"}
 
 		result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ku)})
 		Expect(err).NotTo(HaveOccurred())

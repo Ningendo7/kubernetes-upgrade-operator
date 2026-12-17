@@ -122,7 +122,7 @@ func TestPhaseMetrics_PublishedFromStatusOnTheFirstReconcile(t *testing.T) {
 			}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku).
 				WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}).Build()
-			r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns"}
+			r := &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns"}
 			freshMetrics(t, ku.Name)
 
 			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ku)}); err != nil {
@@ -158,7 +158,7 @@ func TestPhaseMetrics_FollowOnlyStoredStatus(t *testing.T) {
 				return c.SubResource(sub).Update(ctx, obj, opts...)
 			},
 		}).Build()
-	r := &KubernetesUpgradeReconciler{Client: c, OperatorNamespace: "operator-ns"}
+	r := &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns"}
 	freshMetrics(t, ku.Name)
 	reconcile := func() {
 		t.Helper()

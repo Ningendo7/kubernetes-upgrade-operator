@@ -149,6 +149,8 @@ rbac:
     "executor-jobs-rolebinding": "kubernetes-upgrade-operator-executor"
     "kubeadm-config-reader-role": "kube-system"
     "kubeadm-config-reader-rolebinding": "kube-system"
+    "leases-role": "kube-system"
+    "leases-rolebinding": "kube-system"
 
   ## Helper roles for CRD management (admin/editor/viewer)
   ##

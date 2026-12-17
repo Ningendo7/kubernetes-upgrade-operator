@@ -6,6 +6,9 @@
   chart creates under that name, and kubeadm keeps its configuration in
   kube-system. Moving either Role elsewhere through rbac.roleNamespaces would
   leave the manager without the access it needs.
+
+  The leases Role must be in the namespace the manager keeps its Leases in:
+  kube-system, unless manager.args sets --lease-namespace=<namespace>.
 */ -}}
 {{- if .Values.rbac.namespaced }}
 {{- fail "rbac.namespaced is not supported: the manager needs cluster-wide access, so a namespaced Role cannot work. Remove the value." }}
@@ -14,5 +17,20 @@
 {{- $set := index $.Values.rbac.roleNamespaces $role | default $namespace }}
 {{- if ne $set $namespace }}
 {{- fail (printf "rbac.roleNamespaces.%s must be %s, not %s." $role $namespace $set) }}
+{{- end }}
+{{- end }}
+{{- $leaseNamespace := "kube-system" }}
+{{- range .Values.manager.args }}
+{{- if regexMatch "^--?lease-namespace$" . }}
+{{- fail "manager.args: write --lease-namespace=<namespace> as one argument, so that the chart can check rbac.roleNamespaces.leases-role names the same namespace." }}
+{{- end }}
+{{- if regexMatch "^--?lease-namespace=" . }}
+{{- $leaseNamespace = regexReplaceAll "^--?lease-namespace=" . "" }}
+{{- end }}
+{{- end }}
+{{- range $role := list "leases-role" "leases-rolebinding" }}
+{{- $set := index $.Values.rbac.roleNamespaces $role | default "kube-system" }}
+{{- if ne $set $leaseNamespace }}
+{{- fail (printf "rbac.roleNamespaces.%s is %s, but the manager keeps its Leases in %s (--lease-namespace in manager.args): set both to the same namespace." $role $set $leaseNamespace) }}
 {{- end }}
 {{- end }}
