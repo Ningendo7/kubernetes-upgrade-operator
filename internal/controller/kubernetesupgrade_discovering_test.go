@@ -353,3 +353,83 @@ func TestCopyTunables(t *testing.T) {
 		t.Error("expected no change reported when the settings already match")
 	}
 }
+
+// TestWorkersLeftTooFarBehind: an upgrade that takes the control plane
+// more minor versions past a worker it leaves out than a kubelet may lag
+// (three from 1.28, two before) does not start, whether the worker is
+// excluded, out of scope or in a skipped group. A worker it upgrades, a
+// virtual kubelet, and an upgrade that leaves the control plane out are
+// not held to it.
+func TestWorkersLeftTooFarBehind(t *testing.T) {
+	mk := func(name, version string, labels map[string]string) corev1.Node {
+		return corev1.Node{
+			Name:   name,
+			Labels: labels,
+			Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{KubeletVersion: version}},
+		}
+	}
+	cp := mk("cp", "v1.33.4", map[string]string{k8sutil.ControlPlaneLabelKey: ""})
+	cpGroup := upgrade.DiscoveredGroup{Name: "control-plane", Role: upgradev1alpha1.RoleControlPlane, Nodes: []string{"cp"}}
+	windows := map[string]string{corev1.LabelOSStable: "windows"}
+	skipWorkers := []upgradev1alpha1.NodeGroupOverride{{GroupName: "workers", Skip: ptr.To(true)}}
+
+	for name, tc := range map[string]struct {
+		nodes     []corev1.Node
+		groups    []upgrade.DiscoveredGroup
+		overrides []upgradev1alpha1.NodeGroupOverride
+		target    string
+		want      string
+	}{
+		"excluded three behind": {
+			nodes: []corev1.Node{cp, mk("win", "v1.33.1", windows)}, groups: []upgrade.DiscoveredGroup{cpGroup},
+			target: "v1.36.0",
+		},
+		"excluded four behind": {
+			nodes: []corev1.Node{cp, mk("win", "v1.33.1", windows)}, groups: []upgrade.DiscoveredGroup{cpGroup},
+			target: "v1.37.0", want: "node win (kubelet v1.33.1), which this upgrade leaves out as a node the operator cannot upgrade (NotLinux)",
+		},
+		"out of scope four behind": {
+			nodes: []corev1.Node{cp, mk("w", "v1.33.1", nil)}, groups: []upgrade.DiscoveredGroup{cpGroup},
+			target: "v1.37.0", want: "node w (kubelet v1.33.1), which this upgrade leaves out by its scope or a skip override",
+		},
+		"skipped group four behind": {
+			nodes: []corev1.Node{cp, mk("w", "v1.33.1", nil)},
+			groups: []upgrade.DiscoveredGroup{cpGroup,
+				{Name: "workers", Role: upgradev1alpha1.RoleWorker, Nodes: []string{"w"}}},
+			overrides: skipWorkers, target: "v1.37.0", want: "past node w",
+		},
+		"upgraded worker four behind": {
+			nodes: []corev1.Node{cp, mk("w", "v1.33.1", nil)},
+			groups: []upgrade.DiscoveredGroup{cpGroup,
+				{Name: "workers", Role: upgradev1alpha1.RoleWorker, Nodes: []string{"w"}}},
+			target: "v1.37.0",
+		},
+		"control plane left out": {
+			nodes: []corev1.Node{cp, mk("win", "v1.30.1", windows)},
+			groups: []upgrade.DiscoveredGroup{
+				{Name: "workers", Role: upgradev1alpha1.RoleWorker, Nodes: []string{"w2"}}},
+			target: "v1.37.0",
+		},
+		"virtual kubelet": {
+			nodes:  []corev1.Node{cp, mk("vk", "v1.20.0-vk-azure", map[string]string{"type": "virtual-kubelet"})},
+			groups: []upgrade.DiscoveredGroup{cpGroup}, target: "v1.37.0",
+		},
+		"two behind before 1.28": {
+			nodes: []corev1.Node{cp, mk("win", "v1.25.3", windows)}, groups: []upgrade.DiscoveredGroup{cpGroup},
+			target: "v1.27.0",
+		},
+		"three behind before 1.28": {
+			nodes: []corev1.Node{cp, mk("win", "v1.24.3", windows)}, groups: []upgrade.DiscoveredGroup{cpGroup},
+			target: "v1.27.0", want: "more than 2 minor versions past node win",
+		},
+	} {
+		got, err := workersLeftTooFarBehind(tc.nodes, tc.groups, tc.overrides, tc.target)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+}

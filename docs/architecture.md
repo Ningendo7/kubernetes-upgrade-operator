@@ -26,7 +26,9 @@ Two CRDs, two controllers, one provider-adapter interface:
 
 ## Discovery: how the CR stays small
 
-On every reconcile, `pkg/upgrade.DiscoverGroups` lists `Node`s and classifies each one:
+On every reconcile, `pkg/upgrade.DiscoverGroups` lists `Node`s. A node the operator cannot upgrade is left out of every group: one that does not run Linux (its `kubernetes.io/os` label, or without one the operating system its kubelet reports), where the executor's Jobs cannot run; a virtual kubelet (`type=virtual-kubelet`, or a `virtual-kubelet.io/` taint), which has no host; and an EKS Fargate node (`eks.amazonaws.com/compute-type=fargate`), which AWS replaces. `status.excludedNodes` counts them by reason and names the first ten. They keep their version, so an upgrade that includes the control plane fails at discovery, before any node is touched, when its target would put the API server more minor versions ahead of one of them than a kubelet may lag (three from Kubernetes 1.28, two before), or ahead of any other worker it leaves out by its scope or a skip override. A virtual kubelet reports whatever version its provider chooses, so it is not held to that.
+
+It classifies every other node:
 
 1. An explicit `upgrade.k8s-upgrade-operator/provider-override` annotation wins outright, for cases the heuristics below get wrong.
 2. Otherwise, `providerID` prefix + well-known labels decide it: `aws:///...` + `eks.amazonaws.com/nodegroup` → EKS-managed; bare `aws:///...` → Generic on a cluster kubeadm set up (one with `kube-system/kubeadm-config`, read on each discovery), where the AWS cloud provider gives every node that `providerID`, and a self-managed ASG elsewhere (flagged low-confidence — see below); `linode://...` + `lke.linode.com/pool-id` → LKE; empty `providerID` → Kubeadm (the on-prem/bare-metal default); anything else → Generic.

@@ -66,20 +66,16 @@ func DiscoverGroups(
 	scope *upgradev1alpha1.UpgradeScope,
 	kubeadmCluster bool,
 ) ([]DiscoveredGroup, error) {
-	selector := labels.Everything()
-	if scope != nil && scope.NodeSelector != nil {
-		s, err := metav1.LabelSelectorAsSelector(scope.NodeSelector)
-		if err != nil {
-			return nil, fmt.Errorf("parsing scope.nodeSelector: %w", err)
-		}
-		selector = s
+	selector, err := scopeSelector(scope)
+	if err != nil {
+		return nil, err
 	}
 
 	groups := map[string]*DiscoveredGroup{}
 
 	for i := range nodes {
 		node := &nodes[i]
-		if !selector.Matches(labels.Set(node.Labels)) {
+		if !selector.Matches(labels.Set(node.Labels)) || Exclusion(node) != "" {
 			continue
 		}
 
@@ -173,6 +169,86 @@ func classifyProvider(
 	}
 
 	return upgradev1alpha1.ProviderGeneric, nil, false
+}
+
+// scopeSelector is the selector of the nodes an upgrade covers.
+func scopeSelector(scope *upgradev1alpha1.UpgradeScope) (labels.Selector, error) {
+	if scope == nil || scope.NodeSelector == nil {
+		return labels.Everything(), nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(scope.NodeSelector)
+	if err != nil {
+		return nil, fmt.Errorf("parsing scope.nodeSelector: %w", err)
+	}
+	return selector, nil
+}
+
+// Exclusion says why the operator cannot upgrade node, or "" when it can.
+// The executor's Jobs run a Linux image in the host's namespaces, so they
+// cannot run on a node that does not run Linux; a virtual kubelet has no
+// host to run them on; and AWS replaces an EKS Fargate node rather than
+// upgrading it. The kubelet sets the kubernetes.io/os label; a node
+// without it is taken at the operating system its kubelet reports.
+func Exclusion(node *corev1.Node) upgradev1alpha1.ExclusionReason {
+	os := node.Labels[corev1.LabelOSStable]
+	if os == "" {
+		os = node.Status.NodeInfo.OperatingSystem
+	}
+	if os != "" && os != "linux" {
+		return upgradev1alpha1.ExclusionNotLinux
+	}
+	if node.Labels[VirtualKubeletTypeLabel] == "virtual-kubelet" {
+		return upgradev1alpha1.ExclusionVirtualKubelet
+	}
+	for _, taint := range node.Spec.Taints {
+		if strings.HasPrefix(taint.Key, VirtualKubeletTaintPrefix) {
+			return upgradev1alpha1.ExclusionVirtualKubelet
+		}
+	}
+	if node.Labels[EKSComputeTypeLabel] == "fargate" {
+		return upgradev1alpha1.ExclusionFargate
+	}
+	return ""
+}
+
+// maxExcludedNodesNamed bounds how many excluded nodes status names for
+// each reason; it counts them all.
+const maxExcludedNodesNamed = 10
+
+// ExcludedNodes counts, by reason, the nodes in scope that DiscoverGroups
+// leaves out because the operator cannot upgrade them, naming the first
+// few of each by name.
+func ExcludedNodes(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([]upgradev1alpha1.ExcludedNodes, error) {
+	selector, err := scopeSelector(scope)
+	if err != nil {
+		return nil, err
+	}
+	names := map[upgradev1alpha1.ExclusionReason][]string{}
+	for i := range nodes {
+		node := &nodes[i]
+		if !selector.Matches(labels.Set(node.Labels)) {
+			continue
+		}
+		if reason := Exclusion(node); reason != "" {
+			names[reason] = append(names[reason], node.Name)
+		}
+	}
+	var excluded []upgradev1alpha1.ExcludedNodes
+	for _, reason := range []upgradev1alpha1.ExclusionReason{
+		upgradev1alpha1.ExclusionNotLinux, upgradev1alpha1.ExclusionVirtualKubelet, upgradev1alpha1.ExclusionFargate,
+	} {
+		list := names[reason]
+		if len(list) == 0 {
+			continue
+		}
+		slices.Sort(list)
+		excluded = append(excluded, upgradev1alpha1.ExcludedNodes{
+			Reason:    reason,
+			NodeCount: int32(len(list)),
+			Nodes:     list[:min(len(list), maxExcludedNodesNamed)],
+		})
+	}
+	return excluded, nil
 }
 
 func isKnownProvider(p upgradev1alpha1.ProviderType) bool {

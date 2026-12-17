@@ -381,7 +381,19 @@ metadata:
     %s: "true"
 `, scopeLabelKey)
 
-			for _, manifest := range []string{eksNodeManifest, kubeadmNodeManifest} {
+			// A Windows worker, which the executor's Linux Jobs cannot run
+			// on: discovery leaves it out and counts it in status.
+			windowsNodeManifest := fmt.Sprintf(`
+apiVersion: v1
+kind: Node
+metadata:
+  name: e2e-fake-windows-worker
+  labels:
+    %s: "true"
+    kubernetes.io/os: windows
+`, scopeLabelKey)
+
+			for _, manifest := range []string{eksNodeManifest, kubeadmNodeManifest, windowsNodeManifest} {
 				cmd := exec.Command("kubectl", "apply", "-f", "-")
 				cmd.Stdin = strings.NewReader(manifest)
 				_, err := utils.Run(cmd)
@@ -392,7 +404,7 @@ metadata:
 			// version, but no Ready condition, so the gate described above
 			// still holds.
 			kubeletStatus := fmt.Sprintf(`{"status":{"nodeInfo":{"kubeletVersion":%q}}}`, versionInfo.GitVersion)
-			for _, name := range []string{"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker"} {
+			for _, name := range []string{"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker", "e2e-fake-windows-worker"} {
 				cmd := exec.Command("kubectl", "patch", "node", name, "--subresource=status",
 					"--type=merge", "-p", kubeletStatus)
 				_, err := utils.Run(cmd)
@@ -400,7 +412,7 @@ metadata:
 			}
 			DeferCleanup(func() {
 				_, _ = utils.Run(exec.Command("kubectl", "delete", "node",
-					"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker", "--ignore-not-found"))
+					"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker", "e2e-fake-windows-worker", "--ignore-not-found"))
 			})
 
 			upgradeManifest := func(name, overrides string) string {
@@ -453,10 +465,11 @@ spec:
 				_, _ = kubectl("delete", "kubernetesupgrade", skipName, "--ignore-not-found")
 			})
 			type discoveredGroup struct {
-				Name     string `json:"name"`
-				Provider string `json:"provider"`
-				Role     string `json:"role"`
-				Strategy string `json:"strategy"`
+				Name      string `json:"name"`
+				Provider  string `json:"provider"`
+				Role      string `json:"role"`
+				Strategy  string `json:"strategy"`
+				NodeCount int    `json:"nodeCount"`
 			}
 			var groups []discoveredGroup
 			Eventually(func(g Gomega) {
@@ -468,6 +481,9 @@ spec:
 			Expect(groups[0].Name).To(Equal("workers"))
 			Expect(groups[0].Provider).To(Equal("Kubeadm"))
 			Expect(groups[0].Strategy).To(Equal("InPlace"))
+			Expect(groups[0].NodeCount).To(Equal(1), "the Windows worker is in the workers group")
+			Expect(upgradeField(Default, skipName, "{.status.excludedNodes}")).To(MatchJSON(
+				`[{"reason":"NotLinux","nodeCount":1,"nodes":["e2e-fake-windows-worker"]}]`))
 			Expect(children(skipName)).To(HaveLen(1))
 
 			By("confirming the upgrade never leaves Prechecks, since the synthetic nodes never report Ready")

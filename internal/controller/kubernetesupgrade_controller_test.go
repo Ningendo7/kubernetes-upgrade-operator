@@ -213,6 +213,21 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 					Labels: map[string]string{upgrade.EKSNodeGroupLabel: "ng-1"},
 					Spec:   corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-0123456789abcdef0"},
 				},
+				// Nodes the operator cannot upgrade, which no group holds.
+				{
+					Name:   "discovery-windows-1",
+					Labels: map[string]string{corev1.LabelOSStable: "windows"},
+				},
+				{
+					Name:   "discovery-virtual-1",
+					Labels: map[string]string{"type": "virtual-kubelet"},
+				},
+				{
+					Name: "discovery-fargate-1",
+					Labels: map[string]string{upgrade.EKSComputeTypeLabel: "fargate",
+						upgrade.EKSNodeGroupLabel: "ng-1"},
+					Spec: corev1.NodeSpec{ProviderID: "aws:///us-east-1a/fargate-ip-10-0-0-1"},
+				},
 			}
 
 			for _, n := range nodes {
@@ -276,6 +291,17 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				client.MatchingLabels{parentLabelKey: ku.Name},
 			)).To(Succeed())
 			Expect(children.Items).To(HaveLen(3))
+			for _, child := range children.Items {
+				Expect(child.Spec.Nodes).NotTo(ContainElements("discovery-windows-1", "discovery-virtual-1",
+					"discovery-fargate-1"), "group %s", child.Name)
+			}
+
+			By("confirming status counts the nodes the operator cannot upgrade")
+			Expect(final.Status.ExcludedNodes).To(Equal([]upgradev1alpha1.ExcludedNodes{
+				{Reason: upgradev1alpha1.ExclusionNotLinux, NodeCount: 1, Nodes: []string{"discovery-windows-1"}},
+				{Reason: upgradev1alpha1.ExclusionVirtualKubelet, NodeCount: 1, Nodes: []string{"discovery-virtual-1"}},
+				{Reason: upgradev1alpha1.ExclusionFargate, NodeCount: 1, Nodes: []string{"discovery-fargate-1"}},
+			}))
 		})
 	})
 
@@ -774,6 +800,23 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				TargetVersion:  v.target,
 				GroupOverrides: []upgradev1alpha1.NodeGroupOverride{{GroupName: upgrade.ControlPlaneGroupName, Skip: &skip}},
 			}, "control-plane node skew-cp")
+		})
+
+		It("fails when the target would leave a worker it cannot upgrade too far behind the control plane", func() {
+			v := clusterVersions()
+			target, err := k8sutil.ParseVersion(v.target)
+			Expect(err).NotTo(HaveOccurred())
+			fourBehind := fmt.Sprintf("v%d.%d.0", target.Major(), target.Minor()-4)
+			createTestNode("lag-cp", true, v.old, "")
+			createTestNode("lag-windows", false, fourBehind, "")
+			var windows corev1.Node
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "lag-windows"}, &windows)).To(Succeed())
+			windows.Labels = map[string]string{corev1.LabelOSStable: "windows"}
+			Expect(k8sClient.Update(ctx, &windows)).To(Succeed())
+
+			expectSpecFailedWith("lag-test", upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: v.target},
+				"more than 3 minor versions past node lag-windows (kubelet "+fourBehind+"), which this upgrade "+
+					"leaves out as a node the operator cannot upgrade (NotLinux)")
 		})
 
 		It("upgrades workers alone once the control plane is already at the target", func() {

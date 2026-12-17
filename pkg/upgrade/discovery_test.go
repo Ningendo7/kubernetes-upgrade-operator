@@ -19,6 +19,7 @@ package upgrade
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -253,6 +254,100 @@ func TestDiscoverGroups_ScopeFiltersNodes(t *testing.T) {
 	}
 	if len(groups) != 1 || len(groups[0].Nodes) != 1 || groups[0].Nodes[0] != "in-scope" {
 		t.Fatalf("got %+v, want exactly node in-scope", groups)
+	}
+}
+
+// TestExclusion: the operator leaves out a node it cannot upgrade: one
+// that does not run Linux, by its label or, without one, by what its
+// kubelet reports; a virtual kubelet, by its label or its taint; and an EKS
+// Fargate node. A Linux node, labelled or not, is upgraded.
+func TestExclusion(t *testing.T) {
+	reports := func(os string) corev1.Node {
+		n := node("n", nil, nil, "")
+		n.Status.NodeInfo.OperatingSystem = os
+		return n
+	}
+	tainted := node("n", nil, nil, "")
+	tainted.Spec.Taints = []corev1.Taint{
+		{Key: "virtual-kubelet.io/provider", Value: "azure", Effect: corev1.TaintEffectNoSchedule},
+	}
+	linuxLabelWindowsReport := reports("windows")
+	linuxLabelWindowsReport.Labels = map[string]string{corev1.LabelOSStable: "linux"}
+
+	labelled := func(kv ...string) corev1.Node {
+		labels := map[string]string{}
+		for i := 0; i < len(kv); i += 2 {
+			labels[kv[i]] = kv[i+1]
+		}
+		return node("n", labels, nil, "")
+	}
+	fargate := labelled(EKSComputeTypeLabel, "fargate")
+	fargate.Spec.ProviderID = "aws:///us-east-1a/fargate-ip"
+	notLinux, vk := upgradev1alpha1.ExclusionNotLinux, upgradev1alpha1.ExclusionVirtualKubelet
+
+	for name, tc := range map[string]struct {
+		node corev1.Node
+		want upgradev1alpha1.ExclusionReason
+	}{
+		"windows label":              {labelled(corev1.LabelOSStable, "windows"), notLinux},
+		"no label, reports windows":  {reports("windows"), notLinux},
+		"label wins over the report": {linuxLabelWindowsReport, ""},
+		"linux label":                {labelled(corev1.LabelOSStable, "linux"), ""},
+		"no label, reports linux":    {reports("linux"), ""},
+		"no label, reports nothing":  {node("n", nil, nil, ""), ""},
+		"virtual-kubelet label":      {labelled("type", "virtual-kubelet"), vk},
+		"virtual-kubelet taint":      {tainted, vk},
+		"another type label":         {labelled("type", "gpu"), ""},
+		"fargate":                    {fargate, upgradev1alpha1.ExclusionFargate},
+		"ec2 compute type":           {labelled(EKSComputeTypeLabel, "ec2"), ""},
+	} {
+		if got := Exclusion(&tc.node); got != tc.want {
+			t.Errorf("%s: Exclusion = %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+// TestDiscoverGroups_LeavesOutNodesItCannotUpgrade: an excluded node is in
+// no group, and status counts it by reason, naming the first ten by name,
+// and only the nodes in scope.
+func TestDiscoverGroups_LeavesOutNodesItCannotUpgrade(t *testing.T) {
+	nodes := []corev1.Node{
+		node("linux-1", map[string]string{corev1.LabelOSStable: "linux"}, nil, ""),
+		node("vk-1", map[string]string{"type": "virtual-kubelet"}, nil, ""),
+		node("win-other", map[string]string{corev1.LabelOSStable: "windows", "env": "staging"}, nil, ""),
+	}
+	for i := 12; i > 0; i-- {
+		nodes = append(nodes, node(fmt.Sprintf("win-%02d", i),
+			map[string]string{corev1.LabelOSStable: "windows", "env": "prod"}, nil, ""))
+	}
+	for i := range nodes {
+		if nodes[i].Labels["env"] == "" {
+			nodes[i].Labels["env"] = "prod"
+		}
+	}
+	scope := &upgradev1alpha1.UpgradeScope{
+		NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}},
+	}
+
+	groups, err := DiscoverGroups(nodes, scope, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || !reflect.DeepEqual(groups[0].Nodes, []string{"linux-1"}) {
+		t.Fatalf("groups %+v, want one holding only linux-1", groups)
+	}
+
+	excluded, err := ExcludedNodes(nodes, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []upgradev1alpha1.ExcludedNodes{
+		{Reason: upgradev1alpha1.ExclusionNotLinux, NodeCount: 12, Nodes: []string{
+			"win-01", "win-02", "win-03", "win-04", "win-05", "win-06", "win-07", "win-08", "win-09", "win-10"}},
+		{Reason: upgradev1alpha1.ExclusionVirtualKubelet, NodeCount: 1, Nodes: []string{"vk-1"}},
+	}
+	if !reflect.DeepEqual(excluded, want) {
+		t.Errorf("ExcludedNodes = %+v, want %+v", excluded, want)
 	}
 }
 

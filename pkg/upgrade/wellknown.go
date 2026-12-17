@@ -41,6 +41,14 @@ const (
 	// nodes, exported so the KubernetesUpgrade controller can look up this
 	// specific well-known child by name.
 	ControlPlaneGroupName = "control-plane"
+	// EKSComputeTypeLabel is fargate on an EKS Fargate node.
+	EKSComputeTypeLabel = "eks.amazonaws.com/compute-type"
+	// VirtualKubeletTypeLabel is the label virtual kubelets set to
+	// virtual-kubelet, and VirtualKubeletTaintPrefix starts the key of the
+	// taint they set.
+	VirtualKubeletTypeLabel   = "type"
+	VirtualKubeletTaintPrefix = "virtual-kubelet.io/"
+
 	// defaultWorkerGroupName is used when worker nodes can't be distinguished
 	// into more specific pools.
 	defaultWorkerGroupName = "workers"

@@ -61,6 +61,11 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}
+	excluded, err := upgrade.ExcludedNodes(nodes.Items, ku.Spec.Scope)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
+	}
+	ku.Status.ExcludedNodes = excluded
 	if msg := r.cannotStart(ku, groups); msg != "" {
 		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
 		ku.Status.Message = msg
@@ -109,6 +114,12 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 	msg, err := workersPastControlPlane(nodes.Items, groups, ku.Spec.GroupOverrides, hopTarget)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if msg == "" {
+		msg, err = workersLeftTooFarBehind(nodes.Items, groups, ku.Spec.GroupOverrides, ku.Spec.TargetVersion)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if msg != "" {
 		setKUPhase(ku, upgradev1alpha1.PhaseFailed)
@@ -333,6 +344,75 @@ func workersPastControlPlane(nodes []corev1.Node, groups []upgrade.DiscoveredGro
 		}
 	}
 	return "", nil
+}
+
+// workersLeftTooFarBehind returns why the upgrade must not start when
+// taking the control plane to target would leave a worker it does not
+// upgrade further behind than a kubelet may be, or "". Such a worker is
+// one discovery excluded (see upgrade.Exclusion), or one the upgrade leaves
+// out by its scope or a skip override; it keeps its version while the API
+// server moves on. Checked against the final target, so the upgrade fails
+// before its first hop touches any node. An upgrade that leaves the control
+// plane out does not move the API server, and a virtual kubelet reports
+// whatever version its provider chooses, so neither is checked.
+func workersLeftTooFarBehind(nodes []corev1.Node, groups []upgrade.DiscoveredGroup,
+	overrides []upgradev1alpha1.NodeGroupOverride, target string) (string, error) {
+	upgraded := map[string]bool{}
+	controlPlane := false
+	for _, g := range groups {
+		if skipped(overrides, g.Name) {
+			continue
+		}
+		controlPlane = controlPlane || g.Role == upgradev1alpha1.RoleControlPlane
+		for _, name := range g.Nodes {
+			upgraded[name] = true
+		}
+	}
+	if !controlPlane {
+		return "", nil
+	}
+	tv, err := k8sutil.ParseVersion(target)
+	if err != nil {
+		return "", fmt.Errorf("parsing target %q: %w", target, err)
+	}
+	skew := maxKubeletSkew(tv.Minor())
+
+	for i := range nodes {
+		n := &nodes[i]
+		_, cp := n.Labels[k8sutil.ControlPlaneLabelKey]
+		_, legacy := n.Labels[k8sutil.LegacyControlPlaneLabelKey]
+		reason := upgrade.Exclusion(n)
+		if upgraded[n.Name] || cp || legacy || reason == upgradev1alpha1.ExclusionVirtualKubelet ||
+			n.Status.NodeInfo.KubeletVersion == "" {
+			continue
+		}
+		v, err := k8sutil.ParseVersion(n.Status.NodeInfo.KubeletVersion)
+		if err != nil {
+			return "", fmt.Errorf("parsing version of node %q: %w", n.Name, err)
+		}
+		if v.Major() != tv.Major() || tv.Minor() <= v.Minor()+skew {
+			continue
+		}
+		why := "by its scope or a skip override"
+		if reason != "" {
+			why = fmt.Sprintf("as a node the operator cannot upgrade (%s)", reason)
+		}
+		return fmt.Sprintf("the control plane would be upgraded to %s, more than %d minor versions past node %s "+
+			"(kubelet %s), which this upgrade leaves out %s; a kubelet may be at most %d minor versions older "+
+			"than the API server, so upgrade that node first or choose a nearer target",
+			target, skew, n.Name, n.Status.NodeInfo.KubeletVersion, why, skew), nil
+	}
+	return "", nil
+}
+
+// maxKubeletSkew is how many minor versions older than the API server a
+// kubelet may be, for an API server at Kubernetes 1.<minor>: three from
+// 1.28, two before.
+func maxKubeletSkew(minor uint64) uint64 {
+	if minor >= 28 {
+		return 3
+	}
+	return 2
 }
 
 // groupTarget is the version a group is taken to this pass. hopTarget

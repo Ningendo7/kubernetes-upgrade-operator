@@ -259,6 +259,18 @@ type KubernetesUpgradeStatus struct {
 	// +optional
 	DiscoveredGroups []DiscoveredGroupStatus `json:"discoveredGroups,omitempty"`
 
+	// excludedNodes counts, by reason, the nodes in scope that no group
+	// holds because the operator cannot upgrade them: a node that does not
+	// run Linux, where the executor's Jobs cannot run, a virtual kubelet,
+	// which has no host, and an EKS Fargate node, which AWS replaces. They
+	// keep their version. The upgrade fails at discovery when its target
+	// would leave one, or any other worker it leaves out, further behind
+	// the control plane than a kubelet may be.
+	// +listType=map
+	// +listMapKey=reason
+	// +optional
+	ExcludedNodes []ExcludedNodes `json:"excludedNodes,omitempty"`
+
 	// etcdSnapshots lists the etcd snapshots taken before each hop upgraded
 	// the control plane, one per control-plane node, to restore from if an
 	// upgrade goes wrong.
@@ -339,6 +351,37 @@ type DiscoveredGroupStatus struct {
 	// guessed provider is wrong for your environment.
 	// +optional
 	Heuristic bool `json:"heuristic,omitempty"`
+}
+
+// ExclusionReason says why discovery leaves a node out of every group.
+// +kubebuilder:validation:Enum=NotLinux;VirtualKubelet;Fargate
+type ExclusionReason string
+
+const (
+	// ExclusionNotLinux is a node whose kubernetes.io/os label, or the
+	// operating system its kubelet reports, is not linux.
+	ExclusionNotLinux ExclusionReason = "NotLinux"
+	// ExclusionVirtualKubelet is a virtual kubelet, labelled
+	// type=virtual-kubelet or tainted virtual-kubelet.io/provider.
+	ExclusionVirtualKubelet ExclusionReason = "VirtualKubelet"
+	// ExclusionFargate is an EKS Fargate node, labelled
+	// eks.amazonaws.com/compute-type=fargate.
+	ExclusionFargate ExclusionReason = "Fargate"
+)
+
+// ExcludedNodes counts the nodes discovery left out for one reason.
+type ExcludedNodes struct {
+	// reason is why the nodes are left out.
+	// +required
+	Reason ExclusionReason `json:"reason,omitempty"`
+	// nodeCount is how many nodes are left out for this reason.
+	// +optional
+	NodeCount int32 `json:"nodeCount,omitempty"`
+	// nodes names the first of them, by name, up to 10.
+	// +kubebuilder:validation:MaxItems=10
+	// +listType=atomic
+	// +optional
+	Nodes []string `json:"nodes,omitempty"`
 }
 
 // +kubebuilder:object:root=true

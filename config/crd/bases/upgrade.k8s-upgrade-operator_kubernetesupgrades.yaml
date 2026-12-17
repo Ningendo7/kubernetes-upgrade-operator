@@ -474,6 +474,45 @@ spec:
                   type: object
                 type: array
                 x-kubernetes-list-type: atomic
+              excludedNodes:
+                description: |-
+                  excludedNodes counts, by reason, the nodes in scope that no group
+                  holds because the operator cannot upgrade them: a node that does not
+                  run Linux, where the executor's Jobs cannot run, a virtual kubelet,
+                  which has no host, and an EKS Fargate node, which AWS replaces. They
+                  keep their version. The upgrade fails at discovery when its target
+                  would leave one, or any other worker it leaves out, further behind
+                  the control plane than a kubelet may be.
+                items:
+                  description: ExcludedNodes counts the nodes discovery left out for
+                    one reason.
+                  properties:
+                    nodeCount:
+                      description: nodeCount is how many nodes are left out for this
+                        reason.
+                      format: int32
+                      type: integer
+                    nodes:
+                      description: nodes names the first of them, by name, up to 10.
+                      items:
+                        type: string
+                      maxItems: 10
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    reason:
+                      description: reason is why the nodes are left out.
+                      enum:
+                      - NotLinux
+                      - VirtualKubelet
+                      - Fargate
+                      type: string
+                  required:
+                  - reason
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - reason
+                x-kubernetes-list-type: map
               message:
                 description: |-
                   message explains the current phase in a sentence, including why the
