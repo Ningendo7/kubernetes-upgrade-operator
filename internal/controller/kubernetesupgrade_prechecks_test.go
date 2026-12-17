@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
+	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
@@ -191,11 +193,17 @@ func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 		t.Fatalf("acquire: acquired=%v err=%v", acquired, err)
 	}
 
+	obs.EtcdQuorumHealthy.WithLabelValues("etcdctl").Set(0)
+	t.Cleanup(obs.ClearEtcdQuorum)
+
 	// A non-owner "releasing" is a silent no-op, not an error.
 	if err := r.releaseLease(ctx, "ns/upgrade-b"); err != nil {
 		t.Fatalf("releaseLease (not owner): %v", err)
 	}
 	_ = getLease(t, r) // still exists - would Fatalf inside getLease otherwise
+	if n := testutil.CollectAndCount(obs.EtcdQuorumHealthy); n != 1 {
+		t.Errorf("%d etcd quorum series after another upgrade released nothing, want the holder's reading kept", n)
+	}
 
 	if err := r.releaseLease(ctx, "ns/upgrade-a"); err != nil {
 		t.Fatalf("releaseLease (owner): %v", err)
@@ -204,6 +212,9 @@ func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 	key := client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}
 	if err := r.Get(ctx, key, &deleted); err == nil {
 		t.Errorf("expected lease to be deleted after the actual owner released it")
+	}
+	if n := testutil.CollectAndCount(obs.EtcdQuorumHealthy); n != 0 {
+		t.Errorf("%d etcd quorum series after the holder released the lease, want none", n)
 	}
 }
 
@@ -244,9 +255,16 @@ func TestFailedUpgrade_KeepsTheLeaseWhileABatchIsUnderWay(t *testing.T) {
 		}
 	}
 
+	// A reading the upgrade's last etcd check left unhealthy.
+	obs.EtcdQuorumHealthy.WithLabelValues("apiserver_proxy").Set(0)
+	t.Cleanup(obs.ClearEtcdQuorum)
+
 	reconcile()
 	if lease := getLease(t, r); ptr.Deref(lease.Spec.HolderIdentity, "") != ku.Name {
 		t.Fatalf("lease held by %q while w-1's batch is under way, want %q", ptr.Deref(lease.Spec.HolderIdentity, ""), ku.Name)
+	}
+	if n := testutil.CollectAndCount(obs.EtcdQuorumHealthy); n != 1 {
+		t.Errorf("%d etcd quorum series while the upgrade holds the lease, want its reading kept", n)
 	}
 
 	child.Status.NodeProgress[0].CompletedAt = ptr.To(metav1.Now())
@@ -257,6 +275,9 @@ func TestFailedUpgrade_KeepsTheLeaseWhileABatchIsUnderWay(t *testing.T) {
 	var lease coordinationv1.Lease
 	if err := r.Get(ctx, client.ObjectKey{Namespace: "operator-ns", Name: upgradeLeaseName}, &lease); err == nil {
 		t.Errorf("lease still held by %q after the last batch finished", ptr.Deref(lease.Spec.HolderIdentity, ""))
+	}
+	if n := testutil.CollectAndCount(obs.EtcdQuorumHealthy); n != 0 {
+		t.Errorf("%d etcd quorum series after the upgrade ended, want none: nothing checks etcd any more", n)
 	}
 }
 

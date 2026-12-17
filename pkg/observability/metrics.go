@@ -165,7 +165,10 @@ var (
 	// upgrade, which real testing hit repeatedly and is entirely normal)
 	// must never alert on its own - the alert rule pairs this with a
 	// sustained-duration `for:` clause, which a raw event count cannot
-	// express.
+	// express. The checks are made for the upgrade holding the lease, so
+	// the series go when it lets the lease go (see ClearEtcdQuorum): a
+	// reading taken just before an upgrade ended would otherwise be
+	// exported, and alerted on, until the next upgrade checked again.
 	EtcdQuorumHealthy = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kuo_etcd_quorum_healthy",
@@ -266,6 +269,13 @@ func DeleteNodeGroupUpgrade(kubernetesUpgrade, nodeGroup string) {
 		"kubernetesupgrade": kubernetesUpgrade,
 		nodeGroupLabel:      nodeGroup,
 	})
+}
+
+// ClearEtcdQuorum removes every EtcdQuorumHealthy series. Call it when
+// the upgrade the checks were made for releases the lease, after which
+// nothing checks etcd until the next upgrade does.
+func ClearEtcdQuorum() {
+	EtcdQuorumHealthy.Reset()
 }
 
 func init() {

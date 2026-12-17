@@ -553,7 +553,9 @@ func (r *KubernetesUpgradeReconciler) leaseHolder(ctx context.Context) string {
 }
 
 // releaseLease is called when a KubernetesUpgrade reaches a terminal
-// phase, so the next upgrade doesn't have to wait out leaseDuration.
+// phase, so the next upgrade doesn't have to wait out leaseDuration. The
+// etcd quorum readings were taken for the holder, so they go with the
+// lease rather than stay exported, and alerted on, with nothing checking.
 func (r *KubernetesUpgradeReconciler) releaseLease(ctx context.Context, holderID string) error {
 	var lease coordinationv1.Lease
 	err := r.Get(ctx, client.ObjectKey{Namespace: r.OperatorNamespace, Name: upgradeLeaseName}, &lease)
@@ -567,5 +569,9 @@ func (r *KubernetesUpgradeReconciler) releaseLease(ctx context.Context, holderID
 	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != holderID {
 		return nil // not ours to release
 	}
-	return r.Delete(ctx, &lease)
+	if err := r.Delete(ctx, &lease); err != nil {
+		return err
+	}
+	obs.ClearEtcdQuorum()
+	return nil
 }
