@@ -176,12 +176,13 @@ jobs:
             echo "a kubelet is not at $target"; exit 1
           fi
 
-      # The upgrade carries a finalizer only the running operator removes.
-      # Both namespaces must be gone, not terminating, before the bundle
-      # below creates them again.
+      # The upgrade and its groups carry finalizers only the running
+      # operator removes, and the chart refuses to uninstall while any is
+      # left, so the groups are waited for too. Both namespaces must be
+      # gone, not terminating, before the bundle below creates them again.
       - name: Uninstall the chart
         run: |
-          kubectl delete kubernetesupgrade smoke --wait --timeout=3m
+          kubectl delete kubernetesupgrade smoke --cascade=foreground --wait --timeout=3m
           helm uninstall kubernetes-upgrade-operator --namespace "$NAMESPACE" --wait --timeout 3m
           kubectl delete namespace "$NAMESPACE" kubernetes-upgrade-operator-executor \
             --ignore-not-found --wait --timeout=3m

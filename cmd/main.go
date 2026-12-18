@@ -45,6 +45,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -147,6 +148,11 @@ func main() {
 	flag.StringVar(&leaseNamespace, "lease-namespace", defaultLeaseNamespace,
 		"Namespace of the leader-election Lease and of the Lease that lets one upgrade run at a time. "+
 			"Every install of the operator on a cluster must use the same one, so that only one of them acts.")
+	var checkUninstall bool
+	flag.BoolVar(&checkUninstall, "check-uninstall", false,
+		"Report what removing the operator now would leave stranded, such as an upgrade or a running "+
+			"executor Job, exit 1 if anything would be, and run nothing else. For the Helm chart's "+
+			"pre-delete hook.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -154,6 +160,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	setExecutorNamespace()
+	if checkUninstall {
+		os.Exit(runUninstallCheck(ctrl.GetConfigOrDie(), kubeadm.ExecutorNamespace, os.Stdout))
+	}
 	if err := checkFlags(nodeGroupConcurrency, kubeAPIQPS, kubeAPIBurst, reconcileTimeout); err != nil {
 		setupLog.Error(err, "Invalid flag")
 		os.Exit(1)
@@ -233,11 +243,6 @@ func main() {
 			setupLog.Error(err, "Failed to set up leader election")
 			os.Exit(1)
 		}
-	}
-
-	// Before the manager: its cache holds Jobs only in this namespace.
-	if executorNamespace := os.Getenv("EXECUTOR_NAMESPACE"); executorNamespace != "" {
-		kubeadm.SetExecutorNamespace(executorNamespace)
 	}
 
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
@@ -380,6 +385,61 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// setExecutorNamespace applies EXECUTOR_NAMESPACE, before anything
+// reads Jobs: the manager's cache holds them only in that namespace.
+func setExecutorNamespace() {
+	if executorNamespace := os.Getenv("EXECUTOR_NAMESPACE"); executorNamespace != "" {
+		kubeadm.SetExecutorNamespace(executorNamespace)
+	}
+}
+
+// uninstallCheckTimeout bounds the check, well within the time Helm
+// gives a hook.
+const uninstallCheckTimeout = time.Minute
+
+// runUninstallCheck reports to out whether removing the operator now
+// would leave anything stranded (see controller.UninstallBlockers), and
+// how to remove it safely, and returns the exit code: 1 when something
+// would be, or when that could not be found out.
+func runUninstallCheck(cfg *rest.Config, executorNamespace string, out io.Writer) int {
+	c, err := ctrlclient.New(cfg, ctrlclient.Options{Scheme: scheme})
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "Could not check whether the operator can be removed: %v\n", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), uninstallCheckTimeout)
+	defer cancel()
+	return uninstallCheck(ctx, c, executorNamespace, out)
+}
+
+// maxBlockersShown keeps the report within what a terminated container's
+// message holds, so kubectl describe shows all of it.
+const maxBlockersShown = 20
+
+func uninstallCheck(ctx context.Context, c ctrlclient.Reader, executorNamespace string, out io.Writer) int {
+	blockers, err := controller.UninstallBlockers(ctx, c, executorNamespace)
+	if err != nil {
+		_, _ = fmt.Fprintf(out, "Could not check whether the operator can be removed: %v\n", err)
+		return 1
+	}
+	if len(blockers) == 0 {
+		_, _ = fmt.Fprintln(out, "No upgrade or executor Job would be left behind; the operator can be removed")
+		return 0
+	}
+	_, _ = fmt.Fprintln(out, "Refused to remove the operator, which these need to finish or be cleaned up:")
+	for i, b := range blockers {
+		if i == maxBlockersShown {
+			_, _ = fmt.Fprintf(out, "  ...and %d more\n", len(blockers)-i)
+			break
+		}
+		_, _ = fmt.Fprintf(out, "  - %s\n", b)
+	}
+	_, _ = fmt.Fprintln(out, "Pause the upgrades, wait for their executor Jobs to finish, delete every KubernetesUpgrade "+
+		"and wait until it is gone, then uninstall again (see \"Uninstalling\" in docs/operating.md). "+
+		"helm uninstall --no-hooks skips this check.")
+	return 1
 }
 
 // checkFlags refuses settings the manager cannot run with: no worker for

@@ -164,3 +164,31 @@ jobs:
             sleep 1
           done
           echo "the standby $standby did not take the lease from $leader"; exit 1
+
+      # The pre-delete hook leaves the release as it was while an upgrade
+      # exists, and names it; once the upgrades are gone it lets Helm
+      # remove everything but the CRDs.
+      - name: Uninstalling waits until no upgrade is left
+        run: |
+          ns=kubernetes-upgrade-operator-system
+          kubectl apply -f - <<'EOF'
+          apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+          kind: KubernetesUpgrade
+          metadata:
+            name: blocks-uninstall
+          spec:
+            targetVersion: v9.99.0
+            paused: true
+          EOF
+          if make helm-uninstall; then echo "uninstalled while an upgrade exists"; exit 1; fi
+          make helm-status
+          kubectl -n "$ns" get deployment/kubernetes-upgrade-operator-controller-manager
+          kubectl -n "$ns" logs job/kubernetes-upgrade-operator-uninstall-check | tee /dev/stderr \
+            | grep -q "KubernetesUpgrade blocks-uninstall"
+          kubectl delete kubernetesupgrades --all --cascade=foreground --wait --timeout=120s
+          make helm-uninstall
+          kubectl wait --for=delete namespace/kubernetes-upgrade-operator-executor --timeout=180s
+          if kubectl -n "$ns" get job kubernetes-upgrade-operator-uninstall-check 2>/dev/null; then
+            echo "the passed check was left behind"; exit 1
+          fi
+          kubectl get crd kubernetesupgrades.upgrade.k8s-upgrade-operator nodegroupupgrades.upgrade.k8s-upgrade-operator

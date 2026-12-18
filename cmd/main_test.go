@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -33,8 +34,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/yaml"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -325,5 +332,87 @@ func TestCheckFlags(t *testing.T) {
 			t.Errorf("checkFlags(%d, %g, %d, %s) = %v, want an error naming %s",
 				tc.concurrency, tc.qps, tc.burst, tc.timeout, err, tc.flag)
 		}
+	}
+}
+
+// TestUninstallCheck: removing the operator is refused while anything it
+// must still finish or clean up exists, naming each, and allowed once
+// nothing does; a check that cannot read the cluster refuses too.
+func TestUninstallCheck(t *testing.T) {
+	const executorNS = "kuo-executor"
+	job := func(ns, name string, done batchv1.JobConditionType) *batchv1.Job {
+		j := &batchv1.Job{Namespace: ns, Name: name}
+		if done != "" {
+			j.Status.Conditions = []batchv1.JobCondition{{Type: done, Status: corev1.ConditionTrue}}
+		}
+		return j
+	}
+	check := func(c ctrlclient.Client) (int, string) {
+		var out strings.Builder
+		code := uninstallCheck(context.Background(), c, executorNS, &out)
+		return code, out.String()
+	}
+	build := func(objs ...ctrlclient.Object) *fake.ClientBuilder {
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
+			WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{})
+	}
+
+	code, out := check(build(job(executorNS, "done", batchv1.JobComplete),
+		job(executorNS, "failed", batchv1.JobFailed)).Build())
+	if code != 0 || !strings.Contains(out, "can be removed") {
+		t.Errorf("nothing left: exit %d, %q; want 0", code, out)
+	}
+
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "up",
+		Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseWorkersUpgrade}}
+	now := metav1.Now()
+	ng := &upgradev1alpha1.NodeGroupUpgrade{Name: "up-workers",
+		DeletionTimestamp: &now, Finalizers: []string{"upgrade.k8s-upgrade-operator/finalizer"}}
+	code, out = check(build(ku, ng,
+		job(executorNS, "kuo-upgrade-w1", ""), job(executorNS, "kuo-preflight-w2", batchv1.JobSuccessCriteriaMet),
+		job(executorNS, "kuo-done", batchv1.JobComplete), job("default", "unrelated", "")).Build())
+	if code != 1 {
+		t.Errorf("exit %d, want 1", code)
+	}
+	for _, want := range []string{
+		"KubernetesUpgrade up (phase WorkersUpgrade)",
+		"NodeGroupUpgrade up-workers (being deleted)",
+		"Job kuo-executor/kuo-upgrade-w1, still running",
+		// Pods may still run until Complete or Failed is set.
+		"Job kuo-executor/kuo-preflight-w2, still running",
+		"helm uninstall --no-hooks",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report %q does not say %q", out, want)
+		}
+	}
+	for _, unwanted := range []string{"kuo-done", "unrelated"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("report %q names %s", out, unwanted)
+		}
+	}
+
+	many := make([]ctrlclient.Object, 0, 25)
+	for i := range 25 {
+		many = append(many, &upgradev1alpha1.KubernetesUpgrade{Name: fmt.Sprintf("up-%02d", i)})
+	}
+	code, out = check(build(many...).Build())
+	if code != 1 || strings.Count(out, "  - KubernetesUpgrade") != maxBlockersShown ||
+		!strings.Contains(out, "...and 5 more") || !strings.Contains(out, "(not started)") {
+		t.Errorf("25 upgrades: exit %d, %q; want 1 and %d of them named, then the count of the rest",
+			code, out, maxBlockersShown)
+	}
+
+	broken := build().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList,
+			opts ...ctrlclient.ListOption) error {
+			if _, ok := list.(*batchv1.JobList); ok {
+				return errors.New("forbidden")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	if code, out := check(broken); code != 1 || !strings.Contains(out, "Could not check") {
+		t.Errorf("unreadable Jobs: exit %d, %q; want 1", code, out)
 	}
 }

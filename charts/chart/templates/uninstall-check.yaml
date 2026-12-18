@@ -1,0 +1,79 @@
+{{- /*
+  Before helm uninstall deletes anything, this Job runs the manager with
+  --check-uninstall, which fails while an upgrade or a running executor Job
+  exists; Helm then stops and deletes nothing. Without the manager, the
+  upgrades' finalizers are never removed, so they could not be deleted and
+  the nodes they cordoned would stay cordoned, and deleting the executor
+  namespace would kill a Job partway through upgrading its node. The
+  report is in the Job's log, and in its Pod's termination message.
+
+  It runs as the manager, which may already read all of that, with the
+  manager's image and pod settings. helm uninstall --no-hooks skips it.
+*/ -}}
+{{- if or (not (hasKey .Values.manager "enabled")) (.Values.manager.enabled) }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "uninstall-check" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/component: uninstall-check
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    helm.sh/hook: pre-delete
+    # A failed check stays, so its log can be read, until the next attempt.
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: uninstall-check
+        app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "kubernetes-upgrade-operator.serviceAccountName" . }}
+      {{- with .Values.manager.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.manager.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.manager.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.manager.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.manager.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.manager.podSecurityContext }}
+      securityContext: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: uninstall-check
+        image: {{ include "kubernetes-upgrade-operator.managerImage" . | quote }}
+        {{- with .Values.manager.image.pullPolicy }}
+        imagePullPolicy: {{ . }}
+        {{- end }}
+        command:
+        - /manager
+        args:
+        - --check-uninstall
+        terminationMessagePolicy: FallbackToLogsOnError
+        {{- with .Values.manager.securityContext }}
+        securityContext: {{ toYaml . | nindent 10 }}
+        {{- end }}
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+{{- end }}

@@ -48,6 +48,21 @@ While held, the upgrade stays in its phase and keeps the lease that lets one upg
 
 A time zone the operator does not know fails an upgrade before it plans anything. Set on an upgrade already running, it holds every batch, with `Reason=InvalidMaintenanceWindow`, until it is fixed. The operator carries its own copy of the time zone database, so the zones it knows do not depend on the image.
 
+## Uninstalling
+
+The operator removes the finalizers on its upgrades, uncordons the nodes it cordoned and releases the upgrade lease. Uninstalled first, it can do none of this: the upgrades could not be deleted and their nodes would stay cordoned. Deleting the executor namespace kills any upgrade Job still running there, partway through kubeadm or a package install on its node. So remove it in this order:
+
+1. Pause every upgrade still running: `kubectl patch kubernetesupgrade <name> --type=merge -p '{"spec":{"paused":true}}'`. No further node is cordoned or upgrade Job started.
+2. Wait for the executor Jobs to finish: `kubectl -n kubernetes-upgrade-operator-executor get jobs` until none is still running.
+3. Delete every `KubernetesUpgrade`, with its node groups: `kubectl delete kubernetesupgrades --all --cascade=foreground --wait`. The operator uncordons the groups' nodes and releases the lease, and the command returns once all are gone.
+4. Uninstall: `helm uninstall kubernetes-upgrade-operator -n kubernetes-upgrade-operator-system`.
+
+Before it deletes anything, `helm uninstall` runs a check, a `pre-delete` hook, that fails while any `KubernetesUpgrade` or `NodeGroupUpgrade` exists or an executor Job is still running. Helm then reports the hook failed and deletes nothing: the operator keeps running, and the release stays, with status `uninstalling`, until `helm uninstall` is run again once nothing is left. The check names what is left in its log: `kubectl -n kubernetes-upgrade-operator-system logs job/kubernetes-upgrade-operator-uninstall-check`. `helm uninstall --no-hooks` skips the check, for a cluster where it cannot run, such as one whose manager image can no longer be pulled.
+
+The CRDs stay, so that uninstalling does not delete anything recorded in them. Delete them by hand once no upgrade is left: `kubectl delete crd kubernetesupgrades.upgrade.k8s-upgrade-operator nodegroupupgrades.upgrade.k8s-upgrade-operator`.
+
+Installed without Helm, nothing checks: follow the same order, then delete what was applied.
+
 ## kubeadm patches
 
 kubeadm applies patches (`kubeadm init --patches`, or `patches.directory` in its configuration) only when it is given them. `kubeadm upgrade` writes each node's static Pod manifests and kubelet configuration again from the cluster configuration, so on a node upgraded without its patches, whatever they changed, such as etcd tuning or extra API server flags, is gone.
