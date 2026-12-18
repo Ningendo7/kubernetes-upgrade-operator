@@ -53,24 +53,40 @@ func publishPhase(ku *upgradev1alpha1.KubernetesUpgrade) {
 	obs.SetPhase(ku.Name, string(phase), since)
 }
 
-// nodeGroupPhaseCounts derives a complete phase->count map from a
-// NodeGroupUpgrade's per-node progress - "complete" meaning every phase
-// present in progress is represented, so a phase that drops to zero is
-// explicitly set to zero rather than left stale (see
-// obs.SetNodeGroupNodesByPhase).
+// nodePhasePending is the metric's phase label for a node that has not
+// started the current pass, whose progress phase is empty.
+const nodePhasePending = "Pending"
+
+// nodeMetricPhases is every phase a node's progress can be in, as the
+// metric labels it.
+var nodeMetricPhases = []string{
+	nodePhasePending,
+	progressQueued,
+	progressDraining,
+	progressDrained,
+	progressUpgrading,
+	progressUpgraded,
+	progressReady,
+	progressFailed,
+	progressAlreadyAtTarget,
+	progressDeferred,
+	progressAwaitingComponents,
+}
+
+// nodeGroupPhaseCounts counts a NodeGroupUpgrade's nodes by phase. Every
+// phase in nodeMetricPhases is present, at zero when no node is in it: the
+// gauge keeps the last value it was given, so a phase that empties, such
+// as Draining once its batch moves on, must be set to zero or it would go
+// on showing nodes that have left it.
 func nodeGroupPhaseCounts(progress []upgradev1alpha1.NodeProgress) map[string]int32 {
-	counts := map[string]int32{}
-	for _, np := range progress {
-		phase := np.Phase
-		if phase == "" {
-			phase = "Pending"
-		}
+	counts := make(map[string]int32, len(nodeMetricPhases))
+	for _, phase := range nodeMetricPhases {
 		counts[phase] = 0
 	}
 	for _, np := range progress {
 		phase := np.Phase
 		if phase == "" {
-			phase = "Pending"
+			phase = nodePhasePending
 		}
 		counts[phase]++
 	}

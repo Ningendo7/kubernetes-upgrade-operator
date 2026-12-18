@@ -18,7 +18,13 @@ package controller
 
 import (
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -183,5 +189,96 @@ func TestPhaseMetrics_FollowOnlyStoredStatus(t *testing.T) {
 	phases, start := publishedPhases(t, ku.Name)
 	if !slices.Equal(phases, []string{"Discovering"}) || start != ku.Status.PhaseTransitionTime.Unix() {
 		t.Errorf("published phases %v since %d, want [Discovering] since %d", phases, start, ku.Status.PhaseTransitionTime.Unix())
+	}
+}
+
+// TestNodeGroupPhaseCounts_PhaseThatEmptiesReadsZero: once a batch moves
+// on, nothing is left in Draining. The gauge keeps whatever it was last
+// set to, so each pass must set the emptied phases to zero.
+func TestNodeGroupPhaseCounts_PhaseThatEmptiesReadsZero(t *testing.T) {
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "metrics-group",
+		Labels: map[string]string{
+			parentLabelKey: "metrics-parent",
+			groupLabelKey:  "workers",
+		},
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: "kubeadm"},
+	}
+	t.Cleanup(func() { obs.DeleteNodeGroupUpgrade("metrics-parent", "workers") })
+	gauge := func(phase string) float64 {
+		return testutil.ToFloat64(obs.NodeGroupNodesByPhase.WithLabelValues("metrics-parent", "workers", "kubeadm", phase))
+	}
+
+	ng.Status.NodeProgress = []upgradev1alpha1.NodeProgress{
+		{Name: "w1", Phase: progressDraining},
+		{Name: "w2", Phase: progressDraining},
+		{Name: "w3"},
+	}
+	recordNodeGroupPhaseCounts(ng)
+	if gauge(progressDraining) != 2 || gauge(nodePhasePending) != 1 {
+		t.Fatalf("Draining %v, Pending %v; want 2 and 1", gauge(progressDraining), gauge(nodePhasePending))
+	}
+
+	ng.Status.NodeProgress = []upgradev1alpha1.NodeProgress{
+		{Name: "w1", Phase: progressReady},
+		{Name: "w2", Phase: progressReady},
+		{Name: "w3", Phase: progressUpgrading},
+	}
+	recordNodeGroupPhaseCounts(ng)
+	want := map[string]float64{progressDraining: 0, nodePhasePending: 0, progressReady: 2, progressUpgrading: 1}
+	for phase, n := range want {
+		if got := gauge(phase); got != n {
+			t.Errorf("%s = %v, want %v", phase, got, n)
+		}
+	}
+}
+
+// TestNodeMetricPhases_ListsEveryProgressPhase: a node phase missing from
+// nodeMetricPhases is never set back to zero once it empties, so every
+// progress* constant in this package must be listed.
+func TestNodeMetricPhases_ListsEveryProgressPhase(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	found := 0
+	for _, path := range files {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range f.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if !strings.HasPrefix(name.Name, "progress") || i >= len(vs.Values) {
+						continue
+					}
+					lit, ok := vs.Values[i].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						continue
+					}
+					found++
+					value, _ := strconv.Unquote(lit.Value)
+					if !slices.Contains(nodeMetricPhases, value) {
+						t.Errorf("%s (%s, in %s) is missing from nodeMetricPhases", name.Name, value, path)
+					}
+				}
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("found no progress* constants; the test is reading the wrong files")
 	}
 }
