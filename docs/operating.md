@@ -48,6 +48,45 @@ While held, the upgrade stays in its phase and keeps the lease that lets one upg
 
 A time zone the operator does not know fails an upgrade before it plans anything. Set on an upgrade already running, it holds every batch, with `Reason=InvalidMaintenanceWindow`, until it is fixed. The operator carries its own copy of the time zone database, so the zones it knows do not depend on the image.
 
+## Monitoring
+
+The manager serves Prometheus metrics, all named `kuo_*`, on port 8443 over HTTPS. A scraper needs a bearer token whose ServiceAccount may `get` `/metrics`; any other caller is refused with 403. The chart's switches, all off by default:
+
+| Value | What it adds |
+|---|---|
+| `prometheus.enabled` | A `ServiceMonitor`, for a Prometheus run by prometheus-operator. |
+| `prometheus.rules.enabled` | A `PrometheusRule` with the alerts below. Separate from `prometheus.enabled`: scraping is harmless, alerts that can page someone are a decision. |
+| `prometheus.labels` | Extra labels on the `ServiceMonitor` and the `PrometheusRule`. kube-prometheus-stack picks up only those matching its selectors, usually `release: <its release name>`. |
+| `prometheus.serviceAccount.name`, `.namespace` | Binds the chart's `metrics-reader` ClusterRole to Prometheus's ServiceAccount, so its scrapes are not refused. |
+| `grafana.dashboard.enabled` | A dashboard `ConfigMap` labeled `grafana_dashboard: "1"`, which kube-prometheus-stack's Grafana sidecar imports. `grafana.dashboard.namespace` puts it where the sidecar looks, if that is not the release namespace. |
+| `certManager.enabled` | A certificate for the metrics endpoint from cert-manager, which the `ServiceMonitor` verifies. Needs cert-manager. |
+
+For a kube-prometheus-stack installed as release `monitoring` in namespace `monitoring`:
+
+```sh
+helm upgrade kubernetes-upgrade-operator oci://ghcr.io/ningendo7/charts/kubernetes-upgrade-operator \
+  --version <version> --namespace kubernetes-upgrade-operator-system --reuse-values \
+  --set prometheus.enabled=true --set prometheus.rules.enabled=true --set grafana.dashboard.enabled=true \
+  --set prometheus.labels.release=monitoring \
+  --set prometheus.serviceAccount.name=monitoring-kube-prometheus-prometheus \
+  --set prometheus.serviceAccount.namespace=monitoring
+```
+
+Without `certManager.enabled`, the manager makes its own certificate when it starts. Nothing can verify it, so the `ServiceMonitor` skips verification, and Prometheus sends its ServiceAccount token to whatever answers at the metrics Service. Taking that token would need control of the Service's endpoints or of the node network. With `certManager.enabled`, a self-signed cert-manager Issuer issues the certificate into the Secret `metrics-server-cert`, the manager serves it and picks up its renewals without restarting, and the `ServiceMonitor` trusts only that certificate's CA. With `networkPolicy.enabled`, only namespaces labeled `metrics: enabled` reach the metrics port, so label Prometheus's namespace.
+
+The `ServiceMonitor` sends the token from a file, `bearerTokenFile`, which a Prometheus that sets `arbitraryFSAccessThroughSMs.deny: true` refuses.
+
+| Alert | Severity | Fires when |
+|---|---|---|
+| `KubernetesUpgradeFailed` | critical | An upgrade has been `Failed` for 2 minutes. It waits for a person; see [recovery.md](recovery.md). |
+| `KubernetesUpgradeStalled` | warning | An upgrade has been in one phase for over 2 hours. Tune the threshold to how long your largest pool takes. |
+| `UpgradeExecutorJobsFailing` | critical | Executor Jobs of one provider and kind have been failing for 10 minutes. |
+| `EtcdQuorumCheckFailing` | critical | The etcd quorum check has failed for 10 minutes, so the control plane is not upgraded. |
+| `UpgradeLeaseStuck` | warning | The upgrade lease has been held for over an hour. |
+| `UpgradeAdapterOperationsErroring` | warning | A provider's calls have been erroring for 15 minutes. |
+
+The rules are [config/prometheus/alerts.yaml](../config/prometheus/alerts.yaml) and the dashboard [config/grafana/dashboard.json](../config/grafana/dashboard.json); the chart ships copies of both. Installed without Helm, uncomment `- ../prometheus` in `config/default/kustomization.yaml` for the `ServiceMonitor` and the rules, which then get the install's namespace and name prefix, and import the dashboard into Grafana. `make test-alerts` runs the rules' unit tests in [test/alerts](../test/alerts).
+
 ## Uninstalling
 
 The operator removes the finalizers on its upgrades, uncordons the nodes it cordoned and releases the upgrade lease. Uninstalled first, it can do none of this: the upgrades could not be deleted and their nodes would stay cordoned. Deleting the executor namespace kills any upgrade Job still running there, partway through kubeadm or a package install on its node. So remove it in this order:

@@ -1,0 +1,195 @@
+# Unit tests for the chart's PrometheusRule, run by hack/test-alert-rules.sh
+# against the rules as the chart renders them.
+#
+# Series carry the labels a ServiceMonitor scrape adds. namespace is the
+# operator's own: KubernetesUpgrades are cluster-scoped, so an alert names
+# an upgrade by its name alone.
+rule_files:
+  - rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # --- KubernetesUpgradeFailed
+  - name: failed, after it has stayed failed for 2m
+    interval: 1m
+    input_series:
+      - series: 'kuo_kubernetesupgrade_phase_info{job="m",namespace="kuo-system",pod="m-0",name="u1",phase="Failed"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: KubernetesUpgradeFailed
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: KubernetesUpgradeFailed
+        exp_alerts:
+          - exp_labels: {severity: critical, job: m, namespace: kuo-system, pod: m-0, name: u1, phase: Failed}
+            exp_annotations:
+              summary: "KubernetesUpgrade u1 is Failed"
+              description: >-
+                This operator does not roll back or resume by itself. A
+                failed upgrade ignores edits and stays failed until a human
+                finds the cause in its status.message, status.conditions and
+                child NodeGroupUpgrade objects, fixes it, then deletes the
+                KubernetesUpgrade and creates it again.
+              runbook_url: https://github.com/Ningendo7/kubernetes-upgrade-operator/blob/main/docs/recovery.md
+
+  - name: failed, not for another phase
+    interval: 1m
+    input_series:
+      - series: 'kuo_kubernetesupgrade_phase_info{job="m",namespace="kuo-system",pod="m-0",name="u1",phase="WorkersUpgrade"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: KubernetesUpgradeFailed
+        exp_alerts: []
+
+  # --- KubernetesUpgradeStalled
+  # The phase began at the epoch, so time() is how long it has run.
+  - name: stalled, 2h in one phase and 15m more
+    interval: 1m
+    input_series:
+      - series: 'kuo_kubernetesupgrade_phase_start_timestamp_seconds{job="m",namespace="kuo-system",pod="m-0",name="u1"}'
+        values: '0x200'
+      - series: 'kuo_kubernetesupgrade_phase_info{job="m",namespace="kuo-system",pod="m-0",name="u1",phase="WorkersUpgrade"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 2h10m
+        alertname: KubernetesUpgradeStalled
+        exp_alerts: []
+      - eval_time: 2h20m
+        alertname: KubernetesUpgradeStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, job: m, namespace: kuo-system, pod: m-0, name: u1}
+            exp_annotations:
+              summary: "KubernetesUpgrade u1 has been in one phase for over 2h"
+              description: >-
+                The upgrade has not changed phase in a long time. On a large
+                fleet WorkersUpgrade can legitimately run for hours, so treat
+                7200s as a starting point and tune it per environment. If it
+                is genuinely stuck, look for a paused group (condition
+                GroupPaused), a control-plane precheck that never passes, a
+                drain blocked indefinitely by a PodDisruptionBudget, or an
+                executor Job stuck retrying.
+              runbook_url: https://github.com/Ningendo7/kubernetes-upgrade-operator/blob/main/docs/recovery.md#an-upgrade-that-is-not-moving
+
+  - name: stalled, not once Complete or Failed
+    interval: 1m
+    input_series:
+      - series: 'kuo_kubernetesupgrade_phase_start_timestamp_seconds{job="m",namespace="kuo-system",pod="m-0",name="done"}'
+        values: '0x200'
+      - series: 'kuo_kubernetesupgrade_phase_info{job="m",namespace="kuo-system",pod="m-0",name="done",phase="Complete"}'
+        values: '1x200'
+      - series: 'kuo_kubernetesupgrade_phase_start_timestamp_seconds{job="m",namespace="kuo-system",pod="m-0",name="broken"}'
+        values: '0x200'
+      - series: 'kuo_kubernetesupgrade_phase_info{job="m",namespace="kuo-system",pod="m-0",name="broken",phase="Failed"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: KubernetesUpgradeStalled
+        exp_alerts: []
+
+  # A scrape through another target labels the series differently; the
+  # upgrade is still the one its name gives.
+  - name: stalled, not once Complete, whatever other labels the series carry
+    interval: 1m
+    input_series:
+      - series: 'kuo_kubernetesupgrade_phase_start_timestamp_seconds{job="m",namespace="kuo-system",pod="m-1",name="done"}'
+        values: '0x200'
+      - series: 'kuo_kubernetesupgrade_phase_info{job="m",namespace="other",pod="m-0",name="done",phase="Complete"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: KubernetesUpgradeStalled
+        exp_alerts: []
+
+  # --- UpgradeExecutorJobsFailing
+  - name: executor jobs, failing for 10m
+    interval: 1m
+    input_series:
+      - series: 'kuo_executor_job_total{job="m",namespace="kuo-system",pod="m-0",provider="kubeadm",kind="upgrade",outcome="failed"}'
+        values: '0+1x40'
+      - series: 'kuo_executor_job_total{job="m",namespace="kuo-system",pod="m-0",provider="kubeadm",kind="upgrade",outcome="succeeded"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: UpgradeExecutorJobsFailing
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: UpgradeExecutorJobsFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, provider: kubeadm, kind: upgrade}
+            exp_annotations:
+              summary: "kubeadm upgrade executor Jobs are failing"
+              description: >-
+                The privileged, node-pinned Jobs this operator uses to
+                actually mutate/read host state (see SECURITY.md) have been
+                failing for 10m. No upgrade for this provider can make
+                progress while this persists. Inspect a recent failed Job's
+                pod logs in the executor namespace for the specific error.
+
+  - name: executor jobs, only successes
+    interval: 1m
+    input_series:
+      - series: 'kuo_executor_job_total{job="m",namespace="kuo-system",pod="m-0",provider="kubeadm",kind="upgrade",outcome="failed"}'
+        values: '0x40'
+      - series: 'kuo_executor_job_total{job="m",namespace="kuo-system",pod="m-0",provider="kubeadm",kind="upgrade",outcome="succeeded"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: UpgradeExecutorJobsFailing
+        exp_alerts: []
+
+  # --- EtcdQuorumCheckFailing
+  - name: etcd quorum, unhealthy for 10m
+    interval: 1m
+    input_series:
+      - series: 'kuo_etcd_quorum_healthy{job="m",namespace="kuo-system",pod="m-0",method="endpoint-health"}'
+        values: '1 1 0x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: EtcdQuorumCheckFailing
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: EtcdQuorumCheckFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: m, namespace: kuo-system, pod: m-0, method: endpoint-health}
+            exp_annotations:
+              summary: "etcd quorum check (endpoint-health) has reported unhealthy for 10m"
+              description: >-
+                A control-plane upgrade will not proceed past this gate while
+                it fails, and a sustained failure may mean genuine etcd
+                trouble rather than a transient. Check etcd pod health and
+                member list on the control-plane nodes directly.
+
+  - name: etcd quorum, a blip while the apiserver restarts
+    interval: 1m
+    input_series:
+      - series: 'kuo_etcd_quorum_healthy{job="m",namespace="kuo-system",pod="m-0",method="endpoint-health"}'
+        values: '1 1 0 1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: EtcdQuorumCheckFailing
+        exp_alerts: []
+
+  # --- UpgradeAdapterOperationsErroring
+  - name: adapter, erroring for 15m
+    interval: 1m
+    input_series:
+      - series: 'kuo_adapter_operation_total{job="m",namespace="kuo-system",pod="m-0",provider="kubeadm",operation="PollBatch",outcome="error"}'
+        values: '0+1x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: UpgradeAdapterOperationsErroring
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: UpgradeAdapterOperationsErroring
+        exp_alerts:
+          - exp_labels: {severity: warning, provider: kubeadm, operation: PollBatch}
+            exp_annotations:
+              summary: "kubeadm adapter PollBatch calls have been erroring for 15m"
+              description: >-
+                Lower-signal than UpgradeExecutorJobsFailing (adapter errors
+                usually also surface there or as a stalled phase), but a
+                sustained rate points at a provider-integration problem -
+                cloud API reachability, credentials, or a bug in the adapter.

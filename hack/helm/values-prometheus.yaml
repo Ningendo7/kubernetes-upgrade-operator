@@ -1,0 +1,15 @@
+  ## Extra labels on the ServiceMonitor and the PrometheusRule.
+  ## kube-prometheus-stack only picks up those matching its selectors,
+  ## usually release: <its release name>.
+  labels: {}
+  ## PrometheusRule with the operator's alerts (docs/operating.md).
+  ## Separate from enabled: scraping is harmless, alerts that can page
+  ## someone are a decision.
+  rules:
+    enabled: false
+  ## Prometheus's own ServiceAccount. Secure metrics (the default) answer 403
+  ## until the scraper may read them; this binds the chart's metrics-reader
+  ## ClusterRole to that ServiceAccount.
+  serviceAccount:
+    name: ""
+    namespace: ""

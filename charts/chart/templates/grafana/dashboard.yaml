@@ -1,0 +1,23 @@
+{{- /*
+  The dashboard is config/grafana/dashboard.json, which make helm-generate
+  copies to files/dashboard.json. Read raw rather than rendered: its legend
+  templates are for Grafana.
+*/ -}}
+{{- if .Values.grafana.dashboard.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: Kubernetes Upgrade Operator
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "dashboard" "context" $) }}
+  namespace: {{ .Values.grafana.dashboard.namespace | default .Release.Namespace }}
+data:
+  kubernetes-upgrade-operator.json: |-
+{{ .Files.Get "files/dashboard.json" | required "files/dashboard.json is missing; run make helm-generate." | indent 4 }}
+{{- end }}

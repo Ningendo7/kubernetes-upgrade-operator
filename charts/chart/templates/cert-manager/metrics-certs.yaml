@@ -1,0 +1,31 @@
+{{- /*
+  The metrics endpoint's certificate, mounted into the manager (which reads
+  it with --metrics-cert-path and picks up renewals) and trusted by the
+  ServiceMonitor through ca.crt in the same Secret. The Secret's name is the
+  one the ServiceMonitor names.
+*/ -}}
+{{- if and .Values.certManager.enabled .Values.metrics.enabled .Values.metrics.secure }}
+{{- $service := include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "controller-manager-metrics-service" "context" $) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "metrics-certs" "context" $) }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  # Some TLS clients refuse a certificate with an empty subject. The
+  # service name is too long for a common name (64 characters at most), and
+  # clients match the DNS names below instead.
+  commonName: {{ include "kubernetes-upgrade-operator.name" . | trunc 56 }}-metrics
+  dnsNames:
+  - {{ $service }}.{{ .Release.Namespace }}.svc
+  - {{ $service }}.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "selfsigned-issuer" "context" $) }}
+  secretName: metrics-server-cert
+{{- end }}

@@ -37,6 +37,7 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 - **Images:** a release's chart runs that release's images, `ghcr.io/ningendo7/kubernetes-upgrade-operator` and `ghcr.io/ningendo7/kubernetes-upgrade-operator-executor`, both tagged `v<version>` and selected by digest as well, so moving the tag later cannot change what an install runs. `manager.image` sets the manager and `executor.image` the executor. The executor's tag follows the manager's unless set, so both come from one release. Setting either tag drops the release's digests, since that selects another image. The chart in the repository (`./charts/chart`) is version `0.0.0-dev` and defaults both to `latest`.
 - **Verifying a release:** both images and the chart are signed with cosign; see [SECURITY.md](SECURITY.md#verifying-a-release).
 - **Settings:** `manager.envOverrides` sets the manager's environment, for example `KUBEADM_IGNORE_PREFLIGHT_ERRORS`, `KUBEADM_PATCHES_DIR` for a cluster set up with kubeadm patches (see [docs/operating.md](docs/operating.md#kubeadm-patches)), `ETCD_SNAPSHOT_KEEP_OTHERS` for how many etcd snapshots of earlier upgrades each control-plane node keeps (see [docs/operating.md](docs/operating.md#etcd-snapshots)), or the download mirrors described in SECURITY.md.
+- **Monitoring:** a `ServiceMonitor`, alert rules and a Grafana dashboard, each off by default, and a cert-manager certificate so Prometheus can verify the metrics endpoint; see [docs/operating.md](docs/operating.md#monitoring).
 - **Without Helm:** each GitHub Release attaches `install.yaml`, the same objects with that release's images, by tag and digest: `kubectl apply -f install.yaml`. From a checkout, `kustomize build config/executor` and `kustomize build config/default` produce them; apply both.
 
 ## Provider support
@@ -55,7 +56,6 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 - Kubelets installed from RPM packages: preflight refuses such a node before any node changes.
 - Windows nodes, virtual kubelets and EKS Fargate nodes. Every upgrade leaves them out, and they keep their version; `status.excludedNodes` lists them. An upgrade whose target would leave one more minor versions behind the control plane than a kubelet may be fails before touching any node.
 - Rolling back: a failed upgrade stops and waits for a human, and is retried by deleting it and creating it again. Restoring etcd from the snapshots the operator takes is a manual procedure. [docs/recovery.md](docs/recovery.md) covers both.
-- The chart ships no Prometheus alert rules or Grafana dashboard. Both are in `config/prometheus` and `config/grafana`.
 - The API is `v1alpha1` and may change between releases without a migration.
 
 Running upgrades without clients noticing depends partly on the load balancer and the workloads; see [docs/operating.md](docs/operating.md). When an upgrade fails or stops moving, see [docs/recovery.md](docs/recovery.md).

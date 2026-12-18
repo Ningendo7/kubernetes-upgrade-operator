@@ -18,7 +18,7 @@
 # cannot change what runs in a job that holds a registry login.
 #
 # Usage: hack/install-tool.sh <tool> [<dest dir>]   (default /usr/local/bin)
-# Tools: helm kind actionlint trivy
+# Tools: helm kind promtool actionlint trivy
 #
 # To bump a tool, change its version and take the new checksums from the
 # publisher's own checksum file (named in the comment on each tool); never
@@ -72,6 +72,18 @@ select_tool() {
 		linux_arm64) sha256=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2 ;;
 		darwin_amd64) sha256=5a99f26f57246dc9319dd294803313197a0f34d33c525b3ea8b655db5916ece0 ;;
 		darwin_arm64) sha256=0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f ;;
+		esac
+		;;
+	promtool)
+		# sha256sums.txt on the GitHub release
+		version=3.15.0
+		url="https://github.com/prometheus/prometheus/releases/download/v${version}/prometheus-${version}.${os}-${arch}.tar.gz"
+		member="prometheus-${version}.${os}-${arch}/promtool"
+		case "$platform" in
+		linux_amd64) sha256=2a542df32eac02ee17b9d844fb2aa1de00dafa5476579ba8a3ba862e9d572ea0 ;;
+		linux_arm64) sha256=f1f90ec08e849d494ca66c611470afc50192f0355f1a61c33f2cbde02d067823 ;;
+		darwin_amd64) sha256=2d79e744c2d7e505db936fbc898e05abc74fcb6e437c25befd26e9c9f00aa58b ;;
+		darwin_arm64) sha256=920df4d17e78b3b0175af144eb318b0c74d1cf7b1d1251b326966f0e81977260 ;;
 		esac
 		;;
 	actionlint)

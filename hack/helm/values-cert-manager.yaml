@@ -1,0 +1,4 @@
+## Issues the metrics endpoint's certificate from a self-signed cert-manager
+## Issuer, and the ServiceMonitor verifies the endpoint against it. Without
+## it the manager makes its own certificate, which nothing can verify, and
+## the ServiceMonitor skips verification. Requires cert-manager.

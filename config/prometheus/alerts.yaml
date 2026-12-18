@@ -30,7 +30,7 @@ spec:
           labels:
             severity: critical
           annotations:
-            summary: "KubernetesUpgrade {{ $labels.namespace }}/{{ $labels.name }} is {{ $labels.phase }}"
+            summary: "KubernetesUpgrade {{ $labels.name }} is {{ $labels.phase }}"
             description: >-
               This operator does not roll back or resume by itself. A
               failed upgrade ignores edits and stays failed until a human
@@ -45,13 +45,13 @@ spec:
           # timestamp keeps aging harmlessly).
           expr: |
             (time() - kuo_kubernetesupgrade_phase_start_timestamp_seconds > 7200)
-            unless on(namespace, name)
+            unless on(name)
             kuo_kubernetesupgrade_phase_info{phase=~"Complete|Failed"}
           for: 15m
           labels:
             severity: warning
           annotations:
-            summary: "KubernetesUpgrade {{ $labels.namespace }}/{{ $labels.name }} has been in one phase for over 2h"
+            summary: "KubernetesUpgrade {{ $labels.name }} has been in one phase for over 2h"
             description: >-
               The upgrade has not changed phase in a long time. On a large
               fleet WorkersUpgrade can legitimately run for hours, so treat

@@ -198,7 +198,10 @@ metrics:
   secure: true
 
 ## Cert-manager integration for TLS certificates.
-## Required for webhook certificates and metrics endpoint certificates.
+## Issues the metrics endpoint's certificate from a self-signed cert-manager
+## Issuer, and the ServiceMonitor verifies the endpoint against it. Without
+## it the manager makes its own certificate, which nothing can verify, and
+## the ServiceMonitor skips verification. Requires cert-manager.
 ##
 certManager:
   enabled: false
@@ -208,6 +211,21 @@ certManager:
 ##
 prometheus:
   enabled: false
+  ## Extra labels on the ServiceMonitor and the PrometheusRule.
+  ## kube-prometheus-stack only picks up those matching its selectors,
+  ## usually release: <its release name>.
+  labels: {}
+  ## PrometheusRule with the operator's alerts (docs/operating.md).
+  ## Separate from enabled: scraping is harmless, alerts that can page
+  ## someone are a decision.
+  rules:
+    enabled: false
+  ## Prometheus's own ServiceAccount. Secure metrics (the default) answer 403
+  ## until the scraper may read them; this binds the chart's metrics-reader
+  ## ClusterRole to that ServiceAccount.
+  serviceAccount:
+    name: ""
+    namespace: ""
 
 ## Network policies for controlling traffic flow.
 ## Enable to restrict ingress to the controller manager.
@@ -231,3 +249,13 @@ executor:
     ## a tag is set here or on the manager.
     ##
     # digest: ""
+
+## Grafana dashboard, as a ConfigMap labeled grafana_dashboard: "1" for the
+## Grafana sidecar (as kube-prometheus-stack runs it) to import.
+##
+grafana:
+  dashboard:
+    enabled: false
+    # Namespace for the ConfigMap, when the sidecar does not search the
+    # release namespace. Defaults to the release namespace.
+    namespace: ""

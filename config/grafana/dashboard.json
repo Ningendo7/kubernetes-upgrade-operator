@@ -50,16 +50,16 @@
       "gridPos": { "h": 7, "w": 14, "x": 10, "y": 1 },
       "options": { "showHeader": true },
       "targets": [
-        { "expr": "time() - kuo_kubernetesupgrade_phase_start_timestamp_seconds", "format": "table", "instant": true, "refId": "A" },
-        { "expr": "kuo_kubernetesupgrade_phase_info", "format": "table", "instant": true, "refId": "B" }
+        { "expr": "max by (name) (time() - kuo_kubernetesupgrade_phase_start_timestamp_seconds)", "format": "table", "instant": true, "refId": "A" },
+        { "expr": "max by (name, phase) (kuo_kubernetesupgrade_phase_info)", "format": "table", "instant": true, "refId": "B" }
       ],
       "transformations": [
         { "id": "merge", "options": {} },
         {
           "id": "organize",
           "options": {
-            "excludeByName": { "Time": true, "__name__": true, "Value #B": true, "job": true, "instance": true, "container": true, "endpoint": true, "namespace 2": true, "name 2": true },
-            "renameByName": { "Value #A": "seconds in phase", "namespace 1": "namespace", "name 1": "name" }
+            "excludeByName": { "Time": true, "Value #B": true },
+            "renameByName": { "Value #A": "seconds in phase" }
           }
         }
       ]

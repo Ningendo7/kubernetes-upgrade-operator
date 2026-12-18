@@ -1,0 +1,10 @@
+
+## Grafana dashboard, as a ConfigMap labeled grafana_dashboard: "1" for the
+## Grafana sidecar (as kube-prometheus-stack runs it) to import.
+##
+grafana:
+  dashboard:
+    enabled: false
+    # Namespace for the ConfigMap, when the sidecar does not search the
+    # release namespace. Defaults to the release namespace.
+    namespace: ""

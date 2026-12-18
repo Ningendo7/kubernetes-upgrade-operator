@@ -168,6 +168,10 @@ shellcheck: ## Lint the executor, hack and test shell scripts
 		$(CONTAINER_TOOL) run --rm -v "$(CURDIR):/mnt:ro" -w /mnt koalaman/shellcheck:$(SHELLCHECK_VERSION) $(SHELL_SCRIPTS); \
 	fi
 
+.PHONY: test-alerts
+test-alerts: ## Unit-test the alert rules the chart renders (needs helm and promtool; hack/install-tool.sh installs both)
+	hack/test-alert-rules.sh
+
 ##@ Build
 
 .PHONY: build
@@ -414,6 +418,24 @@ helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in ch
 	@# operator watches nodes and two cluster-scoped kinds. The value is
 	@# dropped; templates/validate.yaml fails a release that sets it.
 	sed -i '/^  ## RBAC resource scope$$/,/^$$/d' charts/chart/values.yaml
+	@# Alerts and dashboard: the plugin knows the ServiceMonitor but not
+	@# these. Their templates read copies of the files in config/, so the
+	@# chart and the kustomize install ship the same ones.
+	mkdir -p charts/chart/files
+	cp config/prometheus/alerts.yaml config/grafana/dashboard.json charts/chart/files/
+	sed -i -e '/^prometheus:$$/,/^$$/{' -e '/^  enabled: false$$/r hack/helm/values-prometheus.yaml' -e '}' charts/chart/values.yaml
+	cat hack/helm/values-grafana.yaml >> charts/chart/values.yaml
+	sed -i '/^    control-plane: controller-manager$$/r hack/helm/monitor-labels.yaml' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
+	@# certManager.enabled: the plugin only wires cert-manager when
+	@# config/default enables it, which would make it a requirement of the
+	@# kustomize install. The chart adds the Issuer and Certificate
+	@# (templates/cert-manager) and mounts the certificate here. The
+	@# ServiceMonitor needs only the CA, not the server's key.
+	sed -i -e '/^## Required for webhook certificates and metrics endpoint certificates.$$/r hack/helm/values-cert-manager.yaml' -e '//d' charts/chart/values.yaml
+	sed -i '/^        - --health-probe-bind-address=:8081$$/r hack/helm/manager-metrics-cert-arg.yaml' charts/chart/templates/manager/manager.yaml
+	sed -i '/^        volumeMounts:$$/r hack/helm/manager-metrics-cert-mount.yaml' charts/chart/templates/manager/manager.yaml
+	sed -i -e '/^        \[\]$$/d' -e '/^      volumes:$$/r hack/helm/manager-metrics-cert-volume.yaml' charts/chart/templates/manager/manager.yaml
+	sed -i '/^      cert:$$/,/^        key: tls.key$$/d' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
 
 .PHONY: install-helm
 install-helm: ## Install the latest version of Helm.

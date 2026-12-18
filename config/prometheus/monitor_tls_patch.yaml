@@ -1,5 +1,6 @@
 # Patch for Prometheus ServiceMonitor to enable secure TLS configuration
-# using certificates managed by cert-manager
+# using certificates managed by cert-manager. Verifying the server needs
+# only its CA; the server's key stays with the server.
 - op: replace
   path: /spec/endpoints/0/tlsConfig
   value:
@@ -10,10 +11,3 @@
       secret:
         name: metrics-server-cert
         key: ca.crt
-    cert:
-      secret:
-        name: metrics-server-cert
-        key: tls.crt
-    keySecret:
-      name: metrics-server-cert
-      key: tls.key

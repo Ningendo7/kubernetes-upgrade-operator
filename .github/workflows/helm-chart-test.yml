@@ -40,6 +40,50 @@ jobs:
       - name: Lint Helm Chart
         run: helm lint ./charts/chart
 
+      - name: Install promtool
+        run: hack/install-tool.sh promtool
+
+      - name: Unit-test the alert rules the chart renders
+        run: hack/test-alert-rules.sh
+
+      # Each monitoring switch adds only its own objects, and the dashboard
+      # reaches Grafana as config/ has it, its legend templates untouched.
+      - name: The monitoring switches render what they say
+        run: |
+          off=$(helm template t ./charts/chart)
+          for k in PrometheusRule ServiceMonitor Certificate Issuer; do
+            if grep -q "^kind: $k$" <<<"$off"; then echo "$k rendered by default"; exit 1; fi
+          done
+          if grep -q 'metrics-reader-prometheus\|grafana_dashboard\|metrics-cert' <<<"$off"; then
+            echo "a monitoring object rendered by default"; exit 1
+          fi
+
+          rules=$(helm template t ./charts/chart --set prometheus.rules.enabled=true --set prometheus.labels.release=kps \
+            -s templates/prometheus/alert-rules.yaml)
+          [ "$(grep -c -- '- alert: ' <<<"$rules")" -eq "$(grep -c -- '- alert: ' config/prometheus/alerts.yaml)" ]
+          grep -q 'release: kps' <<<"$rules"
+
+          helm template t ./charts/chart --set grafana.dashboard.enabled=true -s templates/grafana/dashboard.yaml \
+            | sed -n '/^  kubernetes-upgrade-operator.json: |-$/,$p' | sed '1d; s/^    //; /^$/d' \
+            | diff - <(sed '/^$/d' config/grafana/dashboard.json)
+
+          plain=$(helm template t ./charts/chart --set prometheus.enabled=true \
+            -s templates/prometheus/controller-manager-metrics-monitor.yaml)
+          grep -q 'insecureSkipVerify: true' <<<"$plain"
+
+          tls=$(helm template t ./charts/chart -n ops --set prometheus.enabled=true --set certManager.enabled=true)
+          if grep -q 'insecureSkipVerify\|keySecret' <<<"$tls"; then echo "TLS not verified, or the key handed out"; exit 1; fi
+          server=$(sed -n 's/^ *serverName: //p' <<<"$tls")
+          grep -q -- "- $server$" <<<"$tls"
+          grep -q -- '- --metrics-cert-path=/tmp/k8s-metrics-server/metrics-certs' <<<"$tls"
+          grep -q 'secretName: metrics-server-cert' <<<"$tls"
+
+          if helm template t ./charts/chart --set prometheus.serviceAccount.name=p >/dev/null; then
+            echo "rendered a binding with no namespace"; exit 1
+          fi
+          helm template t ./charts/chart --set prometheus.serviceAccount.name=p \
+            --set prometheus.serviceAccount.namespace=monitoring | grep -q 'name: t-kubernetes-upgrade-operator-metrics-reader-prometheus'
+
       - name: The executor namespace and ServiceAccount render as in config/executor
         run: |
           out=$(helm template t ./charts/chart -n kubernetes-upgrade-operator-system -s templates/executor/executor.yaml)
@@ -164,6 +208,38 @@ jobs:
             sleep 1
           done
           echo "the standby $standby did not take the lease from $leader"; exit 1
+
+      # With certManager.enabled, a scraper that trusts only the issued CA
+      # reaches the metrics, and only as a ServiceAccount the chart bound to
+      # metrics-reader. The manifest is checked against the digest GitHub
+      # records for the release asset.
+      - name: Metrics are served with a certificate a scraper can verify
+        run: |
+          ns=kubernetes-upgrade-operator-system
+          curl -fsSLo cert-manager.yaml \
+            https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
+          echo "31988d40b809e2a07393c3fbcb954601bc262fb50e2c6bfb394f8acf57a348fd  cert-manager.yaml" | sha256sum -c -
+          kubectl apply -f cert-manager.yaml
+          kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=180s
+          kubectl -n default create serviceaccount scraper
+          kubectl -n default create serviceaccount nobody
+          make helm-deploy HELM_EXTRA_ARGS="--set certManager.enabled=true \
+            --set prometheus.serviceAccount.name=scraper --set prometheus.serviceAccount.namespace=default"
+          kubectl -n "$ns" get secret metrics-server-cert -o jsonpath='{.data.ca\.crt}' | base64 -d >ca.crt
+          svc=kubernetes-upgrade-operator-controller-manager-metrics-service
+          kubectl -n "$ns" port-forward "service/$svc" 18443:8443 & pf=$!
+          trap 'kill $pf' EXIT
+          sleep 3
+          host="$svc.$ns.svc"
+          status() {
+            curl -sS --cacert ca.crt --resolve "$host:18443:127.0.0.1" -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $(kubectl -n default create token "$1")" "https://$host:18443/metrics"
+          }
+          [ "$(status scraper)" = 200 ] || { echo "the bound scraper could not read the metrics"; exit 1; }
+          [ "$(status nobody)" = 403 ] || { echo "an unbound ServiceAccount was not refused"; exit 1; }
+          if curl -sS --resolve "$host:18443:127.0.0.1" -o /dev/null "https://$host:18443/metrics"; then
+            echo "the certificate verified without the issued CA"; exit 1
+          fi
 
       # The pre-delete hook leaves the release as it was while an upgrade
       # exists, and names it; once the upgrades are gone it lets Helm
