@@ -91,7 +91,7 @@ func (r *NodeGroupUpgradeReconciler) resetForNewHop(ctx context.Context,
 	if !needsReset(ng) {
 		return false, nil
 	}
-	logf.FromContext(ctx).Info("group previously completed a different target version, resetting for the new hop",
+	logf.FromContext(ctx).Info("Resetting NodeGroupUpgrade completed at another target version for the new hop",
 		"previousTarget", ng.Status.NodeProgress[0].ToVersion, "newTarget", ng.Spec.TargetVersion)
 	ng.Status.Phase = ""
 	ng.Status.Stage = ""

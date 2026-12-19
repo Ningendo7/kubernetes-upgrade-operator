@@ -99,7 +99,7 @@ func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, k
 			return ctrl.Result{}, fmt.Errorf("comparing versions for group %q: %w", group.Name, err)
 		}
 		if cmp < 0 {
-			log.Info("group has not yet reached this hops target, continuing",
+			log.Info("Node group not yet at the hop target, discovering again for the next hop",
 				"group", group.Name, "current", current, "target", hopTarget)
 			r.waits.Clear(postcheckHoldKey(ku))
 			setKUPhase(ku, upgradev1alpha1.PhaseDiscovering)

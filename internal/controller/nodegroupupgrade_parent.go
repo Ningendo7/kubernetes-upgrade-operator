@@ -132,7 +132,7 @@ func (r *NodeGroupUpgradeReconciler) mayRun(ctx context.Context, ng *upgradev1al
 		}
 	}
 	if orphaned != "" {
-		log.V(1).Info("group has no KubernetesUpgrade, skipping reconciliation")
+		log.V(1).Info("NodeGroupUpgrade has no KubernetesUpgrade, skipping reconciliation")
 		return false, nil
 	}
 
@@ -146,7 +146,7 @@ func (r *NodeGroupUpgradeReconciler) mayRun(ctx context.Context, ng *upgradev1al
 		}
 	}
 	if ng.Spec.Paused || pausedParent != "" {
-		log.V(1).Info("group is paused, skipping reconciliation")
+		log.V(1).Info("NodeGroupUpgrade paused, skipping reconciliation")
 		// Time spent paused is a human's choice, not a sign of trouble, so
 		// it must not count toward a precheck or verification timeout.
 		if endWait(ng) {
@@ -155,7 +155,7 @@ func (r *NodeGroupUpgradeReconciler) mayRun(ctx context.Context, ng *upgradev1al
 		return false, nil
 	}
 	if ng.Spec.Hold {
-		log.V(1).Info("held by parent KubernetesUpgrade, waiting")
+		log.V(1).Info("NodeGroupUpgrade held by its KubernetesUpgrade, waiting")
 		return false, nil
 	}
 	return true, nil

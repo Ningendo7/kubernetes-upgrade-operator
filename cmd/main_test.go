@@ -17,21 +17,32 @@ limitations under the License.
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr/funcr"
 	batchv1 "k8s.io/api/batch/v1"
@@ -42,6 +53,7 @@ import (
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/yaml"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -415,4 +427,124 @@ func TestUninstallCheck(t *testing.T) {
 	if code, out := check(broken); code != 1 || !strings.Contains(out, "Could not check") {
 		t.Errorf("unreadable Jobs: exit %d, %q; want 1", code, out)
 	}
+}
+
+// TestLogOptions_JSONUnlessDevel: by default each line is one JSON object
+// and debug messages are dropped, for a log pipeline to parse; --zap-devel
+// gives console lines that include them.
+func TestLogOptions_JSONUnlessDevel(t *testing.T) {
+	logs := func(args ...string) []string {
+		flags := flag.NewFlagSet("manager", flag.ContinueOnError)
+		opts := logOptions(flags)
+		if err := flags.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		log := zap.New(zap.UseFlagOptions(opts), zap.WriteTo(&buf))
+		log.Info("Started manager", "name", "kuo")
+		log.V(1).Info("Checked Node")
+		return strings.Split(strings.TrimSpace(buf.String()), "\n")
+	}
+
+	lines := logs()
+	if len(lines) != 1 {
+		t.Fatalf("default logs %q, want only the info line", lines)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil ||
+		entry["msg"] != "Started manager" || entry["name"] != "kuo" {
+		t.Errorf("default log line %q is not a JSON object with the message and its values: %v", lines[0], err)
+	}
+
+	lines = logs("--zap-devel")
+	if len(lines) != 2 || !strings.Contains(lines[1], "Checked Node") {
+		t.Fatalf("--zap-devel logs %q, want the info and the debug line", lines)
+	}
+	if json.Valid([]byte(lines[0])) {
+		t.Errorf("--zap-devel log line %q is JSON, want console output", lines[0])
+	}
+}
+
+// TestLogMessages_FollowStyle: every message passed to Info or Error in
+// the operator's code starts with a capital letter and has no closing
+// period, as the Kubernetes logging guidelines ask, so logs from every part
+// of the operator read alike.
+func TestLogMessages_FollowStyle(t *testing.T) {
+	fset := token.NewFileSet()
+	var checked int
+	for _, dir := range []string{"../cmd", "../internal", "../pkg"} {
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+				return err
+			}
+			f, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				return err
+			}
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				msgArg := map[string]int{"Info": 0, "Error": 1}
+				i, ok := msgArg[sel.Sel.Name]
+				if !ok || len(call.Args) <= i {
+					return true
+				}
+				first, last := stringEnds(call.Args[i])
+				if first == "" {
+					return true
+				}
+				checked++
+				if r, _ := utf8.DecodeRuneInString(first); !unicode.IsUpper(r) {
+					t.Errorf("%s: log message %q starts lower-case", fset.Position(call.Pos()), first)
+				}
+				if strings.HasSuffix(last, ".") {
+					t.Errorf("%s: log message %q ends with a period", fset.Position(call.Pos()), last)
+				}
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if checked < 50 {
+		t.Errorf("checked only %d log messages, so the scan is missing the operator's log calls", checked)
+	}
+}
+
+// stringEnds returns the first and last string literals of a message
+// written as one literal or as literals joined with +, unquoted; "" when it
+// is not a string literal.
+func stringEnds(e ast.Expr) (first, last string) {
+	switch e := e.(type) {
+	case *ast.BasicLit:
+		if e.Kind != token.STRING {
+			return "", ""
+		}
+		s, err := strconv.Unquote(e.Value)
+		if err != nil {
+			return "", ""
+		}
+		return s, s
+	case *ast.BinaryExpr:
+		if e.Op != token.ADD {
+			return "", ""
+		}
+		first, _ = stringEnds(e.X)
+		_, last = stringEnds(e.Y)
+		if first == "" || last == "" {
+			return "", ""
+		}
+		return first, last
+	case *ast.ParenExpr:
+		return stringEnds(e.X)
+	}
+	return "", ""
 }

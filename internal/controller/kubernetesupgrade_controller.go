@@ -186,7 +186,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 		}
 	}
 	if ku.Spec.Paused {
-		log.V(1).Info("upgrade is paused, skipping reconciliation")
+		log.V(1).Info("KubernetesUpgrade paused, skipping reconciliation")
 		return ctrl.Result{}, nil
 	}
 	if err := r.markBatchHold(ctx, &ku); err != nil {
@@ -230,7 +230,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 	case upgradev1alpha1.PhasePostchecks:
 		return r.reconcilePostchecks(ctx, &ku)
 	default:
-		log.Info("unknown phase, taking no action", "phase", ku.Status.Phase)
+		log.Info("KubernetesUpgrade in unknown phase, taking no action", "phase", ku.Status.Phase)
 		return ctrl.Result{}, nil
 	}
 }

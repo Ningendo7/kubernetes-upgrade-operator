@@ -86,6 +86,8 @@ The `ServiceMonitor` sends the token from a file, `bearerTokenFile`, which a Pro
 
 The rules are [config/prometheus/alerts.yaml](../config/prometheus/alerts.yaml) and the dashboard [config/grafana/dashboard.json](../config/grafana/dashboard.json); the chart ships copies of both. Installed without Helm, uncomment `- ../prometheus` in `config/default/kustomization.yaml` for the `ServiceMonitor` and the rules, which then get the install's namespace and name prefix, and import the dashboard into Grafana. `make test-alerts` runs the rules' unit tests in [test/alerts](../test/alerts).
 
+The manager logs one JSON object per line at info level, for a log pipeline to parse. `--zap-log-level=debug` adds the messages about each pass, such as why a group is waiting, and `--zap-devel` switches to console output at debug level, for reading in a terminal. In the chart, add either to `manager.args`.
+
 ## Uninstalling
 
 The operator removes the finalizers on its upgrades, uncordons the nodes it cordoned and releases the upgrade lease. Uninstalled first, it can do none of this: the upgrades could not be deleted and their nodes would stay cordoned. Deleting the executor namespace kills any upgrade Job still running there, partway through kubeadm or a package install on its node. So remove it in this order:

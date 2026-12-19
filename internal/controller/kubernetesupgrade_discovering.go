@@ -168,7 +168,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 		return ctrl.Result{}, err
 	}
 
-	log.Info("discovery complete", "groups", len(discovered))
+	log.Info("Discovered node groups", "groups", len(discovered))
 	return ctrl.Result{}, nil
 }
 

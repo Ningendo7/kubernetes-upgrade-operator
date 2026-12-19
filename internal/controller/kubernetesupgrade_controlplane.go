@@ -60,7 +60,7 @@ func (r *KubernetesUpgradeReconciler) reconcileControlPlaneUpgrade(ctx context.C
 			}
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
-		log.Info("no control-plane NodeGroupUpgrade found, skipping to WorkersUpgrade")
+		log.Info("Found no control-plane NodeGroupUpgrade, skipping to WorkersUpgrade")
 		setKUPhase(ku, upgradev1alpha1.PhaseWorkersUpgrade)
 		return ctrl.Result{}, r.updateStatus(ctx, ku)
 	}

@@ -106,7 +106,7 @@ func (r *KubernetesUpgradeReconciler) reconcileWorkersUpgrade(ctx context.Contex
 				return ctrl.Result{}, err
 			}
 		}
-		log.V(1).Info("waiting for worker groups to complete")
+		log.V(1).Info("Waiting for worker NodeGroupUpgrades to complete")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
 

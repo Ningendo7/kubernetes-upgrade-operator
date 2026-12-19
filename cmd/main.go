@@ -153,13 +153,10 @@ func main() {
 		"Report what removing the operator now would leave stranded, such as an upgrade or a running "+
 			"executor Job, exit 1 if anything would be, and run nothing else. For the Helm chart's "+
 			"pre-delete hook.")
-	opts := zap.Options{
-		Development: true,
-	}
-	opts.BindFlags(flag.CommandLine)
+	opts := logOptions(flag.CommandLine)
 	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(opts)))
 	setExecutorNamespace()
 	if checkUninstall {
 		os.Exit(runUninstallCheck(ctrl.GetConfigOrDie(), kubeadm.ExecutorNamespace, os.Stdout))
@@ -292,7 +289,7 @@ func main() {
 	if gidStr := os.Getenv("CONTAINERD_SOCKET_GID"); gidStr != "" {
 		gid, err := strconv.ParseInt(gidStr, 10, 64)
 		if err != nil {
-			setupLog.Error(err, "invalid CONTAINERD_SOCKET_GID, ignoring", "value", gidStr)
+			setupLog.Error(err, "Ignoring invalid CONTAINERD_SOCKET_GID", "value", gidStr)
 		} else {
 			kubeadm.SetContainerdSocketGID(gid)
 		}
@@ -436,6 +433,16 @@ func uninstallCheck(ctx context.Context, c ctrlclient.Reader, executorNamespace 
 		"and wait until it is gone, then uninstall again (see \"Uninstalling\" in docs/operating.md). "+
 		"helm uninstall --no-hooks skips this check.")
 	return 1
+}
+
+// logOptions binds the --zap-* flags to fs. Logs default to JSON at info
+// level, one object per line, for a log pipeline to parse. --zap-devel
+// switches to console output at debug level with stack traces from
+// warnings, for reading in a terminal.
+func logOptions(fs *flag.FlagSet) *zap.Options {
+	opts := &zap.Options{}
+	opts.BindFlags(fs)
+	return opts
 }
 
 // checkFlags refuses settings the manager cannot run with: no worker for
