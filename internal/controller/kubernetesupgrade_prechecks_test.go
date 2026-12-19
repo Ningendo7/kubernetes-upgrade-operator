@@ -18,12 +18,15 @@ package controller
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -215,6 +218,120 @@ func TestReleaseLease_OnlyOwnerCanRelease(t *testing.T) {
 	}
 	if n := testutil.CollectAndCount(obs.EtcdQuorumHealthy); n != 0 {
 		t.Errorf("%d etcd quorum series after the holder released the lease, want none", n)
+	}
+}
+
+// leaseSeries returns the lease metric's series, holder to Unix time.
+func leaseSeries(t *testing.T) map[string]int64 {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 8)
+	obs.UpgradeLeaseAcquiredTimestampSeconds.Collect(ch)
+	close(ch)
+	series := map[string]int64{}
+	for m := range ch {
+		var out dto.Metric
+		if err := m.Write(&out); err != nil {
+			t.Fatal(err)
+		}
+		series[out.GetLabel()[0].GetValue()] = int64(out.GetGauge().GetValue())
+	}
+	return series
+}
+
+// TestLeaseMetric_FollowsTheStoredLease: the metric names the upgrade
+// holding the lease and when it took it, as the Lease records it. A
+// manager that starts while an upgrade holds the lease, whether it is that
+// upgrade or one queued behind it that reconciles first, shows the holder
+// from the stored acquire time, renewals keep that time, a takeover starts
+// again, and nothing is shown once no upgrade holds the lease.
+func TestLeaseMetric_FollowsTheStoredLease(t *testing.T) {
+	acquired := metav1.NewMicroTime(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	holder := "upgrade-a"
+	r := newLeaseTestReconciler(&coordinationv1.Lease{
+		Name: UpgradeLeaseName, Namespace: "operator-ns",
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, AcquireTime: &acquired, RenewTime: &acquired},
+	})
+	r.clock = func() time.Time { return acquired.Add(3 * time.Hour) }
+	ctx := context.Background()
+	obs.ClearUpgradeLease()
+	t.Cleanup(obs.ClearUpgradeLease)
+	want := func(step string, series map[string]int64) {
+		t.Helper()
+		if got := leaseSeries(t); !maps.Equal(got, series) {
+			t.Fatalf("%s: lease metric %v, want %v", step, got, series)
+		}
+	}
+
+	if ok, err := r.acquireLease(ctx, "upgrade-b"); err != nil || ok {
+		t.Fatalf("queued upgrade took a held lease: acquired=%v err=%v", ok, err)
+	}
+	want("queued upgrade reconciled first", map[string]int64{"upgrade-a": acquired.Unix()})
+
+	obs.ClearUpgradeLease()
+	advanceKUClock(r, time.Minute)
+	if ok, err := r.acquireLease(ctx, "upgrade-a"); err != nil || !ok {
+		t.Fatalf("holder could not renew: acquired=%v err=%v", ok, err)
+	}
+	want("holder renewed", map[string]int64{"upgrade-a": acquired.Unix()})
+
+	advanceKUClock(r, leaseDuration+time.Minute)
+	if _, err := r.acquireLease(ctx, "upgrade-b"); err != nil {
+		t.Fatal(err)
+	}
+	advanceKUClock(r, leaseDuration+time.Minute)
+	if ok, err := r.acquireLease(ctx, "upgrade-b"); err != nil || !ok {
+		t.Fatalf("stale lease not taken over: acquired=%v err=%v", ok, err)
+	}
+	want("taken over", map[string]int64{"upgrade-b": r.now().Unix()})
+
+	if err := r.releaseLease(ctx, "upgrade-b"); err != nil {
+		t.Fatal(err)
+	}
+	want("released", map[string]int64{})
+
+	if ok, err := r.acquireLease(ctx, "upgrade-c"); err != nil || !ok {
+		t.Fatalf("free lease not taken: acquired=%v err=%v", ok, err)
+	}
+	want("taken while free", map[string]int64{"upgrade-c": r.now().Unix()})
+
+	lease := getLease(t, r)
+	if err := r.Delete(ctx, &lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.releaseLease(ctx, "upgrade-c"); err != nil {
+		t.Fatal(err)
+	}
+	want("lease deleted by hand, then released", map[string]int64{})
+}
+
+// TestLeaseMetric_RenewalRecordsAnAcquireTimeTheLeaseLacks: a Lease
+// written without an acquire time shows no time until the holder's next
+// renewal records one.
+func TestLeaseMetric_RenewalRecordsAnAcquireTimeTheLeaseLacks(t *testing.T) {
+	renewed := metav1.NewMicroTime(time.Now())
+	holder := "upgrade-a"
+	r := newLeaseTestReconciler(&coordinationv1.Lease{
+		Name: UpgradeLeaseName, Namespace: "operator-ns",
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, RenewTime: &renewed},
+	})
+	obs.SetUpgradeLease("upgrade-a", time.Unix(0, 0))
+	t.Cleanup(obs.ClearUpgradeLease)
+
+	if ok, err := r.acquireLease(context.Background(), "upgrade-b"); err != nil || ok {
+		t.Fatalf("queued upgrade took a held lease: acquired=%v err=%v", ok, err)
+	}
+	if got := leaseSeries(t); len(got) != 0 {
+		t.Errorf("lease metric %v for a Lease with no acquire time, want none", got)
+	}
+	if ok, err := r.acquireLease(context.Background(), "upgrade-a"); err != nil || !ok {
+		t.Fatalf("holder could not renew: acquired=%v err=%v", ok, err)
+	}
+	lease := getLease(t, r)
+	if lease.Spec.AcquireTime == nil {
+		t.Fatal("renewal left the Lease without an acquire time")
+	}
+	if got := leaseSeries(t); !maps.Equal(got, map[string]int64{"upgrade-a": lease.Spec.AcquireTime.Unix()}) {
+		t.Errorf("lease metric %v, want upgrade-a at %d", got, lease.Spec.AcquireTime.Unix())
 	}
 }
 

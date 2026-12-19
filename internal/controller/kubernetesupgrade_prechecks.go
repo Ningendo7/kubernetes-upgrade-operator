@@ -478,6 +478,7 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 			Namespace: r.LeaseNamespace,
 			Spec: coordinationv1.LeaseSpec{
 				HolderIdentity: &holderID,
+				AcquireTime:    &now,
 				RenewTime:      &now,
 			},
 		}
@@ -487,7 +488,7 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 			}
 			return false, createErr
 		}
-		obs.UpgradeLeaseAcquiredTimestampSeconds.SetToCurrentTime()
+		publishLease(&lease)
 		return true, nil
 	}
 	if err != nil {
@@ -504,14 +505,15 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 		r.waits.Since("lease/"+ptr.Deref(lease.Spec.HolderIdentity, ""), lease.Spec.RenewTime.Time, now.Time) > leaseDuration
 
 	if held && !isUs && !stale {
+		publishLease(&lease)
 		return false, nil // actively held by someone else
 	}
 
-	// isUs -> this is a renewal; anything else is a fresh acquire (of a
-	// stale or unheld lease), which is the only case the metric should
-	// move on, so "how long has this been held" stays meaningful.
-	freshAcquire := !isUs
-
+	// A renewal keeps the time the lease was acquired, so the metric says
+	// how long this upgrade has held it; taking it over starts again.
+	if !isUs || lease.Spec.AcquireTime == nil {
+		lease.Spec.AcquireTime = &now
+	}
 	lease.Spec.HolderIdentity = &holderID
 	lease.Spec.RenewTime = &now
 	if updateErr := r.Update(ctx, &lease); updateErr != nil {
@@ -520,9 +522,7 @@ func (r *KubernetesUpgradeReconciler) acquireLease(ctx context.Context, holderID
 		}
 		return false, updateErr
 	}
-	if freshAcquire {
-		obs.UpgradeLeaseAcquiredTimestampSeconds.SetToCurrentTime()
-	}
+	publishLease(&lease)
 	return true, nil
 }
 
@@ -573,6 +573,7 @@ func (r *KubernetesUpgradeReconciler) releaseLease(ctx context.Context, holderID
 	var lease coordinationv1.Lease
 	err := r.Get(ctx, client.ObjectKey{Namespace: r.LeaseNamespace, Name: UpgradeLeaseName}, &lease)
 	if apierrors.IsNotFound(err) {
+		obs.ClearUpgradeLease()
 		return nil
 	}
 	if err != nil {
@@ -585,6 +586,7 @@ func (r *KubernetesUpgradeReconciler) releaseLease(ctx context.Context, holderID
 	if err := r.Delete(ctx, &lease); err != nil {
 		return err
 	}
+	obs.ClearUpgradeLease()
 	obs.ClearEtcdQuorum()
 	return nil
 }

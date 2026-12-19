@@ -82,7 +82,6 @@ The `ServiceMonitor` sends the token from a file, `bearerTokenFile`, which a Pro
 | `KubernetesUpgradeStalled` | warning | An upgrade has been in one phase for over 2 hours. Tune the threshold to how long your largest pool takes. |
 | `UpgradeExecutorJobsFailing` | critical | Executor Jobs of one provider and kind have been failing for 10 minutes. |
 | `EtcdQuorumCheckFailing` | critical | The etcd quorum check has failed for 10 minutes, so the control plane is not upgraded. |
-| `UpgradeLeaseStuck` | warning | The upgrade lease has been held for over an hour. |
 | `UpgradeAdapterOperationsErroring` | warning | A provider's calls have been erroring for 15 minutes. |
 
 The rules are [config/prometheus/alerts.yaml](../config/prometheus/alerts.yaml) and the dashboard [config/grafana/dashboard.json](../config/grafana/dashboard.json); the chart ships copies of both. Installed without Helm, uncomment `- ../prometheus` in `config/default/kustomization.yaml` for the `ServiceMonitor` and the rules, which then get the install's namespace and name prefix, and import the dashboard into Grafana. `make test-alerts` runs the rules' unit tests in [test/alerts](../test/alerts).

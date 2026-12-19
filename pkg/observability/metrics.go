@@ -37,6 +37,9 @@ const providerLabel = "provider"
 const (
 	nameLabel      = "name"
 	nodeGroupLabel = "nodegroup"
+	// kubernetesUpgradeLabel names the KubernetesUpgrade a group or the
+	// upgrade Lease belongs to.
+	kubernetesUpgradeLabel = "kubernetesupgrade"
 )
 
 // All metrics here register into controller-runtime's own metrics.Registry,
@@ -103,7 +106,7 @@ var (
 			Help: "Current count of nodes in each phase for a NodeGroupUpgrade, " +
 				"by kubernetesupgrade, nodegroup, provider, and phase.",
 		},
-		[]string{"kubernetesupgrade", nodeGroupLabel, providerLabel, "phase"},
+		[]string{kubernetesUpgradeLabel, nodeGroupLabel, providerLabel, "phase"},
 	)
 
 	// AdapterOperationTotal counts every provider.Adapter interface call
@@ -178,19 +181,19 @@ var (
 		[]string{"method"},
 	)
 
-	// UpgradeLeaseAcquiredTimestampSeconds is when the cluster-wide
-	// mutual-exclusion Lease was last acquired, as a Unix timestamp - the
-	// same start-time idiom as KubernetesUpgradePhaseStartTimestampSeconds,
-	// for the same reason: "has the lease been held far longer than any
-	// real upgrade should take" becomes a plain alert-rule expression
-	// instead of duration-tracking logic here. A single, unlabeled gauge:
-	// there is only ever one such Lease cluster-wide by design.
-	UpgradeLeaseAcquiredTimestampSeconds = prometheus.NewGauge(
+	// UpgradeLeaseAcquiredTimestampSeconds is when the upgrade holding the
+	// cluster-wide mutual-exclusion Lease acquired it, as a Unix timestamp,
+	// labelled with that upgrade. It is published from the stored Lease on
+	// each pass of an upgrade that holds or waits for it, so a restarted
+	// manager shows it again, and it has no series once the Lease is
+	// released.
+	UpgradeLeaseAcquiredTimestampSeconds = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "kuo_upgrade_lease_acquired_timestamp_seconds",
-			Help: "Unix timestamp when the cluster-wide upgrade mutual-exclusion Lease was last acquired. " +
-				"Absent when no upgrade currently holds it.",
+			Help: "Unix timestamp when the KubernetesUpgrade holding the cluster-wide upgrade Lease acquired it. " +
+				"Absent when no upgrade holds it.",
 		},
+		[]string{kubernetesUpgradeLabel},
 	)
 
 	// DrainBlockedTotal counts pod evictions blocked by a
@@ -266,9 +269,22 @@ func SetNodeGroupNodesByPhase(kubernetesUpgrade, nodeGroup, provider string, cou
 // DeleteKubernetesUpgrade.
 func DeleteNodeGroupUpgrade(kubernetesUpgrade, nodeGroup string) {
 	NodeGroupNodesByPhase.DeletePartialMatch(prometheus.Labels{
-		"kubernetesupgrade": kubernetesUpgrade,
-		nodeGroupLabel:      nodeGroup,
+		kubernetesUpgradeLabel: kubernetesUpgrade,
+		nodeGroupLabel:         nodeGroup,
 	})
+}
+
+// SetUpgradeLease records that kubernetesUpgrade holds the upgrade Lease,
+// acquired at acquired. Only one upgrade holds it, so any other holder's
+// series is removed.
+func SetUpgradeLease(kubernetesUpgrade string, acquired time.Time) {
+	UpgradeLeaseAcquiredTimestampSeconds.Reset()
+	UpgradeLeaseAcquiredTimestampSeconds.WithLabelValues(kubernetesUpgrade).Set(float64(acquired.Unix()))
+}
+
+// ClearUpgradeLease records that no upgrade holds the upgrade Lease.
+func ClearUpgradeLease() {
+	UpgradeLeaseAcquiredTimestampSeconds.Reset()
 }
 
 // ClearEtcdQuorum removes every EtcdQuorumHealthy series. Call it when

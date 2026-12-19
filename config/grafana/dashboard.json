@@ -67,13 +67,13 @@
     {
       "type": "stat",
       "title": "Upgrade lease held for",
-      "description": "How long the cluster-wide mutual-exclusion lease has been held. Only one upgrade runs at a time. Stale between upgrades - read alongside 'Active upgrades'.",
+      "description": "Which upgrade holds the cluster-wide mutual-exclusion lease, and for how long. Only one upgrade runs at a time. No data while no upgrade holds it.",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 8 },
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value" },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "textMode": "value_and_name" },
       "fieldConfig": { "defaults": { "unit": "s" } },
       "targets": [
-        { "expr": "time() - kuo_upgrade_lease_acquired_timestamp_seconds", "refId": "A" }
+        { "expr": "time() - kuo_upgrade_lease_acquired_timestamp_seconds", "legendFormat": "{{kubernetesupgrade}}", "instant": true, "refId": "A" }
       ]
     },
     {

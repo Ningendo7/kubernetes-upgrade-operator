@@ -92,24 +92,6 @@ spec:
               trouble rather than a transient. Check etcd pod health and
               member list on the control-plane nodes directly.
 
-        - alert: UpgradeLeaseStuck
-          # Compound on purpose: a stale lease timestamp only matters if an
-          # upgrade is actually in progress (the plain Gauge holds its last
-          # value between upgrades).
-          expr: |
-            (time() - kuo_upgrade_lease_acquired_timestamp_seconds > 3600)
-            and on() (count(kuo_kubernetesupgrade_phase_info) > 0)
-          for: 10m
-          labels:
-            severity: warning
-          annotations:
-            summary: "The cluster-wide upgrade lease has been held for over 1h with an upgrade in progress"
-            description: >-
-              A single upgrade holding the mutual-exclusion lease this long
-              suggests it is stuck (see KubernetesUpgradeStalled) or that
-              the lease release/finalizer path has broken. No other
-              KubernetesUpgrade can start until it is released.
-
         - alert: UpgradeAdapterOperationsErroring
           expr: sum(rate(kuo_adapter_operation_total{outcome="error"}[15m])) by (provider, operation) > 0
           for: 15m

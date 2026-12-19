@@ -17,7 +17,9 @@ limitations under the License.
 package controller
 
 import (
+	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	obs "github.com/Ningendo7/kubernetes-upgrade-operator/pkg/observability"
@@ -104,4 +106,16 @@ func recordNodeGroupPhaseCounts(ng *upgradev1alpha1.NodeGroupUpgrade) {
 		string(ng.Spec.Provider),
 		nodeGroupPhaseCounts(ng.Status.NodeProgress),
 	)
+}
+
+// publishLease publishes which upgrade holds the stored upgrade Lease and
+// since when. It reads only the stored Lease, so a manager that starts
+// while an upgrade holds it shows the holder from its first pass.
+func publishLease(lease *coordinationv1.Lease) {
+	holder := ptr.Deref(lease.Spec.HolderIdentity, "")
+	if holder == "" || lease.Spec.AcquireTime == nil {
+		obs.ClearUpgradeLease()
+		return
+	}
+	obs.SetUpgradeLease(holder, lease.Spec.AcquireTime.Time)
 }
