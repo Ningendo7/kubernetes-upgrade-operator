@@ -1,0 +1,54 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  labels:
+    app.kubernetes.io/component: executor
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "executor-pods" "context" $) }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kubernetes-upgrade-operator-executor
+    resourceRules:
+    - apiGroups:
+      - ""
+      apiVersions:
+      - v1
+      operations:
+      - CREATE
+      - UPDATE
+      resources:
+      - pods
+    - apiGroups:
+      - ""
+      apiVersions:
+      - v1
+      operations:
+      - '*'
+      resources:
+      - pods/exec
+      - pods/attach
+      - pods/portforward
+      - pods/proxy
+      - pods/ephemeralcontainers
+  validations:
+  - expression: variables.subResource == ''
+    messageExpression: '''executor pods run privileged on the host, so no one may
+      use pods/'' + variables.subResource + '' on them; read their logs instead'''
+  - expression: |-
+      variables.subResource != '' || request.operation != 'CREATE' || request.userInfo.username in ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager'] && has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(r,
+
+        r.apiVersion == 'batch/v1' && r.kind == 'Job' && has(r.controller) && r.controller)
+    message: only the Job controller creates pods in the executor namespace, for an
+      executor Job
+  - expression: variables.subResource != '' || request.operation != 'UPDATE' || object.spec
+      == oldObject.spec
+    message: an executor pod's spec never changes
+  variables:
+  - expression: 'has(request.subResource) ? request.subResource : '''''
+    name: subResource

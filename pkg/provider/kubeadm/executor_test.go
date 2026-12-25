@@ -341,6 +341,68 @@ func TestIgnorePreflightErrors(t *testing.T) {
 	}
 }
 
+// TestExecutorJobs_MeetTheAdmissionPolicy: the executor namespace's
+// admission policy refuses any Job that does not look like the operator's,
+// so every Job the operator builds must meet it, as written in
+// config/executor/admission_policy.yaml: its name prefix, ServiceAccount
+// and namespace, and an image that is EXECUTOR_IMAGE or an etcd image
+// already on the node.
+func TestExecutorJobs_MeetTheAdmissionPolicy(t *testing.T) {
+	policy, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "executor", "admission_policy.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quoted := func(pattern string) string {
+		t.Helper()
+		m := regexp.MustCompile(pattern).FindSubmatch(policy)
+		if m == nil {
+			t.Fatalf("the policy has no %s", pattern)
+		}
+		return string(m[1])
+	}
+	prefix := quoted(`object\.metadata\.name\.startsWith\('([^']+)'\)`)
+	serviceAccount := quoted(`variables\.pod\.serviceAccountName == '([^']+)'`)
+	etcdImage := regexp.MustCompile(quoted(`c\.image\.matches\('([^']+)'\)`))
+	if got := quoted(`kubernetes\.io/metadata\.name: (\S+)`); got != ExecutorNamespace {
+		t.Errorf("the policy holds namespace %s, the Jobs run in %s", got, ExecutorNamespace)
+	}
+
+	previous := ExecutorImage
+	t.Cleanup(func() { ExecutorImage = previous })
+	ExecutorImage = "ghcr.io/o/executor:v0.1.0"
+	etcdPod := testEtcdPod("cp-1", "3.6.5-0")
+	jobs := map[string]*batchv1.Job{
+		"upgrade":       buildUpgradeJob("cp-1", "v1.30.0", "", stepsFor("", true), pinnedChecksums{}),
+		"preflight":     buildPreflightJob("cp-1", "v1.30.0", "apply", pinnedChecksums{}, ""),
+		"etcd health":   buildEtcdctlHealthCheckJob("cp-1", etcdPod),
+		"etcd snapshot": buildEtcdSnapshotJob("cp-1", "up-1234abcd-v1.31.0.db", "up-1234abcd-", etcdPod),
+	}
+	for name, job := range jobs {
+		t.Run(name, func(t *testing.T) {
+			if !strings.HasPrefix(job.Name, prefix) {
+				t.Errorf("name %q does not start with %s", job.Name, prefix)
+			}
+			if job.Namespace != ExecutorNamespace {
+				t.Errorf("namespace %q, want %s", job.Namespace, ExecutorNamespace)
+			}
+			pod := job.Spec.Template.Spec
+			if pod.ServiceAccountName != serviceAccount {
+				t.Errorf("ServiceAccount %q, the policy allows %s", pod.ServiceAccountName, serviceAccount)
+			}
+			if pod.AutomountServiceAccountToken == nil || *pod.AutomountServiceAccountToken {
+				t.Error("the policy requires automountServiceAccountToken: false")
+			}
+			for _, c := range append(slices.Clone(pod.InitContainers), pod.Containers...) {
+				onNode := c.ImagePullPolicy == corev1.PullNever && etcdImage.MatchString(c.Image)
+				if c.Image != ExecutorImage && !onNode {
+					t.Errorf("container %s runs %q (pull policy %q), which the policy refuses",
+						c.Name, c.Image, c.ImagePullPolicy)
+				}
+			}
+		})
+	}
+}
+
 // TestSetExecutorImage: the executor runs as root on every node, so only an
 // image one build answers to is accepted: a tag other than latest, or a
 // digest. Latest, or no tag, needs allowLatest.

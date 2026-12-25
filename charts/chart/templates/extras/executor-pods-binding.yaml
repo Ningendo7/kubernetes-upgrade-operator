@@ -1,0 +1,14 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  labels:
+    app.kubernetes.io/component: executor
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    app.kubernetes.io/name: {{ include "kubernetes-upgrade-operator.name" . }}
+    helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version | replace "+" "_" }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "executor-pods-binding" "context" $) }}
+spec:
+  policyName: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "executor-pods" "context" $) }}
+  validationActions:
+  - Deny

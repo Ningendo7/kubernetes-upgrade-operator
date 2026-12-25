@@ -138,6 +138,12 @@ The rules are [config/prometheus/alerts.yaml](../config/prometheus/alerts.yaml) 
 
 The manager logs one JSON object per line at info level, for a log pipeline to parse. `--zap-log-level=debug` adds the messages about each pass, such as why a group is waiting, and `--zap-devel` switches to console output at debug level, for reading in a terminal. In the chart, add either to `manager.args`.
 
+## Executor Jobs
+
+The operator checks and upgrades each node with a Job in `kubernetes-upgrade-operator-executor`. Its pod runs privileged on the node, so the namespace's admission policies refuse `kubectl exec`, `attach`, `port-forward` and `debug` on it, for everyone (see [SECURITY.md](../SECURITY.md)). Read what a Job did in its log: `kubectl -n kubernetes-upgrade-operator-executor logs job/<name>`. A failed Job and its log are kept until its upgrade is deleted.
+
+For a shell on a node, use the node itself (SSH, or your provider's console). Deleting the pods policy's binding, the one `kubectl get validatingadmissionpolicybindings` lists with a name ending in `executor-pods-binding`, lifts the refusal until it is restored; `helm upgrade`, or applying `config/executor` again, restores it.
+
 ## Uninstalling
 
 The operator removes the finalizers on its upgrades, uncordons the nodes it cordoned and releases the upgrade lease. Uninstalled first, it can do none of this: the upgrades could not be deleted and their nodes would stay cordoned. Deleting the executor namespace kills any upgrade Job still running there, partway through kubeadm or a package install on its node. So remove it in this order:

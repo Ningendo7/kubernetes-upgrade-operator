@@ -40,6 +40,9 @@ import (
 // namespace where the project is deployed in
 const namespace = "kubernetes-upgrade-operator-system"
 
+// executorNamespace is where the operator runs its executor Jobs.
+const executorNamespace = "kubernetes-upgrade-operator-executor"
+
 // managerDeployment is the name of the controller-manager Deployment.
 const managerDeployment = "kubernetes-upgrade-operator-controller-manager"
 
@@ -520,6 +523,61 @@ spec: {targetVersion: "v1.0.0", paused: true}
 				"--type=merge", "-p", `{"spec":{"targetVersion":"v1.0.1"}}`)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("targetVersion is immutable"))
+		})
+
+		// The executor namespace runs privileged pods, so its admission
+		// policies (config/executor/admission_policy.yaml) let only the
+		// operator create Jobs there, with the manager's EXECUTOR_IMAGE,
+		// and no one create a pod there directly or exec into one.
+		It("should admit only the operator's executor Jobs to the executor namespace", func() {
+			job := func(name, image string) string {
+				return fmt.Sprintf(`
+apiVersion: batch/v1
+kind: Job
+metadata: {name: %s, namespace: %s}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: kubernetes-upgrade-operator-executor
+      automountServiceAccountToken: false
+      containers: [{name: c, image: %q, command: [sleep, "300"]}]
+`, name, executorNamespace, image)
+			}
+			create := func(manifest string, args ...string) error {
+				cmd := exec.CommandContext(context.Background(), "kubectl",
+					append([]string{"create", "-f", "-"}, args...)...)
+				cmd.Stdin = strings.NewReader(manifest)
+				_, err := utils.Run(cmd)
+				return err
+			}
+			operator := "--as=system:serviceaccount:" + namespace + ":" + serviceAccountName
+
+			err := create(job("kuo-e2e-admin", executorImage))
+			Expect(err).To(HaveOccurred(), "a Job not created by the operator must be refused")
+			Expect(err.Error()).To(ContainSubstring("creates Jobs in the executor namespace"))
+
+			err = create(job("kuo-e2e-image", "debian:12-slim"), operator)
+			Expect(err).To(HaveOccurred(), "a Job with another image must be refused")
+			Expect(err.Error()).To(ContainSubstring(executorImage))
+
+			Expect(create(job("kuo-e2e-policy", executorImage), operator)).To(Succeed())
+			DeferCleanup(func() {
+				_, _ = kubectl("-n", executorNamespace, "delete", "job", "kuo-e2e-policy", "--ignore-not-found")
+			})
+			_, err = kubectl("-n", executorNamespace, "wait", "--for=condition=Ready", "pod",
+				"-l", "job-name=kuo-e2e-policy", "--timeout=2m")
+			Expect(err).NotTo(HaveOccurred(), "the Job controller must create the operator's Job's pod")
+
+			_, err = kubectl("-n", executorNamespace, "exec", "job/kuo-e2e-policy", "--", "true")
+			Expect(err).To(HaveOccurred(), "exec into an executor pod must be refused")
+			Expect(err.Error()).To(ContainSubstring("pods/exec"))
+
+			_, err = kubectl("-n", executorNamespace, "run", "e2e-direct", "--image="+executorImage,
+				"--restart=Never", "--", "true")
+			Expect(err).To(HaveOccurred(), "a pod not created by the Job controller must be refused")
+			Expect(err.Error()).To(ContainSubstring("only the Job controller creates pods"))
 		})
 
 		// This spec changes the cluster for real: every node goes to the

@@ -4,3 +4,4 @@ resources:
   - kubeadm_config_reader.yaml
   - leases_role.yaml
   - executor_jobs_role.yaml
+  - admission_policy.yaml
