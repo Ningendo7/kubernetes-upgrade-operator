@@ -70,6 +70,10 @@ spec:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+          # The executor of the manager's own build, by tag or digest. The
+          # manager refuses latest, as a release moves it, unless
+          # ALLOW_LATEST_EXECUTOR_IMAGE is "true". make deploy and make
+          # build-installer set it to IMG's tag.
           - name: EXECUTOR_IMAGE
             value: "ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:latest"
           # The container's memory limit, in bytes, so the Go runtime can

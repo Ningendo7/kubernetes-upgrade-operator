@@ -67,7 +67,7 @@ cosign verify ghcr.io/ningendo7/kubernetes-upgrade-operator:v<version> \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-A release's chart and its `install.yaml` select both images by tag and digest, so whoever controls a tag cannot change what an install runs by moving it. The chart in the repository and the manifests in `config/` default to `:latest`, and are for development.
+A release's chart and its `install.yaml` select both images by tag and digest, so whoever controls a tag cannot change what an install runs by moving it. The chart in the repository and the manifests in `config/` default to `:latest`, and are for development. The executor runs as root on every node, so the manager refuses to start with an executor image selected by `latest`, or by no tag, which means `latest`: it would run whichever release's executor `latest` points to when a Job starts. It accepts any other tag, or a digest. `ALLOW_LATEST_EXECUTOR_IMAGE=true` lifts this, for development only. `EXECUTOR_IMAGE` has no default, so the manager also refuses to start without one.
 
 ### Alternatives considered, and why this one was kept
 

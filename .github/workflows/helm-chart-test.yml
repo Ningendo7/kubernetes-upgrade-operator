@@ -17,7 +17,7 @@ jobs:
     name: Run on Ubuntu
     runs-on: ubuntu-latest
     env:
-      IMG: controller:latest
+      IMG: controller:chart-test
       SA: system:serviceaccount:kubernetes-upgrade-operator-system:kubernetes-upgrade-operator-controller-manager
     steps:
       - name: Clone the code

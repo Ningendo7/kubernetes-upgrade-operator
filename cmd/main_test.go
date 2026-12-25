@@ -59,6 +59,7 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/internal/controller"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/kubeadm"
 )
 
 // TestRequestTimeout_RetryDialsAgain: a request that hangs is cut off at
@@ -344,6 +345,27 @@ func TestCheckFlags(t *testing.T) {
 			t.Errorf("checkFlags(%d, %g, %d, %s) = %v, want an error naming %s",
 				tc.concurrency, tc.qps, tc.burst, tc.timeout, err, tc.flag)
 		}
+	}
+}
+
+// TestSetExecutorImage_AllowsLatestOnlyWhenAsked: ALLOW_LATEST_EXECUTOR_IMAGE
+// lets latest through only when it is "true".
+func TestSetExecutorImage_AllowsLatestOnlyWhenAsked(t *testing.T) {
+	previous := kubeadm.ExecutorImage
+	t.Cleanup(func() { kubeadm.ExecutorImage = previous })
+	for _, allowLatest := range []string{"", "false", "1", "TRUE"} {
+		if err := setExecutorImage("executor:latest", allowLatest); err == nil {
+			t.Errorf("latest accepted with ALLOW_LATEST_EXECUTOR_IMAGE=%q", allowLatest)
+		}
+	}
+	if err := setExecutorImage("executor:latest", "true"); err != nil {
+		t.Errorf("latest refused with ALLOW_LATEST_EXECUTOR_IMAGE=true: %v", err)
+	}
+	if err := setExecutorImage("executor:v0.1.0", ""); err != nil {
+		t.Errorf("a version tag refused: %v", err)
+	}
+	if kubeadm.ExecutorImage != "executor:v0.1.0" {
+		t.Errorf("ExecutorImage = %q, want executor:v0.1.0", kubeadm.ExecutorImage)
 	}
 }
 

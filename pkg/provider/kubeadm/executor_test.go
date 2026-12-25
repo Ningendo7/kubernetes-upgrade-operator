@@ -341,6 +341,71 @@ func TestIgnorePreflightErrors(t *testing.T) {
 	}
 }
 
+// TestSetExecutorImage: the executor runs as root on every node, so only an
+// image one build answers to is accepted: a tag other than latest, or a
+// digest. Latest, or no tag, needs allowLatest.
+func TestSetExecutorImage(t *testing.T) {
+	previous := ExecutorImage
+	t.Cleanup(func() { ExecutorImage = previous })
+	digest := "@sha256:" + strings.Repeat("0123456789abcdef", 4)
+
+	for _, image := range []string{
+		"ghcr.io/o/executor:v0.1.0",
+		"executor:test",
+		"localhost:5000/executor:v1",
+		"ghcr.io/o/executor" + digest,
+		"ghcr.io/o/executor:latest" + digest,
+		"localhost:5000/executor" + digest,
+	} {
+		if err := SetExecutorImage(image, false); err != nil {
+			t.Errorf("%q refused: %v", image, err)
+		} else if ExecutorImage != image {
+			t.Errorf("ExecutorImage = %q after setting %q", ExecutorImage, image)
+		}
+	}
+
+	latest := []string{
+		"ghcr.io/o/executor:latest",
+		"ghcr.io/o/executor",
+		"executor",
+		"localhost:5000/executor",
+		"localhost:5000/executor:latest",
+	}
+	for _, image := range latest {
+		if err := SetExecutorImage(image, false); err == nil {
+			t.Errorf("%q accepted without allowLatest", image)
+		} else if !strings.Contains(err.Error(), "ALLOW_LATEST_EXECUTOR_IMAGE") {
+			t.Errorf("refusing %q does not say how to allow it: %v", image, err)
+		}
+	}
+	for _, image := range latest {
+		if err := SetExecutorImage(image, true); err != nil {
+			t.Errorf("%q refused with allowLatest: %v", image, err)
+		}
+	}
+
+	// Neither setting accepts no image, or a digest that pins nothing.
+	for _, allowLatest := range []bool{false, true} {
+		for _, image := range []string{"", "executor@sha256:abc", "executor@md5:" + strings.Repeat("0", 32),
+			"executor:v1@sha256:" + strings.Repeat("A", 64)} {
+			if err := SetExecutorImage(image, allowLatest); err == nil {
+				t.Errorf("%q accepted (allowLatest %v)", image, allowLatest)
+			}
+		}
+	}
+
+	// A refused image leaves the setting as it was.
+	if err := SetExecutorImage("executor:v2", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetExecutorImage("executor:latest", false); err == nil {
+		t.Fatal("expected latest to be refused")
+	}
+	if ExecutorImage != "executor:v2" {
+		t.Errorf("a refused image changed the setting to %q", ExecutorImage)
+	}
+}
+
 // TestKubeadmPatchesDir: the patches directory reaches both the preflight
 // and the upgrade Jobs, and only an absolute, clean path is accepted, since
 // the scripts hand it to kubeadm on the host.

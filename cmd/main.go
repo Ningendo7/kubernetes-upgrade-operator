@@ -165,6 +165,10 @@ func main() {
 		setupLog.Error(err, "Invalid flag")
 		os.Exit(1)
 	}
+	if err := setExecutorImage(os.Getenv("EXECUTOR_IMAGE"), os.Getenv("ALLOW_LATEST_EXECUTOR_IMAGE")); err != nil {
+		setupLog.Error(err, "Invalid EXECUTOR_IMAGE")
+		os.Exit(1)
+	}
 	setMemoryLimit(os.Getenv("MEMORY_LIMIT"), os.Getenv("GOMEMLIMIT"))
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -283,9 +287,6 @@ func main() {
 			apiServerWait, 2*time.Second)
 	}
 
-	if executorImage := os.Getenv("EXECUTOR_IMAGE"); executorImage != "" {
-		kubeadm.SetExecutorImage(executorImage)
-	}
 	if gidStr := os.Getenv("CONTAINERD_SOCKET_GID"); gidStr != "" {
 		gid, err := strconv.ParseInt(gidStr, 10, 64)
 		if err != nil {
@@ -386,6 +387,21 @@ func setExecutorNamespace() {
 	if executorNamespace := os.Getenv("EXECUTOR_NAMESPACE"); executorNamespace != "" {
 		kubeadm.SetExecutorNamespace(executorNamespace)
 	}
+}
+
+// setExecutorImage applies EXECUTOR_IMAGE, which may select latest only
+// when allowLatest, from ALLOW_LATEST_EXECUTOR_IMAGE, is "true" (see
+// kubeadm.SetExecutorImage).
+func setExecutorImage(image, allowLatest string) error {
+	allow := allowLatest == "true"
+	if err := kubeadm.SetExecutorImage(image, allow); err != nil {
+		return err
+	}
+	if allow {
+		setupLog.Info("ALLOW_LATEST_EXECUTOR_IMAGE=true: executor Jobs may run an image whose tag a release moves",
+			"image", image)
+	}
+	return nil
 }
 
 // uninstallCheckTimeout bounds the check, well within the time Helm

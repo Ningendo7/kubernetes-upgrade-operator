@@ -3,6 +3,9 @@ IMG ?= controller:latest
 # Image of the executor Jobs that check and upgrade nodes. Its tag follows
 # IMG's, as in the Helm chart, so the two always come from one build.
 EXECUTOR_IMG ?= ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:$(lastword $(subst :, ,$(IMG)))
+# Writes EXECUTOR_IMG into the manager's EXECUTOR_IMAGE in the manifests it
+# filters. The manager refuses an executor image selected by latest.
+SET_EXECUTOR_IMAGE = sed '/- name: EXECUTOR_IMAGE$$/{n;s|value: .*|value: ${EXECUTOR_IMG}|;}'
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -180,7 +183,7 @@ build: manifests generate fmt vet ## Build manager binary.
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go --zap-devel
+	EXECUTOR_IMAGE=$(EXECUTOR_IMG) go run ./cmd/main.go --zap-devel
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -244,8 +247,7 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/executor > dist/install.yaml
 	echo "---" >> dist/install.yaml
-	"$(KUSTOMIZE)" build config/default | \
-		sed '/- name: EXECUTOR_IMAGE$$/{n;s|value: .*|value: ${EXECUTOR_IMG}|;}' >> dist/install.yaml
+	"$(KUSTOMIZE)" build config/default | $(SET_EXECUTOR_IMAGE) >> dist/install.yaml
 
 ##@ Deployment
 
@@ -267,7 +269,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && "$(KUSTOMIZE)" edit set image controller=${IMG}
 	"$(KUSTOMIZE)" build config/executor | "$(KUBECTL)" apply -f -
-	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" apply -f -
+	"$(KUSTOMIZE)" build config/default | $(SET_EXECUTOR_IMAGE) | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.

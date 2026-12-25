@@ -19,6 +19,7 @@ package kubeadm
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"path"
@@ -39,9 +40,10 @@ import (
 
 var (
 	// ExecutorImage is the container image carrying the kubeadm/kubelet
-	// upgrade script. Configurable via SetExecutorImage (cmd/main.go wires
-	// this from an env var/flag once the image exists).
-	ExecutorImage = "ghcr.io/ningendo7/kubernetes-upgrade-operator-executor:latest"
+	// upgrade script, set by SetExecutorImage. It has no default: the
+	// executor must come from the manager's own release, which only the
+	// install knows.
+	ExecutorImage = ""
 
 	// ExecutorNamespace is where executor Jobs are created. This is a
 	// dedicated namespace, separate from the manager's own - it runs at
@@ -70,9 +72,39 @@ var (
 	AllowUnpinnedChecksums = false
 )
 
-// SetExecutorImage overrides the default executor image.
-func SetExecutorImage(image string) {
+// imageDigest is a digest at the end of an image reference.
+var imageDigest = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+
+// SetExecutorImage sets the image of every executor Job. That image runs as
+// root on every node, so it must be one build: selected by a digest, or by
+// a tag other than latest. A release moves latest to its own images, so a
+// manager given latest would run whichever release's executor latest
+// points to when a Job starts. allowLatest accepts latest, or no tag, which
+// means latest, for development. A refused image leaves the setting as it
+// was.
+func SetExecutorImage(image string, allowLatest bool) error {
+	if image == "" {
+		return errors.New("no executor image is set; set EXECUTOR_IMAGE to the executor image of the manager's release")
+	}
+	if strings.Contains(image, "@") {
+		if !imageDigest.MatchString(image) {
+			return fmt.Errorf("executor image %q has a digest that is not sha256 followed by 64 lowercase hex digits", image)
+		}
+	} else if !allowLatest {
+		// The tag follows the last ":" of the last path segment; a ":"
+		// before a "/" is a registry port.
+		_, tag, tagged := strings.Cut(image[strings.LastIndex(image, "/")+1:], ":")
+		if !tagged || tag == "latest" {
+			selector := "the tag latest"
+			if !tagged {
+				selector = "no tag, which means latest"
+			}
+			return fmt.Errorf("executor image %q has %s, which every release moves; set EXECUTOR_IMAGE to the tag "+
+				"or digest of the manager's release, or ALLOW_LATEST_EXECUTOR_IMAGE=true for development", image, selector)
+		}
+	}
 	ExecutorImage = image
+	return nil
 }
 
 // SetExecutorNamespace overrides the namespace executor Jobs run in.
