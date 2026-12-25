@@ -350,8 +350,11 @@ spec:
             description: status defines the observed state of KubernetesUpgrade
             properties:
               conditions:
-                description: conditions represent the current state of the KubernetesUpgrade
-                  resource.
+                description: |-
+                  conditions represent the current state of the KubernetesUpgrade resource.
+                  Ready is True once the upgrade is Complete. Reconciling is True while
+                  it goes on by itself, and Stalled while it cannot without a person:
+                  once it failed, or while it waits for someone to act.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -604,8 +607,9 @@ spec:
                   upgrade failed or paused.
                 type: string
               observedGeneration:
-                description: observedGeneration is the spec generation the upgrade
-                  started from.
+                description: |-
+                  observedGeneration is the spec generation the controller last acted
+                  on. It matches metadata.generation once an edit has been taken in.
                 format: int64
                 type: integer
               phase:

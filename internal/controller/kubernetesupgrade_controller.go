@@ -162,26 +162,36 @@ func (r *KubernetesUpgradeReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 // reconcile does one pass of Reconcile.
 func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	var ku upgradev1alpha1.KubernetesUpgrade
 	if err := r.Get(ctx, req.NamespacedName, &ku); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	ctx = withPassStatus(ctx, *ku.Status.DeepCopy())
 
-	holderID := ku.Name
-
 	if !ku.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.reconcileDelete(ctx, &ku)
 	}
-	publishPhase(&ku)
-	if added, err := r.ensureFinalizer(ctx, &ku); err != nil || added {
+	result, err := r.reconcileUpgrade(ctx, &ku)
+	if err != nil {
+		return result, err
+	}
+	return result, r.finishPass(ctx, &ku)
+}
+
+// reconcileUpgrade does the steps of a pass over an upgrade that is not
+// being deleted.
+func (r *KubernetesUpgradeReconciler) reconcileUpgrade(ctx context.Context,
+	ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	holderID := ku.Name
+
+	publishPhase(ku)
+	if added, err := r.ensureFinalizer(ctx, ku); err != nil || added {
 		return ctrl.Result{}, err
 	}
 
-	if changed := setPausedCondition(&ku); changed {
-		if err := r.updateStatus(ctx, &ku); err != nil {
+	if changed := setPausedCondition(ku); changed {
+		if err := r.updateStatus(ctx, ku); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -189,13 +199,13 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 		log.V(1).Info("KubernetesUpgrade paused, skipping reconciliation")
 		return ctrl.Result{}, nil
 	}
-	if err := r.markBatchHold(ctx, &ku); err != nil {
+	if err := r.markBatchHold(ctx, ku); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	switch ku.Status.Phase {
 	case upgradev1alpha1.PhaseComplete, upgradev1alpha1.PhaseFailed:
-		if hold, err := r.holdLeaseForBatchesUnderWay(ctx, &ku, holderID); err != nil || hold {
+		if hold, err := r.holdLeaseForBatchesUnderWay(ctx, ku, holderID); err != nil || hold {
 			if err != nil {
 				return ctrl.Result{}, err
 			}
@@ -209,7 +219,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 		// An active phase; handled below once the lease is held.
 	}
 
-	if wait, err := r.mustWait(ctx, &ku, holderID); err != nil || wait {
+	if wait, err := r.mustWait(ctx, ku, holderID); err != nil || wait {
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -218,17 +228,17 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 
 	switch ku.Status.Phase {
 	case "", upgradev1alpha1.PhasePending:
-		return r.reconcilePending(ctx, &ku)
+		return r.reconcilePending(ctx, ku)
 	case upgradev1alpha1.PhaseDiscovering:
-		return r.reconcileDiscovering(ctx, &ku)
+		return r.reconcileDiscovering(ctx, ku)
 	case upgradev1alpha1.PhasePrechecks:
-		return r.reconcilePrechecks(ctx, &ku)
+		return r.reconcilePrechecks(ctx, ku)
 	case upgradev1alpha1.PhaseControlPlaneUpgrade:
-		return r.reconcileControlPlaneUpgrade(ctx, &ku)
+		return r.reconcileControlPlaneUpgrade(ctx, ku)
 	case upgradev1alpha1.PhaseWorkersUpgrade:
-		return r.reconcileWorkersUpgrade(ctx, &ku)
+		return r.reconcileWorkersUpgrade(ctx, ku)
 	case upgradev1alpha1.PhasePostchecks:
-		return r.reconcilePostchecks(ctx, &ku)
+		return r.reconcilePostchecks(ctx, ku)
 	default:
 		log.Info("KubernetesUpgrade in unknown phase, taking no action", "phase", ku.Status.Phase)
 		return ctrl.Result{}, nil

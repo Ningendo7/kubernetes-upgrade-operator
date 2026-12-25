@@ -29,7 +29,6 @@ import (
 
 func (r *KubernetesUpgradeReconciler) reconcilePending(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	setKUPhase(ku, upgradev1alpha1.PhaseDiscovering)
-	ku.Status.ObservedGeneration = ku.Generation
 	if err := r.updateStatus(ctx, ku); err != nil {
 		return ctrl.Result{}, err
 	}

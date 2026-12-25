@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
@@ -38,11 +39,52 @@ func (r *NodeGroupUpgradeReconciler) event(ng *upgradev1alpha1.NodeGroupUpgrade,
 }
 
 // updateStatus writes ng's status (see writeStatus) and records an event
-// for each transition the write stored.
+// for each transition the write stored. Every write sets the Ready,
+// Reconciling and Stalled conditions for the status it writes.
 func (r *NodeGroupUpgradeReconciler) updateStatus(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade) error {
+	s, reason, message := groupStanding(ng)
+	setSummaryConditions(&ng.Status.Conditions, ng.Generation, s, reason, message)
 	return writeStatus(ctx, r.Client, ng, &ng.Status, func(previous upgradev1alpha1.NodeGroupUpgradeStatus) {
 		r.recordTransitions(ng, previous)
 	})
+}
+
+// groupStanding says where ng stands, with the reason and message its
+// Ready, Reconciling and Stalled conditions give. A failed group, one no
+// upgrade owns, one whose provider was only guessed or cannot be upgraded,
+// and one halted past its deadline or by a window it cannot use, wait for
+// a person; one paused, by hand or with its upgrade, goes on once it is
+// unpaused. It reads only status, so every write that changes what it
+// says also sets the conditions.
+func groupStanding(ng *upgradev1alpha1.NodeGroupUpgrade) (standing, string, string) {
+	switch ng.Status.Phase {
+	case upgradev1alpha1.NGComplete:
+		return standingDone, string(upgradev1alpha1.NGComplete), ng.Status.Message
+	case upgradev1alpha1.NGFailed:
+		return standingStalled, string(upgradev1alpha1.NGFailed), ng.Status.Message
+	case upgradev1alpha1.NGPaused:
+		return standingStalled, "ProviderNotImplemented", ng.Status.Message
+	default:
+	}
+	if c := meta.FindStatusCondition(ng.Status.Conditions, orphanedConditionType); c != nil &&
+		c.Status == metav1.ConditionTrue {
+		return standingStalled, orphanedConditionType, c.Message
+	}
+	if c := meta.FindStatusCondition(ng.Status.Conditions, pausedConditionType); c != nil &&
+		c.Status == metav1.ConditionTrue {
+		if c.Reason == pausedForHeuristic {
+			return standingStalled, c.Reason, c.Message
+		}
+		return standingHeld, pausedConditionType, c.Message
+	}
+	if c, stalled := haltedForAPerson(ng.Status.Conditions); stalled {
+		return standingStalled, c.Reason, c.Message
+	}
+	reason := string(ng.Status.Phase)
+	if reason == "" {
+		reason = string(upgradev1alpha1.NGPending)
+	}
+	return standingWorking, reason, ng.Status.Message
 }
 
 // recordTransitions records an event for each transition between previous

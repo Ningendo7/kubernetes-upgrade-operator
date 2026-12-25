@@ -54,6 +54,50 @@ An upgrade starts only with node groups of up to 1,000 nodes, and covers up to 2
 
 Every kubeadm worker is in one group, `workers`. Upgrade a larger pool in parts: label its nodes, for example `upgrade-part=a` and `upgrade-part=b`, and run one upgrade per label, one after the other, each with a `spec.scope.nodeSelector` that matches its label. Label the control-plane nodes for the first part. An upgrade refuses a target that would leave the nodes outside its scope further behind the control plane than a kubelet may be (three minor versions from Kubernetes 1.28), so the parts never get further apart than that.
 
+## Waiting for an upgrade
+
+Each `KubernetesUpgrade` and `NodeGroupUpgrade` has three conditions that say where it stands, the convention that `kubectl wait`, Flux, Config Sync and kpt read:
+
+| Condition | True when |
+|---|---|
+| `Ready` | The upgrade is `Complete`. While it is not, `Ready` is `False` and its reason says why: the phase, `Paused`, or what it waits for. |
+| `Reconciling` | It is under way and goes on by itself, including while it waits for its maintenance window or for another upgrade to finish. |
+| `Stalled` | It cannot go on without a person: it `Failed`, its deadline passed, its maintenance window cannot be used, or one of its groups waits on a provider that was only guessed or that the operator cannot upgrade. |
+
+A paused upgrade has neither `Reconciling` nor `Stalled`. `status.observedGeneration` follows each edit once the controller has taken it in, as these tools expect.
+
+```sh
+kubectl wait kubernetesupgrade/<name> --for=condition=Ready --timeout=6h
+```
+
+A failed upgrade never becomes `Ready`, so the wait above runs to its timeout; `--for=condition=Stalled` waits for that instead. kstatus, which a Flux `Kustomization` with `wait: true` or `healthChecks` uses, reads the upgrade as Current once it is `Ready`, and as Failed once it is `Stalled`. Argo CD needs a health check for the kind, in `argocd-cm`:
+
+```yaml
+data:
+  resource.customizations.health.upgrade.ningendo7.github.io_KubernetesUpgrade: |
+    hs = { status = "Progressing", message = "Waiting for the upgrade to start" }
+    if obj.status == nil or obj.status.conditions == nil then
+      return hs
+    end
+    for _, c in ipairs(obj.status.conditions) do
+      if c.type == "Stalled" and c.status == "True" then
+        return { status = "Degraded", message = c.message }
+      end
+    end
+    for _, c in ipairs(obj.status.conditions) do
+      if c.type == "Ready" then
+        if c.status == "True" then
+          return { status = "Healthy", message = c.message }
+        end
+        if c.reason == "Paused" or c.reason == "GroupPaused" then
+          return { status = "Suspended", message = c.message }
+        end
+        return { status = "Progressing", message = c.message }
+      end
+    end
+    return hs
+```
+
 ## Monitoring
 
 The manager serves Prometheus metrics, all named `kuo_*`, on port 8443 over HTTPS. A scraper needs a bearer token whose ServiceAccount may `get` `/metrics`; any other caller is refused with 403. The chart's switches, all off by default:

@@ -387,6 +387,33 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			for _, step := range final.Status.StepPlan {
 				Expect(step.CompletedAt).NotTo(BeNil(), "expected every hop to be marked completed")
 			}
+
+			// kubectl wait --for=condition=Ready and kstatus read these.
+			Expect(meta.IsStatusConditionTrue(final.Status.Conditions, readyConditionType)).To(BeTrue())
+			Expect(meta.FindStatusCondition(final.Status.Conditions, reconcilingConditionType)).To(BeNil())
+			Expect(meta.FindStatusCondition(final.Status.Conditions, stalledConditionType)).To(BeNil())
+			Expect(final.Status.ObservedGeneration).To(Equal(final.Generation))
+			var children upgradev1alpha1.NodeGroupUpgradeList
+			Expect(k8sClient.List(ctx, &children, client.MatchingLabels{parentLabelKey: ku.Name})).To(Succeed())
+			Expect(children.Items).NotTo(BeEmpty())
+			for _, child := range children.Items {
+				Expect(meta.IsStatusConditionTrue(child.Status.Conditions, readyConditionType)).To(BeTrue(),
+					"group %s is not Ready", child.Name)
+			}
+
+			// An edit to a finished upgrade changes nothing it does, but is
+			// still taken in: tools that compare observedGeneration with
+			// generation would otherwise wait on it for ever. A batch size
+			// is a setting no step of a finished upgrade writes status for.
+			final.Spec.Defaults = &upgradev1alpha1.UpgradeDefaults{BatchSize: ptr.To[int32](2)}
+			Expect(k8sClient.Update(ctx, &final)).To(Succeed())
+			Eventually(func(g Gomega) {
+				var got upgradev1alpha1.KubernetesUpgrade
+				g.Expect(k8sClient.Get(ctx, key, &got)).To(Succeed())
+				g.Expect(got.Generation).To(BeNumerically(">", final.Status.ObservedGeneration))
+				g.Expect(got.Status.ObservedGeneration).To(Equal(got.Generation))
+				g.Expect(meta.IsStatusConditionTrue(got.Status.Conditions, readyConditionType)).To(BeTrue())
+			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 		})
 	})
 
@@ -712,6 +739,14 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhaseFailed))
 				g.Expect(got.Status.Message).To(ContainSubstring(wantMessage))
 				g.Expect(got.Status.DiscoveredGroups).To(BeEmpty(), "nothing may be planned for an unreachable target")
+				// A failed upgrade waits for a person, which tools reading
+				// kstatus report as a failure rather than as still running.
+				stalled := meta.FindStatusCondition(got.Status.Conditions, stalledConditionType)
+				g.Expect(stalled).NotTo(BeNil())
+				g.Expect(stalled.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(stalled.Message).To(ContainSubstring(wantMessage))
+				g.Expect(meta.IsStatusConditionFalse(got.Status.Conditions, readyConditionType)).To(BeTrue())
+				g.Expect(meta.FindStatusCondition(got.Status.Conditions, reconcilingConditionType)).To(BeNil())
 			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 
 			var children upgradev1alpha1.NodeGroupUpgradeList

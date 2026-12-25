@@ -246,6 +246,9 @@ const (
 // KubernetesUpgradeStatus defines the observed state of KubernetesUpgrade.
 type KubernetesUpgradeStatus struct {
 	// conditions represent the current state of the KubernetesUpgrade resource.
+	// Ready is True once the upgrade is Complete. Reconciling is True while
+	// it goes on by itself, and Stalled while it cannot without a person:
+	// once it failed, or while it waits for someone to act.
 	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=type
@@ -259,7 +262,8 @@ type KubernetesUpgradeStatus struct {
 	// phaseTransitionTime is when phase last changed.
 	// +optional
 	PhaseTransitionTime *metav1.Time `json:"phaseTransitionTime,omitempty"`
-	// observedGeneration is the spec generation the upgrade started from.
+	// observedGeneration is the spec generation the controller last acted
+	// on. It matches metadata.generation once an edit has been taken in.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 

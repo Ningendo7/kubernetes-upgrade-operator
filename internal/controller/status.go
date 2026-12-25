@@ -33,6 +33,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 // maxErrorBackoff caps how long a reconcile that keeps failing waits before
@@ -185,4 +187,73 @@ func clearStatusMarker(conditions *[]metav1.Condition, message *string, condType
 // previous.
 func becameTrue(current, previous []metav1.Condition, condType string) bool {
 	return meta.IsStatusConditionTrue(current, condType) && !meta.IsStatusConditionTrue(previous, condType)
+}
+
+// Condition types every KubernetesUpgrade and NodeGroupUpgrade carries, in
+// the convention kstatus reads (Flux, Config Sync, kpt), so those tools and
+// kubectl wait --for=condition=Ready can tell when an upgrade is done.
+const (
+	// readyConditionType is True once the object has finished; False with
+	// the reason it has not.
+	readyConditionType = "Ready"
+	// reconcilingConditionType is True while the object works towards
+	// Ready on its own.
+	reconcilingConditionType = "Reconciling"
+	// stalledConditionType is True while the object cannot go on without
+	// a person: it failed, or it waits for someone to confirm or change
+	// something.
+	stalledConditionType = "Stalled"
+)
+
+// standing is where an object stands, as its Ready, Reconciling and
+// Stalled conditions summarize it.
+type standing int
+
+const (
+	// standingWorking: under way, going on by itself.
+	standingWorking standing = iota
+	// standingDone: finished.
+	standingDone
+	// standingStalled: cannot go on without a person.
+	standingStalled
+	// standingHeld: paused by a person, and goes on once they unpause it.
+	standingHeld
+)
+
+// setSummaryConditions sets Ready, Reconciling and Stalled for s, each with
+// reason and message. Reconciling and Stalled are present only while True,
+// which is how kstatus reads them. Returns whether anything changed.
+func setSummaryConditions(conditions *[]metav1.Condition, generation int64, s standing, reason, message string) bool {
+	condition := func(condType string, status metav1.ConditionStatus) metav1.Condition {
+		return metav1.Condition{Type: condType, Status: status, Reason: reason, Message: message,
+			ObservedGeneration: generation}
+	}
+	ready := metav1.ConditionFalse
+	if s == standingDone {
+		ready = metav1.ConditionTrue
+	}
+	changed := meta.SetStatusCondition(conditions, condition(readyConditionType, ready))
+	for condType, on := range map[string]bool{
+		reconcilingConditionType: s == standingWorking,
+		stalledConditionType:     s == standingStalled,
+	} {
+		if on {
+			changed = meta.SetStatusCondition(conditions, condition(condType, metav1.ConditionTrue)) || changed
+		} else {
+			changed = meta.RemoveStatusCondition(conditions, condType) || changed
+		}
+	}
+	return changed
+}
+
+// haltedForAPerson reports whether conditions hold a Halted condition that
+// only a person can lift: a deadline that has passed, or a maintenance
+// window that cannot be used. Outside a window, the object goes on by
+// itself once the window opens.
+func haltedForAPerson(conditions []metav1.Condition) (*metav1.Condition, bool) {
+	c := meta.FindStatusCondition(conditions, haltedConditionType)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		return nil, false
+	}
+	return c, c.Reason == upgrade.DeadlinePassedReason || c.Reason == upgrade.InvalidMaintenanceWindowReason
 }

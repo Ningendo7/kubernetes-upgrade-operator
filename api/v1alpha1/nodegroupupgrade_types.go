@@ -275,6 +275,9 @@ const (
 // NodeGroupUpgradeStatus defines the observed state of NodeGroupUpgrade.
 type NodeGroupUpgradeStatus struct {
 	// conditions represent the current state of the NodeGroupUpgrade resource.
+	// Ready is True once the group is Complete. Reconciling is True while
+	// it goes on by itself, and Stalled while it cannot without a person:
+	// once it failed, or while it waits for someone to act.
 	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=type

@@ -19,22 +19,78 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 // updateStatus writes ku's status (see writeStatus), records an event for
-// each transition the write stored, and publishes the stored phase.
+// each transition the write stored, and publishes the stored phase. Every
+// write records the spec generation it was decided from, and the Ready,
+// Reconciling and Stalled conditions for the status it writes.
 func (r *KubernetesUpgradeReconciler) updateStatus(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) error {
+	ku.Status.ObservedGeneration = ku.Generation
+	s, reason, message := upgradeStanding(ku)
+	setSummaryConditions(&ku.Status.Conditions, ku.Generation, s, reason, message)
 	return writeStatus(ctx, r.Client, ku, &ku.Status, func(previous upgradev1alpha1.KubernetesUpgradeStatus) {
 		r.recordTransitions(ku, previous)
 		publishPhase(ku)
 	})
+}
+
+// finishPass writes ku's status at the end of a pass that left its Ready,
+// Reconciling and Stalled conditions out of date. Those record the spec
+// generation they were decided from, so an edit always leaves them out of
+// date: without this write, an edit to an upgrade that is waiting, paused
+// or finished would never show as taken in, and tools that compare
+// observedGeneration with generation would wait on it for ever.
+func (r *KubernetesUpgradeReconciler) finishPass(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) error {
+	conditions := slices.Clone(ku.Status.Conditions)
+	s, reason, message := upgradeStanding(ku)
+	if !setSummaryConditions(&conditions, ku.Generation, s, reason, message) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.updateStatus(ctx, ku))
+}
+
+// upgradeStanding says where ku stands, with the reason and message its
+// Ready, Reconciling and Stalled conditions give. A failed upgrade, one
+// halted past its deadline or by a window it cannot use, and one waiting
+// on a group whose provider was only guessed or cannot be upgraded, wait
+// for a person; a paused one, or one waiting on a group someone paused,
+// goes on once they unpause it.
+func upgradeStanding(ku *upgradev1alpha1.KubernetesUpgrade) (standing, string, string) {
+	switch ku.Status.Phase {
+	case upgradev1alpha1.PhaseComplete:
+		return standingDone, string(upgradev1alpha1.PhaseComplete), ku.Status.Message
+	case upgradev1alpha1.PhaseFailed:
+		return standingStalled, string(upgradev1alpha1.PhaseFailed), ku.Status.Message
+	default:
+	}
+	if ku.Spec.Paused {
+		return standingHeld, pausedConditionType, "spec.paused is set"
+	}
+	if c, stalled := haltedForAPerson(ku.Status.Conditions); stalled {
+		return standingStalled, c.Reason, c.Message
+	}
+	if c := meta.FindStatusCondition(ku.Status.Conditions, groupPausedConditionType); c != nil &&
+		c.Status == metav1.ConditionTrue {
+		if c.Reason == pausedByUser {
+			return standingHeld, groupPausedConditionType, c.Message
+		}
+		return standingStalled, c.Reason, c.Message
+	}
+	reason := string(ku.Status.Phase)
+	if reason == "" {
+		reason = string(upgradev1alpha1.PhasePending)
+	}
+	return standingWorking, reason, ku.Status.Message
 }
 
 // recordTransitions records an event for each transition between previous
