@@ -114,7 +114,7 @@ manager:
 
   ## Priority class name
   ##
-  # priorityClassName: ""
+  priorityClassName: "system-cluster-critical"
 
   ## Topology spread constraints
   ##

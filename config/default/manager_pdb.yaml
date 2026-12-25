@@ -1,0 +1,19 @@
+# Keeps a manager replica running through voluntary disruptions, such as
+# a node drain, the operator's own or anyone else's, so there is always a
+# leader or a standby ready to take the lease. maxUnavailable rather than
+# minAvailable, so that a single replica does not block a drain.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  labels:
+    control-plane: controller-manager
+    app.kubernetes.io/name: kubernetes-upgrade-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: controller-manager
+  namespace: system
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      control-plane: controller-manager
+      app.kubernetes.io/name: kubernetes-upgrade-operator

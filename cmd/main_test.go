@@ -28,6 +28,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -45,8 +46,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-logr/logr/funcr"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
@@ -313,6 +316,54 @@ func TestLeasesRole_GrantsOnlyTheOperatorsLeases(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("Role grants %+v, want %+v", got, want)
+	}
+}
+
+// TestManagerDisruptionBudget_KeepsAReplica: the manager's
+// PodDisruptionBudget selects what the manager's Deployment does, lets a
+// drain evict one replica at a time but never both, and the manager runs
+// at a priority the pods a drain displaces cannot preempt.
+func TestManagerDisruptionBudget_KeepsAReplica(t *testing.T) {
+	read := func(path string, into any, kind string) {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for doc := range strings.SplitSeq(string(raw), "\n---\n") {
+			var meta metav1.TypeMeta
+			if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+				t.Fatal(err)
+			}
+			if meta.Kind == kind {
+				if err := yaml.Unmarshal([]byte(doc), into); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatalf("no %s in %s", kind, path)
+	}
+	var deployment appsv1.Deployment
+	read("../config/manager/manager.yaml", &deployment, "Deployment")
+	var pdb policyv1.PodDisruptionBudget
+	read("../config/default/manager_pdb.yaml", &pdb, "PodDisruptionBudget")
+
+	// The Deployment's own selector: exactly its pods, which match it.
+	if !maps.Equal(pdb.Spec.Selector.MatchLabels, deployment.Spec.Selector.MatchLabels) ||
+		len(pdb.Spec.Selector.MatchExpressions) > 0 {
+		t.Errorf("the PodDisruptionBudget selects %v, the Deployment %v",
+			pdb.Spec.Selector, deployment.Spec.Selector)
+	}
+	if pdb.Spec.MinAvailable != nil || pdb.Spec.MaxUnavailable == nil || pdb.Spec.MaxUnavailable.IntValue() != 1 {
+		t.Errorf("the PodDisruptionBudget allows %v unavailable (minAvailable %v), want maxUnavailable 1, "+
+			"so a single replica can still be drained", pdb.Spec.MaxUnavailable, pdb.Spec.MinAvailable)
+	}
+	if deployment.Spec.Replicas == nil || *deployment.Spec.Replicas < 2 {
+		t.Errorf("%v replicas: with one unavailable, none would be left", deployment.Spec.Replicas)
+	}
+	if got := deployment.Spec.Template.Spec.PriorityClassName; got != "system-cluster-critical" {
+		t.Errorf("the manager runs at priority class %q, want system-cluster-critical", got)
 	}
 }
 

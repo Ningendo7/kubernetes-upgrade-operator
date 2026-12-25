@@ -229,6 +229,17 @@ var _ = Describe("Manager", Ordered, func() {
 				_, err = kubectl("-n", namespace, "get", "pod", pod)
 				g.Expect(err).NotTo(HaveOccurred(), "holder %q is not a manager pod", holder)
 			}).Should(Succeed())
+
+			By("checking the PodDisruptionBudget covers every replica and lets a drain take one")
+			Eventually(func(g Gomega) {
+				replicas, err := kubectl("-n", namespace, "get", "deployment", managerDeployment,
+					"-o", "jsonpath={.spec.replicas}")
+				g.Expect(err).NotTo(HaveOccurred())
+				budget, err := kubectl("-n", namespace, "get", "poddisruptionbudget", managerDeployment,
+					"-o", "jsonpath={.status.expectedPods} {.status.disruptionsAllowed}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(budget).To(Equal(replicas + " 1"))
+			}).Should(Succeed())
 		})
 
 		It("should ensure the metrics endpoint is serving metrics", func() {

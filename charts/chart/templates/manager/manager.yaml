@@ -56,9 +56,6 @@ spec:
       {{- with .Values.manager.topologySpreadConstraints }}
       topologySpreadConstraints: {{ toYaml . | nindent 10 }}
       {{- end }}
-      {{- with .Values.manager.priorityClassName }}
-      priorityClassName: {{ . | quote }}
-      {{- end }}
       {{- with .Values.manager.tolerations }}
       tolerations: {{ toYaml . | nindent 10 }}
       {{- end }}
@@ -150,6 +147,9 @@ spec:
           {{- toYaml .Values.manager.extraVolumeMounts | nindent 10 }}
           {{- else }}
           {{- end }}
+      {{- with .Values.manager.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       securityContext:
         {{- if .Values.manager.podSecurityContext }}
         {{- toYaml .Values.manager.podSecurityContext | nindent 8 }}

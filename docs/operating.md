@@ -24,6 +24,8 @@ Restart HAProxy after changing this rather than reloading it. A reload leaves th
 
 **The workloads on drained nodes.** A drain respects PodDisruptionBudgets, but a pod that exits the moment it is told to stop can still drop requests for the second or so before every node stops sending it traffic. A short `preStop` sleep closes that gap. Spreading replicas across nodes (`topologySpreadConstraints`) keeps one node going `NotReady` from taking every replica with it. A pod that no controller manages is not evicted, since nothing would recreate it: it holds the drain until you delete it, or until `spec.defaults.evictUnmanagedPods` allows evicting it. Pods using emptyDir volumes are evicted, and that data is lost, as it is whenever a pod moves.
 
+**The operator itself.** Two manager replicas run, preferably on different nodes; one leads and the other takes the lease within seconds if the leader's node fails. A drain never evicts the leader's own pod. A PodDisruptionBudget (`maxUnavailable: 1`) keeps any drain, the operator's or anyone else's, from evicting both replicas at once. The manager runs at the built-in `system-cluster-critical` priority, so the pods a drain displaces cannot preempt it; `manager.priorityClassName` in the chart changes it. A cluster whose API server limits these priorities to namespaces with a matching ResourceQuota (`limitedResources` in its ResourceQuota admission configuration) needs one in the manager's namespace, as it does for the executor Jobs' `system-node-critical` in theirs.
+
 ## Maintenance windows and a deadline
 
 `spec.maintenanceWindow` limits when the nodes are changed, and `spec.deadline` sets a time after which they are not:
