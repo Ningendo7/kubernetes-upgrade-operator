@@ -6,7 +6,8 @@ name: Manifests Drift
 # generated deepcopy code are stale; and config/ changed without the Helm
 # chart being regenerated from it, which the chart cannot notice by itself.
 # Regenerating both and diffing against what is committed is the only way to
-# know neither happened.
+# know neither happened. A second job does the same for the table of pinned
+# checksums.
 
 on:
   push:
@@ -48,5 +49,42 @@ jobs:
               "Run 'make manifests generate helm-generate' locally and commit the result."
             git status --porcelain
             git diff
+            exit 1
+          fi
+
+  # The table of pinned checksums is generated too, from what Kubernetes
+  # signed (see hack/update-checksums.sh). Starting from the base
+  # branch's table, the script keeps the entries the change leaves alone
+  # and verifies every one it adds or alters; the result must be the
+  # committed table. weekly.yml verifies every entry again.
+  checksums:
+    permissions:
+      contents: read
+    name: Pinned checksums are of artifacts Kubernetes signed
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install cosign
+        run: hack/install-tool.sh cosign
+
+      - name: Regenerate the table from the base branch's
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          table=pkg/checksums/checksums.yaml
+          cp "$table" "$RUNNER_TEMP/committed.yaml"
+          # A first push has no base: every entry is verified.
+          if ! git show "$BASE:$table" >"$table" 2>/dev/null; then
+            : >"$table"
+          fi
+          hack/update-checksums.sh
+          if ! diff -u "$RUNNER_TEMP/committed.yaml" "$table"; then
+            echo "::error::$table differs from what hack/update-checksums.sh verifies. Run it and commit the result."
             exit 1
           fi

@@ -12,4 +12,6 @@ Pushing a `vX.Y.Z` tag on `main` runs `.github/workflows/release.yml`. It waits 
 
 GHCR makes a new package private. After a fork's first release push, make `kubernetes-upgrade-operator`, `kubernetes-upgrade-operator-executor` and `charts/kubernetes-upgrade-operator` public in the packages' settings, then re-run the failed jobs.
 
-Between releases, `.github/workflows/weekly.yml` fails when dl.k8s.io has a Kubernetes patch the checksum table does not pin (add it with `hack/update-checksums.sh`), or when the released images have a fixable high or critical vulnerability (a new release rebuilds them).
+Between releases, `.github/workflows/weekly.yml` fails when dl.k8s.io has a Kubernetes patch the checksum table does not pin (add it with `hack/update-checksums.sh`), when a pinned checksum is not that of an artifact Kubernetes signed, or when the released images have a fixable high or critical vulnerability (a new release rebuilds them).
+
+To pin a Kubernetes version, add it to `KUBE_VERSIONS` in `hack/update-checksums.sh` and run the script; it needs `cosign` (`hack/install-tool.sh cosign`) and `gpg`. It verifies each new binary's signature against the Kubernetes release signer and the package repository's signature against `hack/pkgs.k8s.io-release-key.asc`, and refuses anything that does not verify; CI checks that every entry a change adds or alters verifies. Replace that key file only with a copy of the same key, `DE15B14486CD377B9E876E1A234654DA9A296436`, such as one with a later expiry; the script refuses any other.

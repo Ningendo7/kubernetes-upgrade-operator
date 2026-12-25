@@ -18,7 +18,7 @@
 # cannot change what runs in a job that holds a registry login.
 #
 # Usage: hack/install-tool.sh <tool> [<dest dir>]   (default /usr/local/bin)
-# Tools: helm kind promtool actionlint trivy
+# Tools: helm kind promtool actionlint cosign trivy
 #
 # To bump a tool, change its version and take the new checksums from the
 # publisher's own checksum file (named in the comment on each tool); never
@@ -96,6 +96,17 @@ select_tool() {
 		linux_arm64) sha256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6 ;;
 		darwin_amd64) sha256=5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644 ;;
 		darwin_arm64) sha256=aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f ;;
+		esac
+		;;
+	cosign)
+		# cosign_checksums.txt on the GitHub release
+		version=3.1.3
+		url="https://github.com/sigstore/cosign/releases/download/v${version}/cosign-${os}-${arch}"
+		case "$platform" in
+		linux_amd64) sha256=4629c757b7618056f8ddd7e2625ae9fdd94c0372a65049520bc7d9df9efc7f71 ;;
+		linux_arm64) sha256=c5d324e091826b0d7a78eb16fef316450b4eb9aaec045611c08ba06f5e73220a ;;
+		darwin_amd64) sha256=2347488e5d5b25336644024dfeca5601b190e91197a71a917bda44744aff106c ;;
+		darwin_arm64) sha256=5cf948c2f4dfe59687bdd0b8523709067383e03982cc543475c8a7dc70e92a76 ;;
 		esac
 		;;
 	trivy)

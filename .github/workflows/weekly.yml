@@ -1,8 +1,9 @@
 name: Weekly
 
 # What changes outside this repository between releases: new Kubernetes
-# patches the pinned checksum table does not have yet, and vulnerabilities
-# found since in the packages of the released images.
+# patches the pinned checksum table does not have yet, whether every pinned
+# checksum is still that of an artifact Kubernetes signed, and
+# vulnerabilities found since in the packages of the released images.
 
 on:
   schedule:
@@ -48,6 +49,33 @@ jobs:
           done
           [ "$missing" -eq 0 ] && echo "The newest patch of every pinned minor is pinned, and no newer minor is out"
           exit "$missing"
+
+  # Every entry of the table again, from what Kubernetes signed, so an
+  # entry is checked long after the change that added it.
+  checksums-signed:
+    permissions:
+      contents: read
+    name: Every pinned checksum is of an artifact Kubernetes signed
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install cosign
+        run: hack/install-tool.sh cosign
+
+      - name: Verify every pinned version
+        run: VERIFY_ALL=1 hack/update-checksums.sh
+
+      - name: The table is what was verified
+        run: |
+          if ! git diff --exit-code pkg/checksums/checksums.yaml; then
+            echo "::error::a pinned checksum is not that of the artifact Kubernetes signed"
+            exit 1
+          fi
 
   scan-released-images:
     permissions:
