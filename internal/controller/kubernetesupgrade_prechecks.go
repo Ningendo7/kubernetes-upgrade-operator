@@ -410,7 +410,7 @@ func (r *KubernetesUpgradeReconciler) snapshotEtcd(ctx context.Context, ku *upgr
 	for _, s := range snapshots {
 		where = append(where, s.Node+":"+s.Path)
 	}
-	ku.Status.EtcdSnapshots = append(ku.Status.EtcdSnapshots, snapshots...)
+	ku.Status.EtcdSnapshots = latestSnapshots(append(ku.Status.EtcdSnapshots, snapshots...))
 	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 		Type:    etcdSnapshotConditionType,
 		Status:  metav1.ConditionTrue,
@@ -433,6 +433,15 @@ func etcdSnapshotName(ku *upgradev1alpha1.KubernetesUpgrade) string {
 		uid = uid[:8]
 	}
 	return name + "-" + uid
+}
+
+// latestSnapshots keeps the last MaxEtcdSnapshots of snapshots, the most
+// recent, which are the ones to restore from after a later hop.
+func latestSnapshots(snapshots []upgradev1alpha1.EtcdSnapshot) []upgradev1alpha1.EtcdSnapshot {
+	if extra := len(snapshots) - upgradev1alpha1.MaxEtcdSnapshots; extra > 0 {
+		return snapshots[extra:]
+	}
+	return snapshots
 }
 
 func (r *KubernetesUpgradeReconciler) failEtcdSnapshot(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade,

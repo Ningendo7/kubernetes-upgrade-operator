@@ -183,6 +183,13 @@ func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.Kubernetes
 	if msg := nothingToUpgrade(ku, groups); msg != "" {
 		return msg
 	}
+	nodeLimit := upgradev1alpha1.MaxGroupNodes
+	if ku.Status.CurrentStepIndex > 0 {
+		nodeLimit = upgradev1alpha1.MaxGroupNodesDuringUpgrade
+	}
+	if msg := oversized(ku, groups, nodeLimit); msg != "" {
+		return msg
+	}
 	for _, group := range groups {
 		if skipped(ku.Spec.GroupOverrides, group.Name) {
 			continue
@@ -194,6 +201,33 @@ func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.Kubernetes
 		if msg := r.unsupportedStrategy(group, override); msg != "" {
 			return msg
 		}
+	}
+	return ""
+}
+
+// oversized returns why the upgrade cannot go on with groups, or "": more
+// groups than status.discoveredGroups holds, or a group of more than
+// nodeLimit nodes. An upgrade starts with groups of up to MaxGroupNodes;
+// once under way, at a later hop or as nodes join, they may grow to
+// MaxGroupNodesDuringUpgrade.
+func oversized(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.DiscoveredGroup, nodeLimit int) string {
+	split := "Upgrade it in parts: run one upgrade after another, each with a spec.scope.nodeSelector " +
+		"that picks some of its nodes"
+	count := 0
+	for _, group := range groups {
+		if skipped(ku.Spec.GroupOverrides, group.Name) {
+			continue
+		}
+		count++
+		if len(group.Nodes) > nodeLimit {
+			return fmt.Sprintf("node group %q has %d nodes, more than the %d one upgrade can hold. %s",
+				group.Name, len(group.Nodes), nodeLimit, split)
+		}
+	}
+	if count > upgradev1alpha1.MaxNodeGroups {
+		return fmt.Sprintf("the upgrade covers %d node groups, more than the %d one upgrade can hold. "+
+			"Leave some out with spec.groupOverrides (skip: true), or %s",
+			count, upgradev1alpha1.MaxNodeGroups, strings.ToLower(split[:1])+split[1:])
 	}
 	return ""
 }
@@ -493,6 +527,10 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 			"InvalidSpec", "edited settings not applied: "+rejected)
 	} else {
 		changed = clearStatusMarker(&ku.Status.Conditions, &ku.Status.Message, settingsRejectedConditionType)
+	}
+
+	if msg := oversized(ku, groups, upgradev1alpha1.MaxGroupNodesDuringUpgrade); msg != "" {
+		return changed, msg, nil
 	}
 
 	hopTarget := ku.Status.StepPlan[ku.Status.CurrentStepIndex].ToVersion

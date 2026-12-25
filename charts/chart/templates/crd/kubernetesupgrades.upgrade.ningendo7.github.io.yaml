@@ -406,6 +406,7 @@ spec:
                   - status
                   - type
                   type: object
+                maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
@@ -440,7 +441,8 @@ spec:
               discoveredGroups:
                 description: |-
                   discoveredGroups lists the node groups found in this hop, one per
-                  NodeGroupUpgrade child, with each child's phase.
+                  NodeGroupUpgrade child, with each child's phase. An upgrade fails at
+                  discovery with more than MaxNodeGroups groups.
                 items:
                   description: DiscoveredGroupStatus is a rollup of one discovered
                     NodeGroupUpgrade child.
@@ -501,6 +503,7 @@ spec:
                   - role
                   - strategy
                   type: object
+                maxItems: 256
                 type: array
                 x-kubernetes-list-map-keys:
                 - name
@@ -509,7 +512,8 @@ spec:
                 description: |-
                   etcdSnapshots lists the etcd snapshots taken before each hop upgraded
                   the control plane, one per control-plane node, to restore from if an
-                  upgrade goes wrong.
+                  upgrade goes wrong. It keeps the latest MaxEtcdSnapshots; the files
+                  of older ones stay on the nodes.
                 items:
                   description: |-
                     EtcdSnapshot is one etcd snapshot taken before a hop upgraded the
@@ -551,6 +555,7 @@ spec:
                   - takenAt
                   - toVersion
                   type: object
+                maxItems: 64
                 type: array
                 x-kubernetes-list-type: atomic
               excludedNodes:
@@ -588,6 +593,7 @@ spec:
                   required:
                   - reason
                   type: object
+                maxItems: 3
                 type: array
                 x-kubernetes-list-map-keys:
                 - reason
@@ -627,7 +633,8 @@ spec:
               stepPlan:
                 description: |-
                   stepPlan is the computed sequence of single-minor-version hops needed to
-                  reach targetVersion, persisted for idempotency/resumability.
+                  reach targetVersion, persisted for idempotency/resumability. It has
+                  at most upgrade.MaxMinorHops steps.
                 items:
                   description: UpgradeStep is one single-minor-version hop in the
                     overall upgrade.
@@ -651,6 +658,7 @@ spec:
                   - fromVersion
                   - toVersion
                   type: object
+                maxItems: 5
                 type: array
                 x-kubernetes-list-type: atomic
             type: object

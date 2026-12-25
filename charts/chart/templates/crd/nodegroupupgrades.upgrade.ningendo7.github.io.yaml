@@ -195,9 +195,13 @@ spec:
               nodes:
                 description: |-
                   nodes is a stable snapshot of member node names, used for ordering/progress tracking.
-                  Discovery replaces it as a whole.
+                  Discovery replaces it as a whole. An upgrade starts only with groups
+                  of up to MaxGroupNodes nodes, and fails if one grows past
+                  MaxGroupNodesDuringUpgrade.
                 items:
+                  maxLength: 253
                   type: string
+                maxItems: 1500
                 type: array
                 x-kubernetes-list-type: atomic
               paused:
@@ -347,6 +351,7 @@ spec:
                   - status
                   - type
                   type: object
+                maxItems: 32
                 type: array
                 x-kubernetes-list-map-keys:
                 - type
@@ -357,7 +362,14 @@ spec:
                   group failed or paused.
                 type: string
               nodeProgress:
-                description: nodeProgress tracks each node through the current pass.
+                description: |-
+                  nodeProgress tracks each node through the current pass. It holds
+                  every member, and a node that left the group during its batch until
+                  that batch is verified, so it can hold up to twice
+                  MaxGroupNodesDuringUpgrade entries. The group controller is its only
+                  writer and replaces it whole, so it is stored as one atomic value:
+                  keyed by name, the API server would record an owner for each entry
+                  in managedFields, about as large again as the list.
                 items:
                   description: NodeProgress tracks one node's upgrade progress within
                     the group.
@@ -395,10 +407,9 @@ spec:
                   required:
                   - name
                   type: object
+                maxItems: 3000
                 type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
+                x-kubernetes-list-type: atomic
               observedGeneration:
                 description: observedGeneration is the spec generation the group started
                   from.

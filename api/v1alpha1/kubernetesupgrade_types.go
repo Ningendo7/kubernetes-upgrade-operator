@@ -22,6 +22,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
+const (
+	// MaxNodeGroups is the most node groups one upgrade may cover, each
+	// with a NodeGroupUpgrade and an entry in status.discoveredGroups.
+	MaxNodeGroups = 256
+	// MaxEtcdSnapshots is how many etcd snapshots status.etcdSnapshots
+	// lists: each hop that upgrades the control plane adds one per
+	// control-plane node.
+	MaxEtcdSnapshots = 64
+)
+
 // KubernetesUpgradeSpec defines the desired state of KubernetesUpgrade
 type KubernetesUpgradeSpec struct {
 	// targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
@@ -236,6 +246,7 @@ const (
 // KubernetesUpgradeStatus defines the observed state of KubernetesUpgrade.
 type KubernetesUpgradeStatus struct {
 	// conditions represent the current state of the KubernetesUpgrade resource.
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -257,7 +268,9 @@ type KubernetesUpgradeStatus struct {
 	StartingVersion string `json:"startingVersion,omitempty"`
 
 	// stepPlan is the computed sequence of single-minor-version hops needed to
-	// reach targetVersion, persisted for idempotency/resumability.
+	// reach targetVersion, persisted for idempotency/resumability. It has
+	// at most upgrade.MaxMinorHops steps.
+	// +kubebuilder:validation:MaxItems=5
 	// +listType=atomic
 	// +optional
 	StepPlan []UpgradeStep `json:"stepPlan,omitempty"`
@@ -269,7 +282,9 @@ type KubernetesUpgradeStatus struct {
 	// +optional
 	ControlPlane ControlPlaneUpgradeStatus `json:"controlPlane,omitempty"`
 	// discoveredGroups lists the node groups found in this hop, one per
-	// NodeGroupUpgrade child, with each child's phase.
+	// NodeGroupUpgrade child, with each child's phase. An upgrade fails at
+	// discovery with more than MaxNodeGroups groups.
+	// +kubebuilder:validation:MaxItems=256
 	// +listType=map
 	// +listMapKey=name
 	// +optional
@@ -282,6 +297,7 @@ type KubernetesUpgradeStatus struct {
 	// keep their version. The upgrade fails at discovery when its target
 	// would leave one, or any other worker it leaves out, further behind
 	// the control plane than a kubelet may be.
+	// +kubebuilder:validation:MaxItems=3
 	// +listType=map
 	// +listMapKey=reason
 	// +optional
@@ -289,7 +305,9 @@ type KubernetesUpgradeStatus struct {
 
 	// etcdSnapshots lists the etcd snapshots taken before each hop upgraded
 	// the control plane, one per control-plane node, to restore from if an
-	// upgrade goes wrong.
+	// upgrade goes wrong. It keeps the latest MaxEtcdSnapshots; the files
+	// of older ones stay on the nodes.
+	// +kubebuilder:validation:MaxItems=64
 	// +listType=atomic
 	// +optional
 	EtcdSnapshots []EtcdSnapshot `json:"etcdSnapshots,omitempty"`

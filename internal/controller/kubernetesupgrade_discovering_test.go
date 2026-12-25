@@ -18,17 +18,22 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -431,5 +436,189 @@ func TestWorkersLeftTooFarBehind(t *testing.T) {
 		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
 			t.Errorf("%s: got %q, want %q", name, got, tc.want)
 		}
+	}
+}
+
+// TestCannotStart_LimitsGroupsToWhatOneUpgradeHolds: an upgrade starts
+// only with groups of up to MaxGroupNodes nodes; at a later hop a group
+// may have grown to MaxGroupNodesDuringUpgrade. It covers at most
+// MaxNodeGroups groups. A skipped group counts toward neither.
+func TestCannotStart_LimitsGroupsToWhatOneUpgradeHolds(t *testing.T) {
+	group := func(name string, nodes int) upgrade.DiscoveredGroup {
+		g := upgrade.DiscoveredGroup{Name: name, Role: upgradev1alpha1.RoleWorker,
+			Provider: upgradev1alpha1.ProviderKubeadm}
+		for i := range nodes {
+			g.Nodes = append(g.Nodes, fmt.Sprintf("%s-%04d", name, i))
+		}
+		return g
+	}
+	groups := func(n int) []upgrade.DiscoveredGroup {
+		out := make([]upgrade.DiscoveredGroup, 0, n)
+		for i := range n {
+			out = append(out, group(fmt.Sprintf("pool-%03d", i), 1))
+		}
+		return out
+	}
+	skip := []upgradev1alpha1.NodeGroupOverride{{GroupName: "big", Skip: ptr.To(true)}}
+	for _, tc := range []struct {
+		name      string
+		hop       int32
+		overrides []upgradev1alpha1.NodeGroupOverride
+		groups    []upgrade.DiscoveredGroup
+		want      string
+	}{
+		{"start at the limit", 0, nil,
+			[]upgrade.DiscoveredGroup{group("big", upgradev1alpha1.MaxGroupNodes)}, ""},
+		{"start past it", 0, nil,
+			[]upgrade.DiscoveredGroup{group("big", upgradev1alpha1.MaxGroupNodes+1)}, `"big" has 1001 nodes`},
+		{"later hop, grown to the limit", 1, nil,
+			[]upgrade.DiscoveredGroup{group("big", upgradev1alpha1.MaxGroupNodesDuringUpgrade)}, ""},
+		{"later hop, grown past it", 1, nil,
+			[]upgrade.DiscoveredGroup{group("big", upgradev1alpha1.MaxGroupNodesDuringUpgrade+1)},
+			`"big" has 1501 nodes`},
+		{"skipped group", 0, skip,
+			[]upgrade.DiscoveredGroup{group("big", upgradev1alpha1.MaxGroupNodesDuringUpgrade+1), group("w", 1)}, ""},
+		{"groups at the limit", 0, nil, groups(upgradev1alpha1.MaxNodeGroups), ""},
+		{"groups past it", 0, nil, groups(upgradev1alpha1.MaxNodeGroups + 1), "covers 257 node groups"},
+		{"groups at the limit and one skipped", 0, skip,
+			append(groups(upgradev1alpha1.MaxNodeGroups), group("big", 1)), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Spec:   upgradev1alpha1.KubernetesUpgradeSpec{GroupOverrides: tc.overrides},
+				Status: upgradev1alpha1.KubernetesUpgradeStatus{CurrentStepIndex: tc.hop},
+			}
+			got := (&KubernetesUpgradeReconciler{}).cannotStart(ku, tc.groups)
+			if tc.want == "" && got != "" {
+				t.Errorf("refused: %s", got)
+			}
+			if tc.want != "" && (!strings.Contains(got, tc.want) || !strings.Contains(got, "spec.scope.nodeSelector")) {
+				t.Errorf("got %q, want it to say %s and how to upgrade in parts", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRefreshMembership_FailsOnceAGroupOutgrowsTheUpgrade: while an
+// upgrade runs, a group may grow past the size it started with, as the
+// autoscaler adds nodes for the pods a drain evicts, up to
+// MaxGroupNodesDuringUpgrade; past that the upgrade fails rather than
+// write a group its schema refuses.
+func TestRefreshMembership_FailsOnceAGroupOutgrowsTheUpgrade(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = upgradev1alpha1.AddToScheme(scheme)
+	for _, tc := range []struct {
+		nodes       int
+		wantFailure bool
+	}{
+		{upgradev1alpha1.MaxGroupNodesDuringUpgrade, false},
+		{upgradev1alpha1.MaxGroupNodesDuringUpgrade + 1, true},
+	} {
+		t.Run(fmt.Sprint(tc.nodes), func(t *testing.T) {
+			var objs []client.Object
+			var names []string
+			for i := range tc.nodes {
+				name := fmt.Sprintf("w-%04d", i)
+				names = append(names, name)
+				objs = append(objs, &corev1.Node{Name: name})
+			}
+			ku := &upgradev1alpha1.KubernetesUpgrade{
+				Name: "upgrade",
+				Spec: upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.36.0"},
+				Status: upgradev1alpha1.KubernetesUpgradeStatus{
+					Phase:    upgradev1alpha1.PhaseWorkersUpgrade,
+					StepPlan: []upgradev1alpha1.UpgradeStep{{FromVersion: "v1.35.0", ToVersion: "v1.36.0"}},
+				},
+			}
+			child := &upgradev1alpha1.NodeGroupUpgrade{
+				Name:   "upgrade-workers",
+				Labels: map[string]string{parentLabelKey: ku.Name, groupLabelKey: "workers"},
+				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Nodes: names, TargetVersion: "v1.36.0",
+					Provider: upgradev1alpha1.ProviderKubeadm, Role: upgradev1alpha1.RoleWorker},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append(objs, ku, child)...).Build()
+			r := &KubernetesUpgradeReconciler{Client: c, APIReader: c, Scheme: scheme}
+			_, failure, err := r.refreshMembership(context.Background(), ku)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := failure != ""; got != tc.wantFailure {
+				t.Errorf("%d nodes: failure %q, want a failure: %v", tc.nodes, failure, tc.wantFailure)
+			}
+		})
+	}
+}
+
+// TestLatestSnapshots_KeepsTheMostRecent: status.etcdSnapshots keeps the
+// last MaxEtcdSnapshots, those from the latest hops.
+func TestLatestSnapshots_KeepsTheMostRecent(t *testing.T) {
+	all := make([]upgradev1alpha1.EtcdSnapshot, 0, upgradev1alpha1.MaxEtcdSnapshots+3)
+	for i := range upgradev1alpha1.MaxEtcdSnapshots + 3 {
+		all = append(all, upgradev1alpha1.EtcdSnapshot{Node: fmt.Sprintf("cp-%02d", i)})
+	}
+	if got := latestSnapshots(slices.Clone(all[:upgradev1alpha1.MaxEtcdSnapshots])); len(got) != upgradev1alpha1.MaxEtcdSnapshots {
+		t.Errorf("kept %d of %d", len(got), upgradev1alpha1.MaxEtcdSnapshots)
+	}
+	got := latestSnapshots(all)
+	if len(got) != upgradev1alpha1.MaxEtcdSnapshots || got[0].Node != "cp-03" || got[len(got)-1].Node != all[len(all)-1].Node {
+		t.Errorf("kept %d from %s to %s, want the last %d", len(got), got[0].Node, got[len(got)-1].Node,
+			upgradev1alpha1.MaxEtcdSnapshots)
+	}
+}
+
+// TestCRDLimits_MatchTheCode: the schema refuses what the controller
+// checks for first, so a group too large fails the upgrade with a reason
+// instead of a write the API server rejects, and nodeProgress is stored
+// as one atomic value.
+func TestCRDLimits_MatchTheCode(t *testing.T) {
+	schema := func(file string) map[string]any {
+		raw, err := os.ReadFile("../../config/crd/bases/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd map[string]any
+		if err := yaml.Unmarshal(raw, &crd); err != nil {
+			t.Fatal(err)
+		}
+		versions, _, _ := unstructured.NestedSlice(crd, "spec", "versions")
+		version, ok := versions[0].(map[string]any)
+		if !ok {
+			t.Fatalf("%s has no version", file)
+		}
+		s, _, _ := unstructured.NestedMap(version, "schema", "openAPIV3Schema")
+		return s
+	}
+	field := func(s map[string]any, path ...string) map[string]any {
+		fields := make([]string, 0, 2*len(path))
+		for _, p := range path {
+			fields = append(fields, "properties", p)
+		}
+		f, ok, _ := unstructured.NestedMap(s, fields...)
+		if !ok {
+			t.Fatalf("no field %s", strings.Join(path, "."))
+		}
+		return f
+	}
+	ng := schema("upgrade.ningendo7.github.io_nodegroupupgrades.yaml")
+	ku := schema("upgrade.ningendo7.github.io_kubernetesupgrades.yaml")
+	for _, tc := range []struct {
+		field map[string]any
+		name  string
+		want  int64
+	}{
+		{field(ng, "spec", "nodes"), "NodeGroupUpgrade spec.nodes", upgradev1alpha1.MaxGroupNodesDuringUpgrade},
+		{field(ng, "status", "nodeProgress"), "NodeGroupUpgrade status.nodeProgress",
+			2 * upgradev1alpha1.MaxGroupNodesDuringUpgrade},
+		{field(ku, "status", "discoveredGroups"), "status.discoveredGroups", upgradev1alpha1.MaxNodeGroups},
+		{field(ku, "status", "stepPlan"), "status.stepPlan", upgrade.MaxMinorHops},
+		{field(ku, "status", "etcdSnapshots"), "status.etcdSnapshots", upgradev1alpha1.MaxEtcdSnapshots},
+	} {
+		if got, _ := tc.field["maxItems"].(float64); int64(got) != tc.want {
+			t.Errorf("%s has maxItems %v, want %d", tc.name, tc.field["maxItems"], tc.want)
+		}
+	}
+	if got := field(ng, "status", "nodeProgress")["x-kubernetes-list-type"]; got != "atomic" {
+		t.Errorf("status.nodeProgress has list type %v, want atomic", got)
 	}
 }

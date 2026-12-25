@@ -22,6 +22,21 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
+const (
+	// MaxGroupNodes is the most nodes a group may have when an upgrade
+	// starts. Every status write of a NodeGroupUpgrade sends the whole
+	// object, which holds an entry for each node, so a larger group would
+	// make each write heavy and could reach the size etcd accepts. A
+	// larger pool is upgraded in parts, by upgrades whose
+	// spec.scope.nodeSelector each pick some of its nodes.
+	MaxGroupNodes = 1000
+	// MaxGroupNodesDuringUpgrade is the most nodes a group may grow to
+	// while its upgrade runs, as the cluster autoscaler adds nodes for the
+	// pods a drain evicts, or a replacement brings new nodes up before the
+	// old ones go. The upgrade fails past it.
+	MaxGroupNodesDuringUpgrade = 1500
+)
+
 // NodeGroupRole says whether this group is control-plane or worker nodes.
 // +kubebuilder:validation:Enum=ControlPlane;Worker
 type NodeGroupRole string
@@ -76,7 +91,11 @@ type NodeGroupUpgradeSpec struct {
 	// +optional
 	NodeSelector *metav1.LabelSelector `json:"nodeSelector,omitempty"`
 	// nodes is a stable snapshot of member node names, used for ordering/progress tracking.
-	// Discovery replaces it as a whole.
+	// Discovery replaces it as a whole. An upgrade starts only with groups
+	// of up to MaxGroupNodes nodes, and fails if one grows past
+	// MaxGroupNodesDuringUpgrade.
+	// +kubebuilder:validation:MaxItems=1500
+	// +kubebuilder:validation:items:MaxLength=253
 	// +listType=atomic
 	// +optional
 	Nodes []string `json:"nodes,omitempty"`
@@ -256,6 +275,7 @@ const (
 // NodeGroupUpgradeStatus defines the observed state of NodeGroupUpgrade.
 type NodeGroupUpgradeStatus struct {
 	// conditions represent the current state of the NodeGroupUpgrade resource.
+	// +kubebuilder:validation:MaxItems=32
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -280,9 +300,15 @@ type NodeGroupUpgradeStatus struct {
 	// upgradedNodes is how many of them finished the current pass.
 	// +optional
 	UpgradedNodes int32 `json:"upgradedNodes,omitempty"`
-	// nodeProgress tracks each node through the current pass.
-	// +listType=map
-	// +listMapKey=name
+	// nodeProgress tracks each node through the current pass. It holds
+	// every member, and a node that left the group during its batch until
+	// that batch is verified, so it can hold up to twice
+	// MaxGroupNodesDuringUpgrade entries. The group controller is its only
+	// writer and replaces it whole, so it is stored as one atomic value:
+	// keyed by name, the API server would record an owner for each entry
+	// in managedFields, about as large again as the list.
+	// +kubebuilder:validation:MaxItems=3000
+	// +listType=atomic
 	// +optional
 	NodeProgress []NodeProgress `json:"nodeProgress,omitempty"`
 	// message explains the current phase in a sentence, including why the

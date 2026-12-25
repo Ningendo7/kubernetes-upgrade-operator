@@ -48,6 +48,12 @@ While held, the upgrade stays in its phase and keeps the lease that lets one upg
 
 A time zone the operator does not know fails an upgrade before it plans anything. Set on an upgrade already running, it holds every batch, with `Reason=InvalidMaintenanceWindow`, until it is fixed. The operator carries its own copy of the time zone database, so the zones it knows do not depend on the image.
 
+## Scale
+
+An upgrade starts only with node groups of up to 1,000 nodes, and covers up to 256 groups. While it runs, a group may grow to 1,500 nodes, as the cluster autoscaler adds nodes for the pods a drain evicts or a replacement brings new nodes up before the old ones go; past that the upgrade fails. Each group's `NodeGroupUpgrade` holds an entry for every node, and each status write sends the whole object: about 230 KB at 1,000 nodes and 350 KB at 1,500.
+
+Every kubeadm worker is in one group, `workers`. Upgrade a larger pool in parts: label its nodes, for example `upgrade-part=a` and `upgrade-part=b`, and run one upgrade per label, one after the other, each with a `spec.scope.nodeSelector` that matches its label. Label the control-plane nodes for the first part. An upgrade refuses a target that would leave the nodes outside its scope further behind the control plane than a kubelet may be (three minor versions from Kubernetes 1.28), so the parts never get further apart than that.
+
 ## Monitoring
 
 The manager serves Prometheus metrics, all named `kuo_*`, on port 8443 over HTTPS. A scraper needs a bearer token whose ServiceAccount may `get` `/metrics`; any other caller is refused with 403. The chart's switches, all off by default:
