@@ -29,7 +29,7 @@ const (
 
 	// ProviderOverrideAnnotation lets an operator force a node's provider
 	// classification when the automatic heuristics are ambiguous or wrong.
-	ProviderOverrideAnnotation = "upgrade.k8s-upgrade-operator/provider-override"
+	ProviderOverrideAnnotation = "upgrade.ningendo7.github.io/provider-override"
 
 	// KubeadmConfigNamespace and KubeadmConfigName name the ConfigMap in
 	// which kubeadm keeps the cluster's ClusterConfiguration. Only a

@@ -6,7 +6,7 @@ The operator never rolls an upgrade back and never resumes a failed one. A `Kube
 
 ```sh
 kubectl get kubernetesupgrade <name> -o yaml
-kubectl get nodegroupupgrades -l upgrade.k8s-upgrade-operator/kubernetesupgrade=<name>
+kubectl get nodegroupupgrades -l upgrade.ningendo7.github.io/kubernetesupgrade=<name>
 ```
 
 `status.message` says what failed. A failure before any node changed is also in a condition: `Preflight` names the node and kubeadm's `[ERROR ...]` line, `EtcdSnapshot` each node that could not save etcd. A failure after every node of a hop was upgraded is in `Postchecks`, with the check that did not pass. A failed `NodeGroupUpgrade` names the node in its `status.message`, and `status.nodeProgress[].error` holds each node's reason.
@@ -14,7 +14,7 @@ kubectl get nodegroupupgrades -l upgrade.k8s-upgrade-operator/kubernetesupgrade=
 The upgrade Jobs run in `kubernetes-upgrade-operator-executor`, or the namespace set by `EXECUTOR_NAMESPACE`, labelled with their node:
 
 ```sh
-kubectl -n kubernetes-upgrade-operator-executor get jobs -l upgrade.k8s-upgrade-operator/node=<node>
+kubectl -n kubernetes-upgrade-operator-executor get jobs -l upgrade.ningendo7.github.io/node=<node>
 kubectl -n kubernetes-upgrade-operator-executor logs job/<job>
 ```
 
@@ -48,13 +48,13 @@ Fix what the failure names first: retrying unchanged meets the same failure. The
 
 ```sh
 kubectl delete kubernetesupgrade <name>
-kubectl wait --for=delete nodegroupupgrades -l upgrade.k8s-upgrade-operator/kubernetesupgrade=<name> --timeout=35m
+kubectl wait --for=delete nodegroupupgrades -l upgrade.ningendo7.github.io/kubernetesupgrade=<name> --timeout=35m
 kubectl apply -f <manifest>
 ```
 
 Deleting it:
 
-- Uncordons every node its groups cordoned. To keep a broken node out of service, remove the operator's mark from it first, and it stays cordoned: `kubectl annotate node <node> upgrade.k8s-upgrade-operator/cordoned-by-`.
+- Uncordons every node its groups cordoned. To keep a broken node out of service, remove the operator's mark from it first, and it stays cordoned: `kubectl annotate node <node> upgrade.ningendo7.github.io/cordoned-by-`.
 - Deletes its finished Jobs and those on nodes that are down or gone, and stops its preflight Jobs. An upgrade Job still running on a Ready node is left to finish, since stopping `kubeadm` partway would leave the node worse off. Its node stays cordoned, and its group stays, until it ends, for at most 30 minutes; the new upgrade starts no batch while it runs.
 - Releases the lease, so another upgrade may start.
 - Removes `status.etcdSnapshots`, but not the snapshot files.
@@ -165,7 +165,7 @@ An upgrade that waits has not failed, and its conditions say why. Check them on 
 |---|---|---|
 | `Waiting` | Another upgrade holds the lease that lets one run at a time. | Nothing: it starts when that one ends. |
 | `Paused` | `spec.paused` is set. | Set it to `false`. |
-| `GroupPaused` | A group is paused, by `spec.groupOverrides[].pause`, or because its provider was only guessed (`HeuristicClassification`). | Unpause it, or confirm the guess with a `strategy` override for the group or the node's `upgrade.k8s-upgrade-operator/provider-override` annotation. |
+| `GroupPaused` | A group is paused, by `spec.groupOverrides[].pause`, or because its provider was only guessed (`HeuristicClassification`). | Unpause it, or confirm the guess with a `strategy` override for the group or the node's `upgrade.ningendo7.github.io/provider-override` annotation. |
 | `DrainStuck` | Draining a node has been blocked past the drain timeout, usually by a PodDisruptionBudget or a Pod no controller manages. | See [operating.md](operating.md#keeping-the-api-and-workloads-available-during-an-upgrade). To force it through, set `spec.defaults.forceDrainAfterTimeout: true` on the running upgrade; it applies to the stuck drain at once. |
 | `WaitingForControlPlane` | A worker group's next batch waits for a control-plane node to catch up. | Nothing, unless the control plane is stuck too. |
 | `Postchecks` (`Unknown`) | After a hop, a check of the upgraded cluster has not passed (`Reason=Unhealthy`, with the check's reason), or has passed and must keep passing for a minute (`Holding`). | Act on the reason. The upgrade fails if the checks have not passed and held within 30 minutes. |

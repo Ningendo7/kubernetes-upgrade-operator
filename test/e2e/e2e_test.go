@@ -217,7 +217,7 @@ var _ = Describe("Manager", Ordered, func() {
 
 			By("checking the leader holds the lease in kube-system, under its install's namespace")
 			Eventually(func(g Gomega) {
-				holder, err := kubectl("-n", "kube-system", "get", "lease", "e6f48364.k8s-upgrade-operator",
+				holder, err := kubectl("-n", "kube-system", "get", "lease", "e6f48364.ningendo7.github.io",
 					"-o", "jsonpath={.spec.holderIdentity}")
 				g.Expect(err).NotTo(HaveOccurred())
 				pod, ok := strings.CutPrefix(holder, namespace+"/")
@@ -341,7 +341,7 @@ var _ = Describe("Manager", Ordered, func() {
 			// creation, and RBAC/CRD schema for real, against a real
 			// deployed operator and apiserver.
 			const testName = "e2e-discovery-test"
-			const scopeLabelKey = "upgrade.k8s-upgrade-operator/e2e-test"
+			const scopeLabelKey = "upgrade.ningendo7.github.io/e2e-test"
 
 			By("determining the cluster's current Kubernetes version")
 			cmd := exec.Command("kubectl", "get", "--raw", "/version")
@@ -417,7 +417,7 @@ metadata:
 
 			upgradeManifest := func(name, overrides string) string {
 				return fmt.Sprintf(`
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata:
   name: %s
@@ -431,7 +431,7 @@ spec:
 			}
 			children := func(name string) []string {
 				out, err := kubectl("get", "nodegroupupgrade",
-					"-l", "upgrade.k8s-upgrade-operator/kubernetesupgrade="+name,
+					"-l", "upgrade.ningendo7.github.io/kubernetesupgrade="+name,
 					"-o", "jsonpath={.items[*].metadata.name}")
 				Expect(err).NotTo(HaveOccurred())
 				return strings.Fields(out)
@@ -500,7 +500,7 @@ spec:
 
 		It("should reject an invalid or changed target version at the API", func() {
 			err := kubectlApply(`
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata: {name: e2e-invalid}
 spec: {targetVersion: "latest"}
@@ -508,7 +508,7 @@ spec: {targetVersion: "latest"}
 			Expect(err).To(HaveOccurred(), "a target that is not a version must be rejected")
 
 			Expect(kubectlApply(`
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata: {name: e2e-immutable}
 spec: {targetVersion: "v1.0.0", paused: true}
@@ -594,7 +594,7 @@ spec:
 
 			By("creating the upgrade")
 			Expect(kubectlApply(fmt.Sprintf(`
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata: {name: %s}
 spec:
@@ -619,7 +619,7 @@ spec:
 
 			By("creating a second upgrade, which waits for the first")
 			Expect(kubectlApply(fmt.Sprintf(`
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata: {name: %s}
 spec: {targetVersion: %q}

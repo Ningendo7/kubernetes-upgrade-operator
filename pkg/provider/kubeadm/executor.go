@@ -233,8 +233,8 @@ const (
 	// the manager's broader Kubernetes API permissions.
 	executorServiceAccount = "kubernetes-upgrade-operator-executor"
 
-	nodeNameLabel  = "upgrade.k8s-upgrade-operator/node"
-	targetVerLabel = "upgrade.k8s-upgrade-operator/target-version"
+	nodeNameLabel  = "upgrade.ningendo7.github.io/node"
+	targetVerLabel = "upgrade.ningendo7.github.io/target-version"
 
 	// groupUIDLabel records which NodeGroupUpgrade a Job belongs to. Job
 	// names are deterministic per node, target and stage, so an upgrade

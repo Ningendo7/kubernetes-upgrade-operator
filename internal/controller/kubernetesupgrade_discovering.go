@@ -44,9 +44,9 @@ import (
 
 const (
 	fieldOwner             = "kubernetesupgrade-controller"
-	parentLabelKey         = "upgrade.k8s-upgrade-operator/kubernetesupgrade"
-	groupLabelKey          = "upgrade.k8s-upgrade-operator/node-group"
-	pausedReasonAnnotation = "upgrade.k8s-upgrade-operator/paused-reason"
+	parentLabelKey         = "upgrade.ningendo7.github.io/kubernetesupgrade"
+	groupLabelKey          = "upgrade.ningendo7.github.io/node-group"
+	pausedReasonAnnotation = "upgrade.ningendo7.github.io/paused-reason"
 )
 
 func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
@@ -781,7 +781,7 @@ func buildDesiredChild(
 			pausedReasonAnnotation: "heuristic classification: this group's provider was guessed with low confidence " +
 				"(see status.discoveredGroups[].heuristic on the parent KubernetesUpgrade). Confirm intent via " +
 				"spec.groupOverrides[].strategy for this group, or resolve the ambiguity directly with the " +
-				"upgrade.k8s-upgrade-operator/provider-override annotation on the affected nodes.",
+				"upgrade.ningendo7.github.io/provider-override annotation on the affected nodes.",
 		}
 	}
 	child.TypeMeta = metav1.TypeMeta{

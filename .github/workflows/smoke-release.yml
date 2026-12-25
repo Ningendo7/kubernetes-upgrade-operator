@@ -153,7 +153,7 @@ jobs:
         run: |
           target=$(awk -F' [?]= ' '/^E2E_TARGET_VERSION /{print $2}' Makefile)
           kubectl apply -f - <<EOF
-          apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+          apiVersion: upgrade.ningendo7.github.io/v1alpha1
           kind: KubernetesUpgrade
           metadata:
             name: smoke
@@ -208,5 +208,5 @@ jobs:
           kubectl get kubernetesupgrades,nodegroupupgrades -o yaml || true
           kubectl logs -n "$NAMESPACE" -l control-plane=controller-manager --prefix --tail=300 || true
           kubectl logs -n kubernetes-upgrade-operator-executor --all-containers --prefix --tail=100 \
-            -l upgrade.k8s-upgrade-operator/node || true
+            -l upgrade.ningendo7.github.io/node || true
           kubectl get events -A --sort-by=.lastTimestamp | tail -60 || true

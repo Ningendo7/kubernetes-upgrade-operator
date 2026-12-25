@@ -25,7 +25,7 @@ rules:
   verbs: ["create"]
 - apiGroups: ["coordination.k8s.io"]
   resources: ["leases"]
-  resourceNames: ["e6f48364.k8s-upgrade-operator", "kubernetes-upgrade-operator-active-upgrade"]
+  resourceNames: ["e6f48364.ningendo7.github.io", "kubernetes-upgrade-operator-active-upgrade"]
   verbs: ["get", "update", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

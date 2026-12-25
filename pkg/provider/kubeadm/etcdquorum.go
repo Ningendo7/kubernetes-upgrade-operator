@@ -655,7 +655,7 @@ const etcdctlResultMaxAge = 3 * time.Minute
 
 // createdAtAnnotation records when the operator created an etcd health
 // check Job, by its own clock.
-const createdAtAnnotation = "upgrade.k8s-upgrade-operator/created-at"
+const createdAtAnnotation = "upgrade.ningendo7.github.io/created-at"
 
 // createdBefore reports whether the operator created job before cutoff,
 // both by the operator's own clock. The Job's conditions are stamped by the

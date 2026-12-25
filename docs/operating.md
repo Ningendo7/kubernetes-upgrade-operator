@@ -99,7 +99,7 @@ The operator removes the finalizers on its upgrades, uncordons the nodes it cord
 
 Before it deletes anything, `helm uninstall` runs a check, a `pre-delete` hook, that fails while any `KubernetesUpgrade` or `NodeGroupUpgrade` exists or an executor Job is still running. Helm then reports the hook failed and deletes nothing: the operator keeps running, and the release stays, with status `uninstalling`, until `helm uninstall` is run again once nothing is left. The check names what is left in its log: `kubectl -n kubernetes-upgrade-operator-system logs job/kubernetes-upgrade-operator-uninstall-check`. `helm uninstall --no-hooks` skips the check, for a cluster where it cannot run, such as one whose manager image can no longer be pulled.
 
-The CRDs stay, so that uninstalling does not delete anything recorded in them. Delete them by hand once no upgrade is left: `kubectl delete crd kubernetesupgrades.upgrade.k8s-upgrade-operator nodegroupupgrades.upgrade.k8s-upgrade-operator`.
+The CRDs stay, so that uninstalling does not delete anything recorded in them. Delete them by hand once no upgrade is left: `kubectl delete crd kubernetesupgrades.upgrade.ningendo7.github.io nodegroupupgrades.upgrade.ningendo7.github.io`.
 
 Installed without Helm, nothing checks: follow the same order, then delete what was applied.
 

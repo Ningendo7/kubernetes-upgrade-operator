@@ -18,7 +18,7 @@ rules:
 - apiGroups:
   - coordination.k8s.io
   resourceNames:
-  - e6f48364.k8s-upgrade-operator
+  - e6f48364.ningendo7.github.io
   - kubernetes-upgrade-operator-active-upgrade
   resources:
   - leases

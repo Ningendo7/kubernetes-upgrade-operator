@@ -160,7 +160,7 @@ jobs:
           allowed get configmap/kubeadm-config -n kube-system
           allowed patch nodes
           allowed create leases -n kube-system
-          allowed update lease/e6f48364.k8s-upgrade-operator -n kube-system
+          allowed update lease/e6f48364.ningendo7.github.io -n kube-system
           allowed delete lease/kubernetes-upgrade-operator-active-upgrade -n kube-system
           denied create jobs -n kube-system
           denied create jobs -n default
@@ -185,7 +185,7 @@ jobs:
       - name: The standby takes the lease when the leader goes
         run: |
           ns=kubernetes-upgrade-operator-system
-          holder() { kubectl -n kube-system get lease e6f48364.k8s-upgrade-operator \
+          holder() { kubectl -n kube-system get lease e6f48364.ningendo7.github.io \
             -o jsonpath='{.spec.holderIdentity}' | sed -n "s|^$ns/\([^_]*\)_.*|\1|p"; }
           pods=$(kubectl -n "$ns" get pods -l control-plane=controller-manager \
             -o jsonpath='{.items[*].metadata.name}')
@@ -248,7 +248,7 @@ jobs:
         run: |
           ns=kubernetes-upgrade-operator-system
           kubectl apply -f - <<'EOF'
-          apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+          apiVersion: upgrade.ningendo7.github.io/v1alpha1
           kind: KubernetesUpgrade
           metadata:
             name: blocks-uninstall
@@ -267,4 +267,4 @@ jobs:
           if kubectl -n "$ns" get job kubernetes-upgrade-operator-uninstall-check 2>/dev/null; then
             echo "the passed check was left behind"; exit 1
           fi
-          kubectl get crd kubernetesupgrades.upgrade.k8s-upgrade-operator nodegroupupgrades.upgrade.k8s-upgrade-operator
+          kubectl get crd kubernetesupgrades.upgrade.ningendo7.github.io nodegroupupgrades.upgrade.ningendo7.github.io

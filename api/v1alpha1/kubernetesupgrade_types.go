@@ -363,7 +363,7 @@ type DiscoveredGroupStatus struct {
 	// AWS providerID but no EKS node-group label could be a self-managed
 	// ASG or a manually kubeadm-joined instance on AWS hardware). Review
 	// groups with heuristic=true and consider the
-	// upgrade.k8s-upgrade-operator/provider-override annotation if the
+	// upgrade.ningendo7.github.io/provider-override annotation if the
 	// guessed provider is wrong for your environment.
 	// +optional
 	Heuristic bool `json:"heuristic,omitempty"`

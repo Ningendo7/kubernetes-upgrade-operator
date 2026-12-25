@@ -17,13 +17,13 @@ metadata:
   name: {{ include "kubernetes-upgrade-operator.resourceName" (dict "suffix" "kubernetesupgrade-admin-role" "context" $) }}
 rules:
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - kubernetesupgrades
   verbs:
   - '*'
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - kubernetesupgrades/status
   verbs:

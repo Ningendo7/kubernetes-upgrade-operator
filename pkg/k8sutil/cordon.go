@@ -29,7 +29,7 @@ import (
 // someone cordoned for their own reasons (a disk replacement, an
 // investigation) stays cordoned after it is upgraded, and deleting an
 // upgrade can find and release exactly the nodes it took out of service.
-const CordonedByAnnotation = "upgrade.k8s-upgrade-operator/cordoned-by"
+const CordonedByAnnotation = "upgrade.ningendo7.github.io/cordoned-by"
 
 // Cordon marks a node unschedulable on behalf of owner. When this call is
 // what cordons the node, owner is recorded in CordonedByAnnotation in the

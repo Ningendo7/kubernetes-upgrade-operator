@@ -128,14 +128,14 @@ const (
 	// actually removed. Without it, deleting one mid-upgrade would leak
 	// the lease for up to leaseDuration, blocking any real subsequent
 	// upgrade cluster-wide.
-	kubernetesUpgradeFinalizer = "upgrade.k8s-upgrade-operator/finalizer"
+	kubernetesUpgradeFinalizer = "upgrade.ningendo7.github.io/finalizer"
 )
 
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=kubernetesupgrades,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=kubernetesupgrades/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=kubernetesupgrades/finalizers,verbs=update
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=kubernetesupgrades,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=kubernetesupgrades/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=kubernetesupgrades/finalizers,verbs=update
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=nodegroupupgrades/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:urls=/version,verbs=get
 // +kubebuilder:rbac:groups="",resources=pods,verbs=list

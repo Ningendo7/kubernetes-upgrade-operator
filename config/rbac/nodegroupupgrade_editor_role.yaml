@@ -1,7 +1,7 @@
 # This rule is not used by the project kubernetes-upgrade-operator itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants permissions to create, update, and delete resources within the upgrade.k8s-upgrade-operator.
+# Grants permissions to create, update, and delete resources within the upgrade.ningendo7.github.io.
 # This role is intended for users who need to manage these resources
 # but should not control RBAC or manage permissions for others.
 
@@ -14,7 +14,7 @@ metadata:
   name: nodegroupupgrade-editor-role
 rules:
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - nodegroupupgrades
   verbs:
@@ -26,7 +26,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - nodegroupupgrades/status
   verbs:

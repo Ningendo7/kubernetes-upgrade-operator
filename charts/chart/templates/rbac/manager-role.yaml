@@ -69,7 +69,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - kubernetesupgrades
   - nodegroupupgrades
@@ -82,14 +82,14 @@ rules:
   - update
   - watch
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - kubernetesupgrades/finalizers
   - nodegroupupgrades/finalizers
   verbs:
   - update
 - apiGroups:
-  - upgrade.k8s-upgrade-operator
+  - upgrade.ningendo7.github.io
   resources:
   - kubernetesupgrades/status
   - nodegroupupgrades/status

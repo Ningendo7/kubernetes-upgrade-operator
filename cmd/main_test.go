@@ -379,7 +379,7 @@ func TestUninstallCheck(t *testing.T) {
 		Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: upgradev1alpha1.PhaseWorkersUpgrade}}
 	now := metav1.Now()
 	ng := &upgradev1alpha1.NodeGroupUpgrade{Name: "up-workers",
-		DeletionTimestamp: &now, Finalizers: []string{"upgrade.k8s-upgrade-operator/finalizer"}}
+		DeletionTimestamp: &now, Finalizers: []string{"upgrade.ningendo7.github.io/finalizer"}}
 	code, out = check(build(ku, ng,
 		job(executorNS, "kuo-upgrade-w1", ""), job(executorNS, "kuo-preflight-w2", batchv1.JobSuccessCriteriaMet),
 		job(executorNS, "kuo-done", batchv1.JobComplete), job("default", "unrelated", "")).Build())

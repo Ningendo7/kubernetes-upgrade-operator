@@ -66,7 +66,7 @@ var (
 
 // leaderElectionID names the Lease the manager's replicas elect a leader
 // with.
-const leaderElectionID = "e6f48364.k8s-upgrade-operator"
+const leaderElectionID = "e6f48364.ningendo7.github.io"
 
 // defaultLeaseNamespace holds both of the operator's Leases: the one its
 // replicas elect a leader with, and the one that lets one upgrade run at a

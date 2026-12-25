@@ -57,7 +57,7 @@ type UpgradeContext struct {
 // creates for a NodeGroupUpgrade. The controller watches those Jobs and
 // reconciles their group as soon as one finishes, instead of noticing on
 // its next poll.
-const GroupUIDLabel = "upgrade.k8s-upgrade-operator/group-uid"
+const GroupUIDLabel = "upgrade.ningendo7.github.io/group-uid"
 
 // Reader returns APIReader, or Client when it is not set.
 func (uc UpgradeContext) Reader() client.Reader {

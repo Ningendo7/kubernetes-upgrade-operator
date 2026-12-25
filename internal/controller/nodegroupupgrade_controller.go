@@ -42,7 +42,7 @@ import (
 // a group cordoned before the group is deleted. Deleting an upgrade, often
 // a failed one, would otherwise leave those nodes unschedulable with
 // nothing left to undo it.
-const nodeGroupUpgradeFinalizer = "upgrade.k8s-upgrade-operator/uncordon-nodes"
+const nodeGroupUpgradeFinalizer = "upgrade.ningendo7.github.io/uncordon-nodes"
 
 // NodeProgress phases, in the order a node moves through them. Empty means
 // the node has not started this pass.
@@ -119,10 +119,10 @@ func (r *NodeGroupUpgradeReconciler) now() time.Time {
 	return time.Now()
 }
 
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=nodegroupupgrades/finalizers,verbs=update
-// +kubebuilder:rbac:groups=upgrade.k8s-upgrade-operator,resources=kubernetesupgrades,verbs=get;list;watch
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=nodegroupupgrades,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=nodegroupupgrades/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=nodegroupupgrades/finalizers,verbs=update
+// +kubebuilder:rbac:groups=upgrade.ningendo7.github.io,resources=kubernetesupgrades,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=pods/eviction,verbs=create

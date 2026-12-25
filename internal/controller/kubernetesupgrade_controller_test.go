@@ -155,7 +155,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		// The leader-election Lease, named in cmd/main.go, and the upgrade
 		// lease, both in kube-system for every install.
 		Expect(allowed("create", "coordination.k8s.io", "leases", "kube-system", "")).To(BeTrue())
-		for _, name := range []string{"e6f48364.k8s-upgrade-operator", UpgradeLeaseName} {
+		for _, name := range []string{"e6f48364.ningendo7.github.io", UpgradeLeaseName} {
 			for _, verb := range []string{"get", "update", "delete"} {
 				Expect(allowed(verb, "coordination.k8s.io", "leases", "kube-system", name)).To(BeTrue(),
 					"%s lease %s in kube-system", verb, name)
@@ -1521,7 +1521,7 @@ var _ = Describe("Write conflicts", func() {
 			WithInterceptorFuncs(interceptor.Funcs{
 				SubResourceUpdate: func(_ context.Context, _ client.Client, _ string, obj client.Object,
 					_ ...client.SubResourceUpdateOption) error {
-					return apierrors.NewConflict(schema.GroupResource{Group: "upgrade.k8s-upgrade-operator",
+					return apierrors.NewConflict(schema.GroupResource{Group: "upgrade.ningendo7.github.io",
 						Resource: "kubernetesupgrades"}, obj.GetName(), fmt.Errorf("the object has been modified"))
 				},
 			}).Build()

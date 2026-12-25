@@ -1,4 +1,4 @@
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: NodeGroupUpgrade
 metadata:
   labels:

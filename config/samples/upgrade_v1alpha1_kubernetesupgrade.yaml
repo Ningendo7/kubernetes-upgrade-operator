@@ -1,4 +1,4 @@
-apiVersion: upgrade.k8s-upgrade-operator/v1alpha1
+apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata:
   labels:
@@ -9,7 +9,7 @@ spec:
   # targetVersion is usually the only field you need to set - node groups,
   # their provider, and their upgrade strategy are discovered automatically.
   # See docs/architecture.md for the discovery mechanism and the escape hatches
-  # (spec.groupOverrides, the upgrade.k8s-upgrade-operator/provider-override
+  # (spec.groupOverrides, the upgrade.ningendo7.github.io/provider-override
   # annotation) for when the defaults don't fit your environment.
   targetVersion: "v1.36.8"
   # To change nodes only at set times, add a maintenance window and, if
