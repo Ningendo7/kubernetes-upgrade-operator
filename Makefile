@@ -115,14 +115,24 @@ setup-test-e2e: $(LOCALBIN) ## Set up a Kind cluster for e2e tests if it does no
 
 .PHONY: test-e2e
 test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expected an isolated environment using Kind.
+	@if [ "$(E2E_LOAD_BALANCER)" = haproxy ]; then \
+		CONTAINER_TOOL=$(CONTAINER_TOOL) sh test/e2e/haproxy-lb.sh $(KIND_CLUSTER) $(E2E_HAPROXY_IMAGE); \
+	fi
 	KUBECONFIG="$(KIND_KUBECONFIG)" KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_TARGET_VERSION=$(E2E_TARGET_VERSION) \
+		E2E_LOAD_BALANCER=$(E2E_LOAD_BALANCER) E2E_HAPROXY_IMAGE=$(E2E_HAPROXY_IMAGE) \
+		E2E_PROVIDER_OVERRIDE=$(E2E_PROVIDER_OVERRIDE) \
 		go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 90m
 	$(MAKE) cleanup-test-e2e
 
+# The HA cluster's API servers are behind HAProxy set up as
+# docs/operating.md says, in place of kind's own load balancer, and its
+# nodes are upgraded by the Kubeadm provider; the single-node cluster's
+# are left to classification, which makes them Generic.
+E2E_HAPROXY_IMAGE ?= haproxy:3.2@sha256:c7c13243c8cc6793365e823506234e8d03857faa12eef4bedc1ae0cfc0da81a8
 .PHONY: test-e2e-ha
 test-e2e-ha: ## Run the e2e tests against a Kind cluster with three control-plane nodes.
 	$(MAKE) test-e2e KIND_CLUSTER=$(KIND_CLUSTER)-ha KIND_CONFIG=test/e2e/kind-config-ha.yaml \
-		KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-ha.kubeconfig
+		KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-ha.kubeconfig E2E_LOAD_BALANCER=haproxy E2E_PROVIDER_OVERRIDE=Kubeadm
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
@@ -141,6 +151,18 @@ test-executor-deps: ## Run upgrade.sh's dependency install against each distro's
 			-v "$(CURDIR)/test/executor/dependency-install.sh:/dependency-install.sh:ro" \
 			"$$img" sh /dependency-install.sh || exit 1; \
 	done
+
+# An rpm-based distro, pinned by digest like the images above. The kubelet
+# installed in it is the e2e cluster's, and the target the e2e upgrade's.
+EXECUTOR_RPM_TEST_IMAGE ?= rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4
+.PHONY: test-executor-rpm
+test-executor-rpm: ## Check preflight.sh and upgrade.sh refuse a kubelet installed from an rpm before changing anything (needs network)
+	$(CONTAINER_TOOL) run --rm \
+		-v "$(CURDIR)/images/kubeadm-executor/upgrade.sh:/upgrade.sh:ro" \
+		-v "$(CURDIR)/images/kubeadm-executor/preflight.sh:/preflight.sh:ro" \
+		-v "$(CURDIR)/test/executor/rpm-refusal.sh:/rpm-refusal.sh:ro" \
+		-e KUBELET_VERSION=$(patsubst kindest/node:%,%,$(KIND_NODE_IMAGE)) -e TARGET_VERSION=$(E2E_TARGET_VERSION) \
+		"$(EXECUTOR_RPM_TEST_IMAGE)" sh /rpm-refusal.sh
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter

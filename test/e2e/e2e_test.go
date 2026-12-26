@@ -34,6 +34,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/test/utils"
 )
 
@@ -621,6 +622,46 @@ spec:
 					"node at %s is not below %s; recreate the e2e cluster", v, target)
 			}
 
+			// Kind installs the kubelet as a plain binary, which the
+			// control-plane nodes keep; the workers get it from its Debian
+			// package, so the upgrade replaces the kubelet both ways.
+			By("installing each worker's kubelet and kubeadm from the Kubernetes Debian packages")
+			workerOut, err := kubectl("get", "nodes", "-l", "!node-role.kubernetes.io/control-plane",
+				"-o", "jsonpath={.items[*].metadata.name}")
+			Expect(err).NotTo(HaveOccurred())
+			workerNodes := strings.Fields(workerOut)
+			Expect(workerNodes).NotTo(BeEmpty())
+			for _, node := range workerNodes {
+				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
+					"sh", "-c", installKubeletDeb).CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+				_, err = kubectl("wait", "--for=condition=Ready", "node/"+node, "--timeout=3m")
+				Expect(err).NotTo(HaveOccurred())
+			}
+			readySince := map[string]string{}
+			for _, node := range workerNodes {
+				readySince[node] = nodeReadySince(Default, node)
+			}
+
+			behindHAProxy := os.Getenv("E2E_LOAD_BALANCER") == "haproxy"
+			if behindHAProxy {
+				By("checking the API servers are behind HAProxy")
+				out, err := exec.CommandContext(context.Background(), containerTool(), "inspect", "-f",
+					"{{.Config.Image}}", os.Getenv("KIND_CLUSTER")+"-external-load-balancer").CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+				Expect(strings.TrimSpace(string(out))).To(Equal(os.Getenv("E2E_HAPROXY_IMAGE")))
+			}
+
+			wantProvider := "Generic"
+			if override := os.Getenv("E2E_PROVIDER_OVERRIDE"); override != "" {
+				By("annotating every node to be upgraded by the " + override + " provider")
+				_, err = kubectl("annotate", "nodes", "--all", "--overwrite",
+					upgrade.ProviderOverrideAnnotation+"="+override)
+				Expect(err).NotTo(HaveOccurred())
+				DeferCleanup(func() { _, _ = kubectl("annotate", "nodes", "--all", upgrade.ProviderOverrideAnnotation+"-") })
+				wantProvider = override
+			}
+
 			By("running a workload on the worker whose PodDisruptionBudget allows no eviction")
 			_, err = kubectl("create", "namespace", workloadNS)
 			Expect(err).NotTo(HaveOccurred())
@@ -685,6 +726,9 @@ spec:
 				g.Expect(upgradeField(g, upgradeName, `{.status.conditions[?(@.type=="Preflight")].reason}`)).
 					To(Equal("Passed"))
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
+			providers := strings.Fields(upgradeField(Default, upgradeName, "{.status.discoveredGroups[*].provider}"))
+			Expect(providers).NotTo(BeEmpty())
+			Expect(providers).To(HaveEach(wantProvider))
 
 			By("creating a second upgrade, which waits for the first")
 			Expect(kubectlApply(fmt.Sprintf(`
@@ -752,6 +796,17 @@ spec: {targetVersion: %q}
 			Expect(err).NotTo(HaveOccurred())
 			Expect(strings.Fields(running)).To(HaveLen(2), "a pod protected by the budget was evicted")
 
+			// operating.md promises that behind a load balancer set up as it
+			// says, no worker goes NotReady while the control-plane nodes'
+			// etcd and API servers restart one after another.
+			if behindHAProxy {
+				By("checking no worker went NotReady while the control plane was upgraded")
+				for _, node := range workerNodes {
+					Expect(nodeReadySince(Default, node)).To(Equal(readySince[node]),
+						"%s's Ready condition changed during the control-plane upgrade", node)
+				}
+			}
+
 			workers := upgradeField(Default, upgradeName,
 				`{.status.discoveredGroups[?(@.role=="Worker")].name}`)
 			Expect(workers).NotTo(BeEmpty())
@@ -800,6 +855,19 @@ spec: {targetVersion: %q}
 			Expect(err).NotTo(HaveOccurred())
 			for _, line := range utils.GetNonEmptyLines(nodes) {
 				Expect(line).To(HaveSuffix("="+target+",,True"), "node not upgraded, Ready and schedulable: %s", line)
+			}
+			By("checking the workers' kubelet was upgraded through its package, and the control plane's in place")
+			for _, node := range workerNodes {
+				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
+					"dpkg-query", "-W", "-f", "${Version} ${Status}", "kubelet").CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+				Expect(string(out)).To(HavePrefix(strings.TrimPrefix(target, "v")+"-"), node)
+				Expect(string(out)).To(HaveSuffix(" ok installed"), node)
+			}
+			for node := range strings.FieldsSeq(cpNames) {
+				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
+					"dpkg", "-S", "/usr/bin/kubelet").CombinedOutput()
+				Expect(err).To(HaveOccurred(), "%s's kubelet belongs to a package: %s", node, out)
 			}
 			serverVersion, err := kubectl("get", "--raw", "/version")
 			Expect(err).NotTo(HaveOccurred())
@@ -929,6 +997,36 @@ func kubectlApply(manifest string) error {
 	cmd.Stdin = strings.NewReader(manifest)
 	_, err := utils.Run(cmd)
 	return err
+}
+
+// installKubeletDeb, run on a Kind node, installs the kubelet and kubeadm
+// packages of the version the node runs as the kubeadm installation docs
+// do on a Debian host: from the signed pkgs.k8s.io repository, held. The
+// node's own /etc/default/kubelet is kept, as an admin's edited one would
+// be, and the kubelet restarted onto the packaged binary.
+const installKubeletDeb = `set -eu
+v="$(kubelet --version | sed 's/^Kubernetes v//')"
+minor="v$(echo "${v}" | cut -d. -f1,2)"
+mkdir -p /etc/apt/keyrings
+curl -fsSL "https://pkgs.k8s.io/core:/stable:/${minor}/deb/Release.key" -o /etc/apt/keyrings/kubernetes-apt-keyring.asc
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/${minor}/deb/ /" \
+  > /etc/apt/sources.list.d/kubernetes.list
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update
+apt-get -qq install -y --no-install-recommends -o Dpkg::Options::=--force-confold "kubelet=${v}-*" "kubeadm=${v}-*"
+apt-mark hold kubelet kubeadm
+systemctl restart kubelet
+dpkg -S "$(readlink -f /usr/bin/kubelet)"
+`
+
+// nodeReadySince returns the status of node's Ready condition and when it
+// last changed.
+func nodeReadySince(g Gomega, node string) string {
+	out, err := kubectl("get", "node", node, "-o", `jsonpath={.status.conditions[?(@.type=="Ready")].status} `+
+		`{.status.conditions[?(@.type=="Ready")].lastTransitionTime}`)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(out).To(HavePrefix("True "), node)
+	return out
 }
 
 // upgradeField reads a jsonpath of the KubernetesUpgrade name.

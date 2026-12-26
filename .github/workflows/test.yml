@@ -45,3 +45,8 @@ jobs:
 
       - name: Running the dependency install tests
         run: make test-executor-deps
+
+      # The operator cannot upgrade a kubelet installed from an rpm, so
+      # preflight and the upgrade must refuse it before changing the node.
+      - name: Running the rpm kubelet refusal tests
+        run: make test-executor-rpm
