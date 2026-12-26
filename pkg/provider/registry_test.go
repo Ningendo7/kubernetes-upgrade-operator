@@ -18,6 +18,7 @@ package provider
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -60,6 +61,36 @@ func TestRegistry_RegisterAndGet(t *testing.T) {
 	}
 	if got.Type() != upgradev1alpha1.ProviderKubeadm {
 		t.Errorf("got Type() = %v, want %v", got.Type(), upgradev1alpha1.ProviderKubeadm)
+	}
+}
+
+// TestRegistry_ConcurrentRegisterAndGet: tests register adapters while a
+// running manager's reconcile workers look them up. Run with -race, this
+// fails if Register or Get touches the map unlocked.
+func TestRegistry_ConcurrentRegisterAndGet(t *testing.T) {
+	r := NewRegistry()
+	types := []upgradev1alpha1.ProviderType{
+		upgradev1alpha1.ProviderKubeadm, upgradev1alpha1.ProviderGeneric,
+		upgradev1alpha1.ProviderAWSAutoScalingGroup, upgradev1alpha1.ProviderLinodeLKE,
+	}
+	var wg sync.WaitGroup
+	for _, pt := range types {
+		wg.Go(func() {
+			for range 100 {
+				r.Register(fakeAdapter{providerType: pt})
+			}
+		})
+		wg.Go(func() {
+			for range 100 {
+				r.Get(pt)
+			}
+		})
+	}
+	wg.Wait()
+	for _, pt := range types {
+		if a, ok := r.Get(pt); !ok || a.Type() != pt {
+			t.Errorf("%s: got %v, %v; want it registered", pt, a, ok)
+		}
 	}
 }
 

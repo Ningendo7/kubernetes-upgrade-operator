@@ -2,6 +2,10 @@
 
 The project follows the standard kubebuilder v4 layout; [AGENTS.md](../AGENTS.md) lists the layout and the `make` targets.
 
+## Tests
+
+`make test` runs the unit and envtest suites with the race detector, locally and in CI. The envtest suite reconciles four NodeGroupUpgrades at once, and state that reconcile workers share, such as `k8sutil.Sightings` and the adapter registry, has a test that uses it from several goroutines, so a missing lock fails the run. The race detector finds only races that a test makes happen: give new shared state a test like those.
+
 ## The Helm chart
 
 The chart in `charts/chart` is generated from `config/` by `make helm-generate`, which also reapplies what the chart adds on top of the kubebuilder plugin's output. CI fails when the committed chart differs from a fresh one, so change `config/` (or the files under `hack/helm/`) and regenerate rather than editing the chart. The alert rules and the Grafana dashboard reach the chart the same way: `make helm-generate` copies `config/prometheus/alerts.yaml` and `config/grafana/dashboard.json` into `charts/chart/files/`, which the chart's own templates read. `make test-alerts` unit-tests the rules as the chart renders them.

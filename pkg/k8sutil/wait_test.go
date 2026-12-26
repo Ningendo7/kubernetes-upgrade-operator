@@ -18,6 +18,8 @@ package k8sutil
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,6 +135,38 @@ func TestSightings_SeenForAndClear(t *testing.T) {
 	s.Clear("k")
 	if got := s.SeenFor("k", t0.Add(2*time.Minute)); got != 0 {
 		t.Errorf("after Clear: got %s, want 0", got)
+	}
+}
+
+// TestSightings_ConcurrentUse: one Sightings is shared by every reconcile
+// worker, and by every group a provider adapter upgrades, so it is used
+// from several goroutines at once. Run with -race, this fails if any
+// method reads or writes the map unlocked. The times pass the sweep
+// interval, so sweeps run while other goroutines write.
+func TestSightings_ConcurrentUse(t *testing.T) {
+	var s Sightings
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	const workers, steps = 8, 200
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			own := fmt.Sprintf("drain/w%d", w)
+			for i := range steps {
+				now := t0.Add(time.Duration(i) * time.Minute)
+				s.SeenFor(own, now)
+				s.Since("shared", t0, now)
+				if i%10 == 0 {
+					s.Clear("shared")
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for w := range workers {
+		own := fmt.Sprintf("drain/w%d", w)
+		if got := s.SeenFor(own, t0.Add(steps*time.Minute)); got != steps*time.Minute {
+			t.Errorf("%s: got %s, want %s", own, got, steps*time.Minute)
+		}
 	}
 }
 
