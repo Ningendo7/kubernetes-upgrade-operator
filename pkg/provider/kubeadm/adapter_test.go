@@ -1622,3 +1622,36 @@ func TestImagePullFailure(t *testing.T) {
 		}
 	})
 }
+
+// TestCountNotReadyNodes_ReadsWithoutCopying: the add-on check after each
+// control-plane node counts the cluster's Nodes that are not Ready, which
+// only reads them, so it lists them from the cache without copying every
+// Node in the cluster each time.
+func TestCountNotReadyNodes_ReadsWithoutCopying(t *testing.T) {
+	ready := nodeAt("ready", "v1.31.0")
+	ready.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+	notReady := nodeAt("not-ready", "v1.31.0")
+	notReady.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	unknown := nodeAt("no-condition", "v1.31.0")
+	copied := 0
+	c := fake.NewClientBuilder().WithScheme(adapterTestScheme()).WithObjects(ready, notReady, unknown).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch,
+			list client.ObjectList, opts ...client.ListOption) error {
+			if _, nodes := list.(*corev1.NodeList); nodes &&
+				!slices.Contains(opts, client.ListOption(client.UnsafeDisableDeepCopy)) {
+				copied++
+			}
+			return c.List(ctx, list, opts...)
+		}}).Build()
+
+	n, err := countNotReadyNodes(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("counted %d Nodes not Ready, want 2", n)
+	}
+	if copied > 0 {
+		t.Errorf("listed the Nodes with a copy of each %d times", copied)
+	}
+}

@@ -48,8 +48,12 @@ func (r *NodeGroupUpgradeReconciler) reconcileDelete(ctx context.Context,
 		return ctrl.Result{}, nil
 	}
 	log := logf.FromContext(ctx)
+	// Read from the cache without copying: it holds every Node in the
+	// cluster, and groups are deleted several at a time. Only the few
+	// Nodes this group cordoned are written, each from its own copy, as
+	// the uncopied ones are the cache's own.
 	var nodes corev1.NodeList
-	if err := r.List(ctx, &nodes); err != nil {
+	if err := r.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {
 		return ctrl.Result{}, fmt.Errorf("listing nodes to uncordon: %w", err)
 	}
 	var running []string
@@ -65,10 +69,11 @@ func (r *NodeGroupUpgradeReconciler) reconcileDelete(ctx context.Context,
 	}
 	owner := cordonOwner(ng)
 	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		if node.Annotations[k8sutil.CordonedByAnnotation] != owner || slices.Contains(running, node.Name) {
+		cached := &nodes.Items[i]
+		if cached.Annotations[k8sutil.CordonedByAnnotation] != owner || slices.Contains(running, cached.Name) {
 			continue
 		}
+		node := cached.DeepCopy()
 		if _, err := k8sutil.UncordonNode(ctx, r.Client, node, owner); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue

@@ -108,15 +108,20 @@ spec:
             port: 8081
           initialDelaySeconds: 5
           periodSeconds: 10
-        # TODO(user): Configure the resources accordingly based on the project requirements.
-        # More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+        # The leader holds every Node in its cache, and during an upgrade
+        # every executor Job and the upgrade's node groups too. With 5,000
+        # Nodes it holds about 40Mi idle and up to about 155Mi during a
+        # 1,000-node upgrade (docs/operating.md#scale). The request covers
+        # an upgrade, so node memory pressure does not evict the manager
+        # first; the limit leaves room above it, which GOMEMLIMIT (see
+        # MEMORY_LIMIT) uses before the kernel would kill it.
         resources:
           limits:
             cpu: 500m
-            memory: 128Mi
+            memory: 256Mi
           requests:
             cpu: 10m
-            memory: 64Mi
+            memory: 128Mi
         volumeMounts: []
       volumes: []
       serviceAccountName: controller-manager

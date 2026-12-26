@@ -29,8 +29,10 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -1092,6 +1094,88 @@ func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
 	}
 }
 
+// TestFinalize_ReadsNodesWithoutCopyingTheCache: the cache holds every Node
+// in the cluster and groups are deleted several at a time, so finalizing
+// lists Nodes without copying them. Those are the cache's own objects, so
+// the Nodes it uncordons are written from copies, and the cache is left
+// as it was.
+func TestFinalize_ReadsNodesWithoutCopyingTheCache(t *testing.T) {
+	ctx := context.Background()
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	n := readyNode("ours", "v1.30.14")
+	n.Spec.Unschedulable = true
+	n.Annotations = map[string]string{k8sutil.CordonedByAnnotation: "control-plane"}
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, n)
+	cache := shareNodeLists(t, r)
+
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, ng); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	node, err := k8sutil.GetNode(ctx, r.Client, "ours")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.Spec.Unschedulable {
+		t.Error("the group's node is still cordoned")
+	}
+	if cache.copied > 0 {
+		t.Errorf("finalizing copied every Node %d times", cache.copied)
+	}
+	if got := cache.annotations["ours"][k8sutil.CordonedByAnnotation]; got != "control-plane" {
+		t.Errorf("uncordoning wrote to the cache's own Node: its annotation is %q", got)
+	}
+}
+
+// sharedNodeLists is what shareNodeLists records.
+type sharedNodeLists struct {
+	copied      int
+	annotations map[string]map[string]string
+}
+
+// shareNodeLists makes r's client list Nodes as the manager's cache does:
+// a list without client.UnsafeDisableDeepCopy copies every Node, which it
+// counts, and one with it hands out the cache's own objects, here their
+// annotation maps, the same each time, so writing to them shows.
+func shareNodeLists(t *testing.T, r *NodeGroupUpgradeReconciler) *sharedNodeLists {
+	t.Helper()
+	inner, ok := r.Client.(client.WithWatch)
+	if !ok {
+		t.Fatalf("client %T cannot be intercepted", r.Client)
+	}
+	shared := &sharedNodeLists{annotations: map[string]map[string]string{}}
+	r.Client = interceptor.NewClient(inner, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			nodes, isNodes := list.(*corev1.NodeList)
+			if !isNodes {
+				return c.List(ctx, list, opts...)
+			}
+			if !slices.Contains(opts, client.ListOption(client.UnsafeDisableDeepCopy)) {
+				shared.copied++
+				return c.List(ctx, list, opts...)
+			}
+			if err := c.List(ctx, nodes, opts...); err != nil {
+				return err
+			}
+			for i := range nodes.Items {
+				name := nodes.Items[i].Name
+				if _, seen := shared.annotations[name]; !seen {
+					shared.annotations[name] = nodes.Items[i].Annotations
+				}
+				nodes.Items[i].Annotations = shared.annotations[name]
+			}
+			return nil
+		},
+	})
+	return shared
+}
+
 // TestDrainStuck_ReportedWithThePodAndClearedOnceThrough: a drain blocked
 // past its timeout says which pod blocks it and why, in a condition, the
 // group's message and a Warning event; once evictions go through, the
@@ -1296,12 +1380,25 @@ func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
 			}
 		}
 		if _, ok := obj.(*corev1.Node); ok {
-			node := &corev1.Node{
-				Name: "n", ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
-				Status: corev1.NodeStatus{
-					Images:   []corev1.ContainerImage{{Names: []string{"registry.example/app:v1"}}},
-					NodeInfo: corev1.NodeSystemInfo{KubeletVersion: "v1.31.0"},
+			read := corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+				Addresses:  []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.1"}},
+				NodeInfo: corev1.NodeSystemInfo{
+					KubeletVersion: "v1.31.0", OperatingSystem: "linux", Architecture: "amd64",
 				},
+			}
+			full := read
+			full.Images = []corev1.ContainerImage{{Names: []string{"registry.example/app:v1"}}}
+			full.Capacity = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")}
+			full.Allocatable = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("7")}
+			full.VolumesInUse = []corev1.UniqueVolumeName{"kubernetes.io/csi/ebs^vol-1"}
+			full.VolumesAttached = []corev1.AttachedVolume{{Name: "kubernetes.io/csi/ebs^vol-1"}}
+			full.DaemonEndpoints = corev1.NodeDaemonEndpoints{KubeletEndpoint: corev1.DaemonEndpoint{Port: 10250}}
+			node := &corev1.Node{
+				Name: "n", Labels: map[string]string{"pool": "a"},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubelet"}},
+				Spec:          corev1.NodeSpec{Unschedulable: true},
+				Status:        full,
 			}
 			out, err := by.Transform(node)
 			if err != nil {
@@ -1311,11 +1408,14 @@ func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
 			if !ok {
 				t.Fatalf("transform returned %T", out)
 			}
-			if slim.Status.Images != nil || slim.ManagedFields != nil {
-				t.Errorf("cached Node keeps images %v and managed fields %v", slim.Status.Images, slim.ManagedFields)
+			if slim.ManagedFields != nil {
+				t.Errorf("cached Node keeps managed fields %v", slim.ManagedFields)
 			}
-			if slim.Status.NodeInfo.KubeletVersion != "v1.31.0" {
-				t.Errorf("cached Node lost its kubelet version")
+			if !equality.Semantic.DeepEqual(slim.Status, read) {
+				t.Errorf("cached Node status = %+v, want only what the operator reads: %+v", slim.Status, read)
+			}
+			if !slim.Spec.Unschedulable || slim.Labels["pool"] != "a" {
+				t.Errorf("cached Node lost its spec or labels: %+v", slim)
 			}
 		}
 	}

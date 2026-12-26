@@ -1141,10 +1141,12 @@ func addOnsRolledOut(ctx context.Context, c client.Client) (bool, string, error)
 	return true, "", nil
 }
 
-// countNotReadyNodes counts the cluster's nodes that are not Ready.
+// countNotReadyNodes counts the cluster's nodes that are not Ready. It
+// only reads them, so it lists them from the cache without copying every
+// Node in the cluster on each check.
 func countNotReadyNodes(ctx context.Context, c client.Client) (int32, error) {
 	var nodes corev1.NodeList
-	if err := c.List(ctx, &nodes); err != nil {
+	if err := c.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {
 		return 0, fmt.Errorf("listing nodes: %w", err)
 	}
 	var n int32

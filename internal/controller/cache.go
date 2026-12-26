@@ -33,11 +33,13 @@ import (
 // cluster-wide; Jobs only in executorNamespace, the one place this
 // operator creates them. See ClientOptions for the types read live.
 //
-// Managed fields are dropped from every cached object, and image lists
-// from Nodes: the operator reads neither, and together they are most of
-// a Node's size. Writes are unaffected: Node writes are patches, which
-// only send what changed, and an update without managed fields leaves
-// them as they are.
+// Managed fields are dropped from every cached object. A cached Node keeps
+// of its status only what the operator reads: its conditions, addresses
+// and nodeInfo. The rest, images, volumes, capacity and allocatable above
+// all, is most of a Node's size, and a cache holds every Node in the
+// cluster. Writes are unaffected: Node writes are patches, computed
+// between two cached copies and sending only what changed, and none
+// writes a Node's status.
 func CacheOptions(executorNamespace string) cache.Options {
 	return cache.Options{
 		DefaultTransform: cache.TransformStripManagedFields(),
@@ -70,7 +72,11 @@ func ClientOptions() client.Options {
 func slimNode(obj any) (any, error) {
 	if node, ok := obj.(*corev1.Node); ok {
 		node.ManagedFields = nil
-		node.Status.Images = nil
+		node.Status = corev1.NodeStatus{
+			Conditions: node.Status.Conditions,
+			Addresses:  node.Status.Addresses,
+			NodeInfo:   node.Status.NodeInfo,
+		}
 	}
 	return obj, nil
 }
