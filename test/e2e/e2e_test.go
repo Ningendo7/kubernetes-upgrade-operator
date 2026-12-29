@@ -19,6 +19,7 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -156,6 +157,23 @@ var _ = Describe("Manager", Ordered, func() {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
 			} else {
 				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
+			}
+
+			// What an upgrade that failed or stopped says about why, and
+			// the log of each executor Job: the operator keeps a failed
+			// Job, and its log is where a node's own error is.
+			By("Fetching the upgrades' status and the executor Jobs' logs")
+			for _, args := range [][]string{
+				{"get", "kubernetesupgrades,nodegroupupgrades", "-o", "yaml"},
+				{"-n", executorNamespace, "get", "jobs,pods", "-o", "wide"},
+				{"-n", executorNamespace, "logs", "-l", "batch.kubernetes.io/job-name", "--all-containers",
+					"--prefix", "--tail=100", "--max-log-requests=20"},
+			} {
+				out, err := utils.Run(exec.Command("kubectl", args...))
+				_, _ = fmt.Fprintf(GinkgoWriter, "kubectl %s:\n%s\n", strings.Join(args, " "), out)
+				if err != nil {
+					_, _ = fmt.Fprintf(GinkgoWriter, "Failed to run it: %s\n", err)
+				}
 			}
 
 			By("Fetching curl-metrics logs")
@@ -631,9 +649,15 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			workerNodes := strings.Fields(workerOut)
 			Expect(workerNodes).NotTo(BeEmpty())
+			projectDir, err := utils.GetProjectDir()
+			Expect(err).NotTo(HaveOccurred())
+			repoKey, err := os.ReadFile(filepath.Join(projectDir, "hack", "pkgs.k8s.io-release-key.asc"))
+			Expect(err).NotTo(HaveOccurred())
 			for _, node := range workerNodes {
-				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
-					"sh", "-c", installKubeletDeb).CombinedOutput()
+				install := exec.CommandContext(context.Background(), containerTool(), "exec", "-i", node,
+					"sh", "-c", installKubeletDeb)
+				install.Stdin = bytes.NewReader(repoKey)
+				out, err := install.CombinedOutput()
 				Expect(err).NotTo(HaveOccurred(), string(out))
 				_, err = kubectl("wait", "--for=condition=Ready", "node/"+node, "--timeout=3m")
 				Expect(err).NotTo(HaveOccurred())
@@ -1003,12 +1027,15 @@ func kubectlApply(manifest string) error {
 // packages of the version the node runs as the kubeadm installation docs
 // do on a Debian host: from the signed pkgs.k8s.io repository, held. The
 // node's own /etc/default/kubelet is kept, as an admin's edited one would
-// be, and the kubelet restarted onto the packaged binary.
+// be, and the kubelet restarted onto the packaged binary. The signing key
+// is read from stdin, the repository's copy in hack/: the copy the
+// repositories of some older minors serve has expired, and apt refuses
+// their signatures with it, while hack/ holds the same key renewed.
 const installKubeletDeb = `set -eu
 v="$(kubelet --version | sed 's/^Kubernetes v//')"
 minor="v$(echo "${v}" | cut -d. -f1,2)"
 mkdir -p /etc/apt/keyrings
-curl -fsSL "https://pkgs.k8s.io/core:/stable:/${minor}/deb/Release.key" -o /etc/apt/keyrings/kubernetes-apt-keyring.asc
+cat > /etc/apt/keyrings/kubernetes-apt-keyring.asc
 echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.k8s.io/core:/stable:/${minor}/deb/ /" \
   > /etc/apt/sources.list.d/kubernetes.list
 export DEBIAN_FRONTEND=noninteractive

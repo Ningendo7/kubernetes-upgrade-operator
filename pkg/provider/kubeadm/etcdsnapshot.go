@@ -64,7 +64,41 @@ const (
 	kubeadmEtcdDataVolume = "etcd-data"
 	defaultEtcdDataDir    = "/var/lib/etcd"
 	etcdutlPath           = "/usr/local/bin/etcdutl"
+	// etcd images of v3.6.0 to v3.6.4 carry this etcdctl of v3.5 beside
+	// their own, which has no snapshot status.
+	etcdctl35Path = "/usr/local/bin/etcdctl-3.5.21"
 )
+
+// etcdImageVersion reads the etcd version from the tag of a kubeadm etcd
+// image, such as registry.k8s.io/etcd:3.5.15-0. ok is false for an image
+// named by digest alone or with a tag of another form.
+var etcdImageVersion = regexp.MustCompile(`:v?(\d+)\.(\d+)\.(\d+)[^:/]*(@|$)`)
+
+// snapshotStatusCommand is the command, in the etcd image, that reads a
+// snapshot's status. The registry.k8s.io etcd images carry etcdutl from
+// v3.5.23 and v3.6.5 on. Before that, a v3.5 image has only etcdctl, whose
+// snapshot status v3.5 still has, and a v3.6 image has the v3.5 etcdctl
+// as well, which reads a v3.6 snapshot. An image whose version cannot be
+// read from its tag is taken to carry etcdutl.
+func snapshotStatusCommand(image string) string {
+	m := etcdImageVersion.FindStringSubmatch(image)
+	if m == nil {
+		return etcdutlPath
+	}
+	major, _ := strconv.Atoi(m[1])
+	minor, _ := strconv.Atoi(m[2])
+	patch, _ := strconv.Atoi(m[3])
+	switch {
+	case major != 3:
+		return etcdutlPath
+	case minor < 5 || minor == 5 && patch < 23:
+		return etcdctlPath
+	case minor == 6 && patch < 5:
+		return etcdctl35Path
+	default:
+		return etcdutlPath
+	}
+}
 
 // etcdSnapshotJobDeadline bounds one snapshot pod. etcd recommends a
 // space quota of at most 8 GiB, a database a control-plane disk writes
@@ -128,9 +162,9 @@ func etcdDataDir(pod *corev1.Pod) string {
 //     mount of /etc/kubernetes/manifests, which holds no keys.
 //   - save runs etcdctl snapshot save, which writes file.part and renames
 //     it once etcd has sent all of it.
-//   - verify runs etcdutl snapshot status, which reads the whole file and
-//     fails on one that is cut short or corrupt, and prints the revision
-//     and size the operator records.
+//   - verify runs snapshot status (see snapshotStatusCommand), which
+//     reads the whole file and fails on one that is cut short or corrupt,
+//     and prints the revision and size the operator records.
 //
 // save and verify come from the image of the node's etcd pod, as the
 // etcdctl health check does, so the snapshot is written and checked by
@@ -189,7 +223,7 @@ func buildEtcdSnapshotJob(nodeName, file, upgradePrefix string, etcdPod *corev1.
 		Name:                     etcdSnapshotVerifyContainer,
 		Image:                    etcdImage(etcdPod),
 		ImagePullPolicy:          corev1.PullNever,
-		Command:                  []string{etcdutlPath},
+		Command:                  []string{snapshotStatusCommand(etcdImage(etcdPod))},
 		Args:                     []string{"snapshot", "status", target, "--write-out=json"},
 		VolumeMounts:             []corev1.VolumeMount{readOnlySnapshots},
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
@@ -326,8 +360,10 @@ func (a *Adapter) SnapshotEtcd(ctx context.Context, uc provider.UpgradeContext, 
 	return true, snapshots, "", nil
 }
 
-// readEtcdSnapshot reads what etcdutl printed about the snapshot a
-// finished Job wrote, or says why it cannot.
+// readEtcdSnapshot reads what snapshot status printed about the snapshot
+// a finished Job wrote, or says why it cannot. The JSON is its last line:
+// the log holds stderr too, where etcdctl of v3.5 first says the command
+// is deprecated.
 func readEtcdSnapshot(ctx context.Context, output JobOutput, job *batchv1.Job) (upgradev1alpha1.EtcdSnapshot, string) {
 	printed, err := output(ctx, job, etcdSnapshotVerifyContainer)
 	if err != nil {
@@ -337,7 +373,8 @@ func readEtcdSnapshot(ctx context.Context, output JobOutput, job *batchv1.Job) (
 		Revision  int64 `json:"revision"`
 		TotalSize int64 `json:"totalSize"`
 	}
-	if err := json.Unmarshal([]byte(printed), &status); err != nil || status.TotalSize <= 0 {
+	lines := strings.Split(strings.TrimSpace(printed), "\n")
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &status); err != nil || status.TotalSize <= 0 {
 		return upgradev1alpha1.EtcdSnapshot{}, fmt.Sprintf("could not read the snapshot's status from %q",
 			truncate(printed))
 	}

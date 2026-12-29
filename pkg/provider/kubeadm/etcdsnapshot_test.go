@@ -77,8 +77,9 @@ func TestBuildEtcdSnapshotJob_SavesWithTheNodesOwnEtcd(t *testing.T) {
 		strings.Contains(args, "--cluster") || !strings.HasSuffix(args, "snapshot save "+file) {
 		t.Errorf("save must run etcdctl snapshot save against the node's own member, got %q", args)
 	}
-	if args := strings.Join(verify.Args, " "); args != "snapshot status "+file+" --write-out=json" {
-		t.Errorf("verify args %q", args)
+	if args := strings.Join(verify.Args, " "); args != "snapshot status "+file+" --write-out=json" ||
+		!slices.Equal(verify.Command, []string{etcdutlPath}) {
+		t.Errorf("verify runs %v %q, want etcdutl snapshot status", verify.Command, args)
 	}
 	if env := envOf(room); env["UPGRADE_PREFIX"] != "up-1234abcd-" || env["ETCD_DATA"] != etcdDataMount ||
 		env["KUBEADM_DIR"] != kubeadmDirMount {
@@ -90,6 +91,50 @@ func TestBuildEtcdSnapshotJob_SavesWithTheNodesOwnEtcd(t *testing.T) {
 	}
 	if !readOnlyJob(job) {
 		t.Error("a snapshot Job must count as one that is safe to stop, for Abandon")
+	}
+}
+
+// TestSnapshotStatusCommand: each etcd image is read back with a command
+// it carries, as listed from the images on registry.k8s.io: etcdutl from
+// v3.5.23 and v3.6.5 on, etcdctl in an older v3.5 image, and the v3.5
+// etcdctl that an older v3.6 image carries beside its own.
+func TestSnapshotStatusCommand(t *testing.T) {
+	const digest = "@sha256:4f8c1c0a3a8e2f1d6b7c9e0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e"
+	for image, want := range map[string]string{
+		"registry.k8s.io/etcd:3.5.15-0":                   etcdctlPath,
+		"registry.k8s.io/etcd:3.5.21-0":                   etcdctlPath,
+		"registry.k8s.io/etcd:3.5.23-0":                   etcdutlPath,
+		"registry.k8s.io/etcd:3.6.0-0":                    etcdctl35Path,
+		"registry.k8s.io/etcd:3.6.4-0":                    etcdctl35Path,
+		"registry.k8s.io/etcd:3.6.5-0":                    etcdutlPath,
+		"registry.k8s.io/etcd:3.7.0-0":                    etcdutlPath,
+		"registry.k8s.io/etcd:3.5.15-0" + digest:          etcdctlPath,
+		"mirror.example.com:5000/etcd:3.6.2-0":            etcdctl35Path,
+		"mirror.example.com:5000/k8s/etcd:v3.5.9":         etcdctlPath,
+		"registry.k8s.io/etcd" + digest:                   etcdutlPath,
+		"mirror.example.com:5000/etcd:latest":             etcdutlPath,
+		"mirror.example.com:5000/etcd-3.5.15/etcd:pinned": etcdutlPath,
+	} {
+		if got := snapshotStatusCommand(image); got != want {
+			t.Errorf("%s: %s, want %s", image, got, want)
+		}
+	}
+	job := buildEtcdSnapshotJob("cp-1", "up-1234abcd-v1.31.14.db", "up-1234abcd-", testEtcdPod("cp-1", "3.5.15-0"))
+	if verify := job.Spec.Template.Spec.Containers[0]; !slices.Equal(verify.Command, []string{etcdctlPath}) {
+		t.Errorf("the snapshot of a v3.5.15 member is read back with %v, want etcdctl", verify.Command)
+	}
+}
+
+// TestReadEtcdSnapshot_AfterADeprecationNotice: etcdctl of v3.5 says on
+// stderr, which the log holds too, that snapshot status is deprecated,
+// before the JSON.
+func TestReadEtcdSnapshot_AfterADeprecationNotice(t *testing.T) {
+	printed := "Deprecated: Use `etcdutl snapshot status` instead.\n\n" +
+		`{"hash":2512349141,"revision":2,"totalKey":7,"totalSize":20480}` + "\n"
+	job := &batchv1.Job{Name: "kuo-etcd-snapshot-x"}
+	snapshot, why := readEtcdSnapshot(context.Background(), fixedOutput(printed), job)
+	if why != "" || snapshot.Revision != 2 || snapshot.SizeBytes != 20480 {
+		t.Errorf("got %+v, %q; want revision 2 and 20480 bytes", snapshot, why)
 	}
 }
 

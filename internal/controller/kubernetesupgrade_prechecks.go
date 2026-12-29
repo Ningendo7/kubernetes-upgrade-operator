@@ -447,7 +447,7 @@ func latestSnapshots(snapshots []upgradev1alpha1.EtcdSnapshot) []upgradev1alpha1
 func (r *KubernetesUpgradeReconciler) failEtcdSnapshot(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade,
 	failure string) error {
 	msg := "could not save etcd before upgrading the control plane, so no node was changed: " + failure +
-		". Make room on the node, or set spec.safety.skipEtcdSnapshot if etcd is backed up another way"
+		". If etcd is backed up another way, spec.safety.skipEtcdSnapshot skips the snapshot"
 	meta.SetStatusCondition(&ku.Status.Conditions, metav1.Condition{
 		Type:    etcdSnapshotConditionType,
 		Status:  metav1.ConditionFalse,

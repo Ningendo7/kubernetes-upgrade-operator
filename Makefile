@@ -147,6 +147,16 @@ test-e2e-ha: ## Run the e2e tests against a Kind cluster with three control-plan
 	$(MAKE) test-e2e KIND_CLUSTER=$(KIND_CLUSTER)-ha KIND_CONFIG=test/e2e/kind-config-ha.yaml \
 		KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-ha.kubeconfig E2E_LOAD_BALANCER=haproxy E2E_PROVIDER_OVERRIDE=Kubeadm
 
+# The oldest hop the operator supports, from the oldest version it installs
+# on. A cluster there runs the oldest etcd and package repositories the
+# upgrade meets, which the newest hop never shows.
+E2E_OLDEST_NODE_IMAGE ?= kindest/node:v1.30.13
+E2E_OLDEST_TARGET_VERSION ?= v1.31.14
+.PHONY: test-e2e-oldest
+test-e2e-oldest: ## Run the e2e tests on the oldest upgrade the operator supports.
+	$(MAKE) test-e2e KIND_CLUSTER=$(KIND_CLUSTER)-oldest KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-oldest.kubeconfig \
+		KIND_NODE_IMAGE=$(E2E_OLDEST_NODE_IMAGE) E2E_TARGET_VERSION=$(E2E_OLDEST_TARGET_VERSION)
+
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER) --kubeconfig "$(KIND_KUBECONFIG)"
