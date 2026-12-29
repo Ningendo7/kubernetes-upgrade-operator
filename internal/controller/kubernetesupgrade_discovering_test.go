@@ -359,6 +359,41 @@ func TestCopyTunables(t *testing.T) {
 	}
 }
 
+// TestCopyTunables_StoredDefaultsAreNoChange: a group the API server stored
+// with the CRD's default timeouts matches an upgrade that leaves them
+// unset, so it is not patched on every pass, and a group whose timeouts
+// came from the upgrade goes back to the defaults once the upgrade drops
+// them.
+func TestCopyTunables_StoredDefaultsAreNoChange(t *testing.T) {
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "ku-1"}
+	for _, group := range []upgrade.DiscoveredGroup{
+		{Name: "control-plane", Role: upgradev1alpha1.RoleControlPlane, Provider: upgradev1alpha1.ProviderKubeadm, Nodes: []string{"cp-1"}},
+		{Name: "workers", Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderKubeadm, Nodes: []string{"w-1"}},
+	} {
+		for _, defaults := range []*upgradev1alpha1.UpgradeDefaults{nil, {}} {
+			desired := buildDesiredChild(ku, group, "v1.30.0", nil, defaults)
+			stored := desired.DeepCopy()
+			stored.Spec.NodeReadyTimeoutSeconds = ptr.To(int32(upgradev1alpha1.DefaultNodeReadyTimeoutSeconds))
+			stored.Spec.ControlPlaneHealthTimeoutSeconds = ptr.To(int32(upgradev1alpha1.DefaultControlPlaneHealthTimeoutSeconds))
+			if copyTunables(stored, desired) {
+				t.Errorf("%s with defaults %+v: a group stored with the CRD's default timeouts was reported changed", group.Name, defaults)
+			}
+
+			stored.Spec.NodeReadyTimeoutSeconds = ptr.To(int32(60))
+			stored.Spec.ControlPlaneHealthTimeoutSeconds = ptr.To(int32(120))
+			if !copyTunables(stored, desired) {
+				t.Errorf("%s with defaults %+v: timeouts the upgrade dropped were not reported changed", group.Name, defaults)
+			}
+			if got := stored.Spec.NodeReadyTimeoutSeconds; got == nil || *got != upgradev1alpha1.DefaultNodeReadyTimeoutSeconds {
+				t.Errorf("%s: nodeReadyTimeoutSeconds = %v, want the default", group.Name, got)
+			}
+			if got := stored.Spec.ControlPlaneHealthTimeoutSeconds; got == nil || *got != upgradev1alpha1.DefaultControlPlaneHealthTimeoutSeconds {
+				t.Errorf("%s: controlPlaneHealthTimeoutSeconds = %v, want the default", group.Name, got)
+			}
+		}
+	}
+}
+
 // TestWorkersLeftTooFarBehind: an upgrade that takes the control plane
 // more minor versions past a worker it leaves out than a kubelet may lag
 // (three from 1.28, two before) does not start, whether the worker is
@@ -569,8 +604,9 @@ func TestLatestSnapshots_KeepsTheMostRecent(t *testing.T) {
 
 // TestCRDLimits_MatchTheCode: the schema refuses what the controller
 // checks for first, so a group too large fails the upgrade with a reason
-// instead of a write the API server rejects, and nodeProgress is stored
-// as one atomic value.
+// instead of a write the API server rejects, nodeProgress is stored as one
+// atomic value, and the timeouts the API server defaults are the ones the
+// controller states for a group.
 func TestCRDLimits_MatchTheCode(t *testing.T) {
 	schema := func(file string) map[string]any {
 		raw, err := os.ReadFile("../../config/crd/bases/" + file)
@@ -620,5 +656,16 @@ func TestCRDLimits_MatchTheCode(t *testing.T) {
 	}
 	if got := field(ng, "status", "nodeProgress")["x-kubernetes-list-type"]; got != "atomic" {
 		t.Errorf("status.nodeProgress has list type %v, want atomic", got)
+	}
+	for _, tc := range []struct {
+		name string
+		want int64
+	}{
+		{"nodeReadyTimeoutSeconds", upgradev1alpha1.DefaultNodeReadyTimeoutSeconds},
+		{"controlPlaneHealthTimeoutSeconds", upgradev1alpha1.DefaultControlPlaneHealthTimeoutSeconds},
+	} {
+		if got, _ := field(ng, "spec", tc.name)["default"].(float64); int64(got) != tc.want {
+			t.Errorf("NodeGroupUpgrade spec.%s has default %v, want %d", tc.name, field(ng, "spec", tc.name)["default"], tc.want)
+		}
 	}
 }

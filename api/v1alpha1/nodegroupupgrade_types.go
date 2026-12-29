@@ -35,6 +35,14 @@ const (
 	// pods a drain evicts, or a replacement brings new nodes up before the
 	// old ones go. The upgrade fails past it.
 	MaxGroupNodesDuringUpgrade = 1500
+
+	// DefaultNodeReadyTimeoutSeconds and
+	// DefaultControlPlaneHealthTimeoutSeconds are the timeouts a group gets
+	// when its upgrade leaves them unset. The +default markers on
+	// nodeReadyTimeoutSeconds and controlPlaneHealthTimeoutSeconds state the
+	// same numbers, as markers take only literals.
+	DefaultNodeReadyTimeoutSeconds          = 600
+	DefaultControlPlaneHealthTimeoutSeconds = 900
 )
 
 // NodeGroupRole says whether this group is control-plane or worker nodes.

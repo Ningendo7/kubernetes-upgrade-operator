@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -781,6 +782,16 @@ func buildDesiredChild(
 		if defaults.EvictUnmanagedPods != nil {
 			spec.Drain.EvictUnmanagedPods = *defaults.EvictUnmanagedPods
 		}
+	}
+	// The API server stores the CRD's defaults for timeouts left unset, so
+	// the desired child states them too. Otherwise copyTunables would see
+	// every stored group differ from it and patch the timeouts back to
+	// unset on each pass.
+	if spec.NodeReadyTimeoutSeconds == nil {
+		spec.NodeReadyTimeoutSeconds = ptr.To(int32(upgradev1alpha1.DefaultNodeReadyTimeoutSeconds))
+	}
+	if spec.ControlPlaneHealthTimeoutSeconds == nil {
+		spec.ControlPlaneHealthTimeoutSeconds = ptr.To(int32(upgradev1alpha1.DefaultControlPlaneHealthTimeoutSeconds))
 	}
 
 	// A heuristically-classified group (see pkg/upgrade.DiscoverGroups) got

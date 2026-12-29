@@ -24,10 +24,11 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
 
-// Fallbacks for groups created before the CRD defaulted these fields.
+// Timeouts for a group whose spec leaves them unset. The API server fills
+// in the CRD's defaults on every group it stores, which are the same.
 const (
-	defaultNodeReadyTimeout          = 10 * time.Minute
-	defaultControlPlaneHealthTimeout = 15 * time.Minute
+	defaultNodeReadyTimeout          = upgradev1alpha1.DefaultNodeReadyTimeoutSeconds * time.Second
+	defaultControlPlaneHealthTimeout = upgradev1alpha1.DefaultControlPlaneHealthTimeoutSeconds * time.Second
 )
 
 func nodeReadyTimeout(ng *upgradev1alpha1.NodeGroupUpgrade) time.Duration {
