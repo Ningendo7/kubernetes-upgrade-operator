@@ -18,11 +18,16 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -83,8 +88,8 @@ func trueCondition(condType, reason string) metav1.Condition {
 // TestUpgradeStanding: an upgrade is done once Complete. It waits for a
 // person once Failed, halted past its deadline or by a window it cannot
 // use, or waiting on a group whose provider was guessed or cannot be
-// upgraded; a pause by a person holds it. Anything else is under way, its
-// phase the reason.
+// upgraded, or in a phase this version does not know; a pause by a
+// person holds it. Anything else is under way, its phase the reason.
 func TestUpgradeStanding(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -99,6 +104,8 @@ func TestUpgradeStanding(t *testing.T) {
 		{"complete", upgradev1alpha1.PhaseComplete, false, nil, standingDone, "Complete"},
 		{"complete and paused", upgradev1alpha1.PhaseComplete, true, nil, standingDone, "Complete"},
 		{"failed", upgradev1alpha1.PhaseFailed, false, nil, standingStalled, "Failed"},
+		{"unknown phase", "RollingBack", false, nil, standingStalled, unknownPhaseReason},
+		{"unknown phase and paused", "RollingBack", true, nil, standingStalled, unknownPhaseReason},
 		{"paused", upgradev1alpha1.PhaseWorkersUpgrade, true, nil, standingHeld, "Paused"},
 		{"outside its window", upgradev1alpha1.PhaseWorkersUpgrade, false,
 			[]metav1.Condition{trueCondition(haltedConditionType, upgrade.OutsideMaintenanceWindowReason)},
@@ -135,8 +142,9 @@ func TestUpgradeStanding(t *testing.T) {
 
 // TestGroupStanding: a group is done once Complete. It waits for a person
 // once Failed, paused because its provider cannot be upgraded or was only
-// guessed, owned by no upgrade, or halted past its deadline; a pause by a
-// person, or with its upgrade, holds it. Anything else is under way, its phase the reason.
+// guessed, owned by no upgrade, halted past its deadline, or in a phase
+// this version does not know; a pause by a person, or with its upgrade,
+// holds it. Anything else is under way, its phase the reason.
 func TestGroupStanding(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -149,6 +157,9 @@ func TestGroupStanding(t *testing.T) {
 		{"draining", upgradev1alpha1.NGDraining, nil, standingWorking, "Draining"},
 		{"complete", upgradev1alpha1.NGComplete, nil, standingDone, "Complete"},
 		{"failed", upgradev1alpha1.NGFailed, nil, standingStalled, "Failed"},
+		{"unknown phase", "RollingBack", nil, standingStalled, unknownPhaseReason},
+		{"unknown phase and paused", "RollingBack",
+			[]metav1.Condition{trueCondition(pausedConditionType, pausedByUser)}, standingStalled, unknownPhaseReason},
 		{"provider not implemented", upgradev1alpha1.NGPaused, nil,
 			standingStalled, "ProviderNotImplemented"},
 		{"orphaned", upgradev1alpha1.NGUpgrading,
@@ -181,6 +192,118 @@ func TestGroupStanding(t *testing.T) {
 				t.Error("no message")
 			}
 		})
+	}
+}
+
+// TestStanding_KnowsEveryPhaseTheCRDAdmits: no phase the API server
+// accepts is taken for one written by another version of the operator.
+func TestStanding_KnowsEveryPhaseTheCRDAdmits(t *testing.T) {
+	enum := func(file string) []any {
+		values, _ := crdField(t, crdSchema(t, file), "status", "phase")["enum"].([]any)
+		if len(values) == 0 {
+			t.Fatalf("%s: status.phase has no enum", file)
+		}
+		return values
+	}
+	for _, v := range enum(kubernetesUpgradeCRD) {
+		phase, _ := v.(string)
+		ku := &upgradev1alpha1.KubernetesUpgrade{Status: upgradev1alpha1.KubernetesUpgradeStatus{
+			Phase: upgradev1alpha1.KubernetesUpgradePhase(phase)}}
+		if _, reason, _ := upgradeStanding(ku); reason == unknownPhaseReason {
+			t.Errorf("KubernetesUpgrade phase %s is taken for an unknown one", phase)
+		}
+	}
+	for _, v := range enum(nodeGroupUpgradeCRD) {
+		phase, _ := v.(string)
+		ng := &upgradev1alpha1.NodeGroupUpgrade{Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase: upgradev1alpha1.NodeGroupUpgradePhase(phase)}}
+		if _, reason, _ := groupStanding(ng); reason == unknownPhaseReason {
+			t.Errorf("NodeGroupUpgrade phase %s is taken for an unknown one", phase)
+		}
+	}
+}
+
+// TestReconcile_UnknownPhaseStallsAndChangesNothing: an upgrade and a
+// group in a phase another version of the operator wrote are marked
+// Stalled, so tools and people see that they wait, and nothing else of
+// theirs or of their nodes changes.
+func TestReconcile_UnknownPhaseStallsAndChangesNothing(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		upgradev1alpha1.AddToScheme, corev1.AddToScheme, coordinationv1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const unknown = "RollingBack"
+	node := &corev1.Node{Name: "w-1"}
+	ku := &upgradev1alpha1.KubernetesUpgrade{
+		Name: "upgrade", UID: "uid-upgrade", Finalizers: []string{kubernetesUpgradeFinalizer},
+		Spec:   upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.31.14"},
+		Status: upgradev1alpha1.KubernetesUpgradeStatus{Phase: unknown, Message: "rolling back"},
+	}
+	ng := &upgradev1alpha1.NodeGroupUpgrade{
+		Name: "workers", Finalizers: []string{nodeGroupUpgradeFinalizer},
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+			TargetVersion: "v1.31.14", Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderKubeadm,
+			Strategy: upgradev1alpha1.StrategyInPlace, Nodes: []string{node.Name},
+		},
+		// As the version that wrote the phase left it, with the conditions
+		// a pass sets before it looks at the phase already in place.
+		Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+			Phase:        unknown,
+			NodeProgress: []upgradev1alpha1.NodeProgress{{Name: node.Name, Phase: unknown}},
+			Conditions: []metav1.Condition{
+				{Type: pausedConditionType, Status: metav1.ConditionFalse, Reason: "NotPaused", Message: "reflects spec.paused"},
+				{Type: reconcilingConditionType, Status: metav1.ConditionTrue, Reason: unknown},
+			},
+		},
+	}
+	setParent(ng, ku)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ku, ng, node).
+		WithStatusSubresource(&upgradev1alpha1.KubernetesUpgrade{}, &upgradev1alpha1.NodeGroupUpgrade{}).
+		Build()
+	ctx := context.Background()
+
+	kr := &KubernetesUpgradeReconciler{Client: c, LeaseNamespace: "operator-ns"}
+	if _, err := kr.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ku)}); err != nil {
+		t.Fatal(err)
+	}
+	gr := &NodeGroupUpgradeReconciler{Client: c}
+	if _, err := gr.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ng)}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotKU upgradev1alpha1.KubernetesUpgrade
+	if err := c.Get(ctx, client.ObjectKeyFromObject(ku), &gotKU); err != nil {
+		t.Fatal(err)
+	}
+	var gotNG upgradev1alpha1.NodeGroupUpgrade
+	if err := c.Get(ctx, client.ObjectKeyFromObject(ng), &gotNG); err != nil {
+		t.Fatal(err)
+	}
+	for name, conditions := range map[string][]metav1.Condition{
+		"KubernetesUpgrade": gotKU.Status.Conditions, "NodeGroupUpgrade": gotNG.Status.Conditions,
+	} {
+		stalled := meta.FindStatusCondition(conditions, stalledConditionType)
+		if stalled == nil || stalled.Status != metav1.ConditionTrue || stalled.Reason != unknownPhaseReason ||
+			!strings.Contains(stalled.Message, unknown) {
+			t.Errorf("%s: Stalled is %+v, want True for the unknown phase", name, stalled)
+		}
+	}
+	if gotKU.Status.Phase != unknown || gotKU.Status.Message != ku.Status.Message {
+		t.Errorf("KubernetesUpgrade status became phase %q, message %q", gotKU.Status.Phase, gotKU.Status.Message)
+	}
+	if gotNG.Status.Phase != unknown || !equality.Semantic.DeepEqual(gotNG.Status.NodeProgress, ng.Status.NodeProgress) {
+		t.Errorf("NodeGroupUpgrade status became phase %q, progress %+v", gotNG.Status.Phase, gotNG.Status.NodeProgress)
+	}
+	var gotNode corev1.Node
+	if err := c.Get(ctx, client.ObjectKeyFromObject(node), &gotNode); err != nil {
+		t.Fatal(err)
+	}
+	if gotNode.Spec.Unschedulable {
+		t.Error("the group's node was cordoned")
 	}
 }
 

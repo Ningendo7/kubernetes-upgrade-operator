@@ -602,42 +602,55 @@ func TestLatestSnapshots_KeepsTheMostRecent(t *testing.T) {
 	}
 }
 
+// The generated CRDs, as config/crd/bases names them.
+const (
+	kubernetesUpgradeCRD = "upgrade.ningendo7.github.io_kubernetesupgrades.yaml"
+	nodeGroupUpgradeCRD  = "upgrade.ningendo7.github.io_nodegroupupgrades.yaml"
+)
+
+// crdSchema is the OpenAPI schema of the generated CRD in file.
+func crdSchema(t *testing.T, file string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile("../../config/crd/bases/" + file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd map[string]any
+	if err := yaml.Unmarshal(raw, &crd); err != nil {
+		t.Fatal(err)
+	}
+	versions, _, _ := unstructured.NestedSlice(crd, "spec", "versions")
+	version, ok := versions[0].(map[string]any)
+	if !ok {
+		t.Fatalf("%s has no version", file)
+	}
+	s, _, _ := unstructured.NestedMap(version, "schema", "openAPIV3Schema")
+	return s
+}
+
+// crdField is the schema of the field at path in s.
+func crdField(t *testing.T, s map[string]any, path ...string) map[string]any {
+	t.Helper()
+	fields := make([]string, 0, 2*len(path))
+	for _, p := range path {
+		fields = append(fields, "properties", p)
+	}
+	f, ok, _ := unstructured.NestedMap(s, fields...)
+	if !ok {
+		t.Fatalf("no field %s", strings.Join(path, "."))
+	}
+	return f
+}
+
 // TestCRDLimits_MatchTheCode: the schema refuses what the controller
 // checks for first, so a group too large fails the upgrade with a reason
 // instead of a write the API server rejects, nodeProgress is stored as one
 // atomic value, and the timeouts the API server defaults are the ones the
 // controller states for a group.
 func TestCRDLimits_MatchTheCode(t *testing.T) {
-	schema := func(file string) map[string]any {
-		raw, err := os.ReadFile("../../config/crd/bases/" + file)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var crd map[string]any
-		if err := yaml.Unmarshal(raw, &crd); err != nil {
-			t.Fatal(err)
-		}
-		versions, _, _ := unstructured.NestedSlice(crd, "spec", "versions")
-		version, ok := versions[0].(map[string]any)
-		if !ok {
-			t.Fatalf("%s has no version", file)
-		}
-		s, _, _ := unstructured.NestedMap(version, "schema", "openAPIV3Schema")
-		return s
-	}
-	field := func(s map[string]any, path ...string) map[string]any {
-		fields := make([]string, 0, 2*len(path))
-		for _, p := range path {
-			fields = append(fields, "properties", p)
-		}
-		f, ok, _ := unstructured.NestedMap(s, fields...)
-		if !ok {
-			t.Fatalf("no field %s", strings.Join(path, "."))
-		}
-		return f
-	}
-	ng := schema("upgrade.ningendo7.github.io_nodegroupupgrades.yaml")
-	ku := schema("upgrade.ningendo7.github.io_kubernetesupgrades.yaml")
+	field := func(s map[string]any, path ...string) map[string]any { return crdField(t, s, path...) }
+	ng := crdSchema(t, nodeGroupUpgradeCRD)
+	ku := crdSchema(t, kubernetesUpgradeCRD)
 	for _, tc := range []struct {
 		field map[string]any
 		name  string

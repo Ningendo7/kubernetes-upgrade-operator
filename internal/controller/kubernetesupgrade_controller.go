@@ -240,6 +240,8 @@ func (r *KubernetesUpgradeReconciler) reconcileUpgrade(ctx context.Context,
 	case upgradev1alpha1.PhasePostchecks:
 		return r.reconcilePostchecks(ctx, ku)
 	default:
+		// Marked Stalled by finishPass (see unknownPhaseReason) and
+		// otherwise left alone.
 		log.Info("KubernetesUpgrade in unknown phase, taking no action", "phase", ku.Status.Phase)
 		return ctrl.Result{}, nil
 	}

@@ -66,7 +66,7 @@ Each `KubernetesUpgrade` and `NodeGroupUpgrade` has three conditions that say wh
 |---|---|
 | `Ready` | The upgrade is `Complete`. While it is not, `Ready` is `False` and its reason says why: the phase, `Paused`, or what it waits for. |
 | `Reconciling` | It is under way and goes on by itself, including while it waits for its maintenance window or for another upgrade to finish. |
-| `Stalled` | It cannot go on without a person: it `Failed`, its deadline passed, its maintenance window cannot be used, or one of its groups waits on a provider that was only guessed or that the operator cannot upgrade. |
+| `Stalled` | It cannot go on without a person: it `Failed`, its deadline passed, its maintenance window cannot be used, or one of its groups waits on a provider that was only guessed or that the operator cannot upgrade. Also, with reason `UnknownPhase`, when its phase is one this version of the operator does not know, as after rolling the operator back past the release that added the phase. It is then left alone until a version that knows the phase runs again. |
 
 A paused upgrade has neither `Reconciling` nor `Stalled`. `status.observedGeneration` follows each edit once the controller has taken it in, as these tools expect.
 

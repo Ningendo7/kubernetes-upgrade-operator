@@ -193,8 +193,9 @@ func (r *NodeGroupUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Req
 	case upgradev1alpha1.NGComplete, upgradev1alpha1.NGFailed, upgradev1alpha1.NGPaused:
 		return ctrl.Result{}, nil
 	default:
+		// Marked Stalled (see unknownPhaseReason) and otherwise left alone.
 		log.Info("NodeGroupUpgrade in unknown phase, taking no action", "phase", ng.Status.Phase)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.updateStatus(ctx, &ng)
 	}
 }
 

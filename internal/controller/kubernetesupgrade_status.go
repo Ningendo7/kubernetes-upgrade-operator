@@ -60,18 +60,21 @@ func (r *KubernetesUpgradeReconciler) finishPass(ctx context.Context, ku *upgrad
 }
 
 // upgradeStanding says where ku stands, with the reason and message its
-// Ready, Reconciling and Stalled conditions give. A failed upgrade, one
-// halted past its deadline or by a window it cannot use, and one waiting
-// on a group whose provider was only guessed or cannot be upgraded, wait
-// for a person; a paused one, or one waiting on a group someone paused,
-// goes on once they unpause it.
+// Ready, Reconciling and Stalled conditions give. A failed upgrade, one in
+// a phase this version does not know, one halted past its deadline or by
+// a window it cannot use, and one waiting on a group whose provider was
+// only guessed or cannot be upgraded, wait for a person; a paused one, or
+// one waiting on a group someone paused, goes on once they unpause it.
 func upgradeStanding(ku *upgradev1alpha1.KubernetesUpgrade) (standing, string, string) {
 	switch ku.Status.Phase {
 	case upgradev1alpha1.PhaseComplete:
 		return standingDone, string(upgradev1alpha1.PhaseComplete), ku.Status.Message
 	case upgradev1alpha1.PhaseFailed:
 		return standingStalled, string(upgradev1alpha1.PhaseFailed), ku.Status.Message
+	case "", upgradev1alpha1.PhasePending, upgradev1alpha1.PhaseDiscovering, upgradev1alpha1.PhasePrechecks,
+		upgradev1alpha1.PhaseControlPlaneUpgrade, upgradev1alpha1.PhaseWorkersUpgrade, upgradev1alpha1.PhasePostchecks:
 	default:
+		return standingStalled, unknownPhaseReason, unknownPhaseMessage(string(ku.Status.Phase))
 	}
 	if ku.Spec.Paused {
 		return standingHeld, pausedConditionType, "spec.paused is set"

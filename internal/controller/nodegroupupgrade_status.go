@@ -64,7 +64,10 @@ func groupStanding(ng *upgradev1alpha1.NodeGroupUpgrade) (standing, string, stri
 		return standingStalled, string(upgradev1alpha1.NGFailed), ng.Status.Message
 	case upgradev1alpha1.NGPaused:
 		return standingStalled, "ProviderNotImplemented", ng.Status.Message
+	case "", upgradev1alpha1.NGPending, upgradev1alpha1.NGDraining, upgradev1alpha1.NGUpgrading,
+		upgradev1alpha1.NGVerifying:
 	default:
+		return standingStalled, unknownPhaseReason, unknownPhaseMessage(string(ng.Status.Phase))
 	}
 	if c := meta.FindStatusCondition(ng.Status.Conditions, orphanedConditionType); c != nil &&
 		c.Status == metav1.ConditionTrue {

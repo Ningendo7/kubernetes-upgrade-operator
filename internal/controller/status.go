@@ -220,6 +220,19 @@ const (
 	standingHeld
 )
 
+// unknownPhaseReason is the Stalled reason for an object whose stored phase
+// this version of the operator does not know. The CRD admits only the
+// phases of the version installed with it, so another version wrote it, as
+// when the operator is rolled back past the release that added the phase.
+// The object is left as it is for that version to carry on with: failing
+// it would end an upgrade that version could finish.
+const unknownPhaseReason = "UnknownPhase"
+
+func unknownPhaseMessage(phase string) string {
+	return fmt.Sprintf("status.phase %q is not a phase this version of the operator knows; "+
+		"it changes nothing until a version that knows it runs", phase)
+}
+
 // setSummaryConditions sets Ready, Reconciling and Stalled for s, each with
 // reason and message. Reconciling and Stalled are present only while True,
 // which is how kstatus reads them. Returns whether anything changed.
