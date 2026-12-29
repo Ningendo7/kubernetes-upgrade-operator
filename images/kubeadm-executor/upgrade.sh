@@ -166,9 +166,14 @@ verified_os_release() {
 # it for minutes at a time, daily and after a boot. An install that finds
 # it held is tried again every 10 seconds for up to 10 minutes, and then
 # fails with the message from dpkg. Any other failure fails at once.
+#
+# A conffile the admin edited, such as /etc/default/kubelet with its
+# KUBELET_EXTRA_ARGS, is kept when the package ships a new version of it,
+# which dpkg writes beside it as .dpkg-dist. Without these options dpkg
+# would ask, find no one on stdin, and leave the package unconfigured.
 dpkg_install() {
   waited=0
-  until dpkg -i "$@" 2>"${WORKDIR}/dpkg-install.err"; do
+  until dpkg --force-confdef --force-confold -i "$@" 2>"${WORKDIR}/dpkg-install.err"; do
     cat "${WORKDIR}/dpkg-install.err" >&2
     if ! grep -q "locked by another process" "${WORKDIR}/dpkg-install.err" || [ "${waited}" -ge 600 ]; then
       return 1

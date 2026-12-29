@@ -38,6 +38,8 @@ if [ -z "${FETCH}" ]; then
   exit 1
 fi
 { echo "${FETCH}"; echo "${FUNCTIONS}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
+# The functions alone, for the install of kubelet itself.
+printf '%s\n' "${FUNCTIONS}" > /tmp/functions.sh
 
 apt-get -qq update >/dev/null && apt-get -qq install -y curl >/dev/null
 ARCH="$(dpkg --print-architecture)"
@@ -161,6 +163,51 @@ printf 'SHA256:\n %s 1 main/binary-%s/Packages.gz\n' "${EVIL_IDX_SHA}" "${ARCH}"
   >> "/mirror/evil-trailer/dists/${VERSION_CODENAME}/InRelease"
 run_block "file:///mirror/evil-trailer"
 result $? 1 "checksum outside the signed part ignored"
+
+# The kubelet package's conffile, /etc/default/kubelet, is where admins put
+# KUBELET_EXTRA_ARGS. A new version that ships a different one must keep
+# the admin's edit and install without asking, as the Job has no one to
+# answer, while a conffile nobody edited takes the new version.
+conffile_deb() {
+  rm -rf /conf
+  mkdir -p /conf/DEBIAN /conf/etc/default
+  printf 'Package: fake-conffile\nVersion: %s\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in for kubelet\n' \
+    "$1" > /conf/DEBIAN/control
+  echo /etc/default/fake-conffile > /conf/DEBIAN/conffiles
+  printf '%s\n' "$2" > /conf/etc/default/fake-conffile
+  dpkg-deb --build /conf "${WORKDIR}/conffile-$1.deb" >/dev/null
+}
+conffile_deb 1.0 'EXTRA_ARGS='
+conffile_deb 2.0 'EXTRA_ARGS= # 2.0'
+# shellcheck disable=SC1091
+install_conffile() { (set -eu; . /tmp/functions.sh; dpkg_install "${WORKDIR}/conffile-$1.deb") </dev/null >/tmp/out 2>&1; }
+
+for edited in true false; do
+  dpkg --purge fake-conffile >/dev/null 2>&1 || true
+  rm -f /etc/default/fake-conffile /etc/default/fake-conffile.dpkg-dist
+  install_conffile 1.0 || { cat /tmp/out; exit 1; }
+  if [ "${edited}" = true ]; then
+    echo 'EXTRA_ARGS=--node-ip=10.0.0.5' > /etc/default/fake-conffile
+    want='EXTRA_ARGS=--node-ip=10.0.0.5'
+    what="an edited conffile is kept"
+  else
+    want='EXTRA_ARGS= # 2.0'
+    what="an unedited conffile takes the new version"
+  fi
+  install_conffile 2.0
+  rc=$?
+  tail -n 3 /tmp/out | sed 's/^/    /'
+  result "${rc}" 0 "${what}: installed without a prompt"
+  dpkg-query -W -f='${Version} ${Status}' fake-conffile | grep -qx '2.0 install ok installed'
+  result $? 0 "${what}: the new version is configured"
+  [ "$(cat /etc/default/fake-conffile)" = "${want}" ]
+  result $? 0 "${what}: /etc/default holds ${want}"
+  if [ "${edited}" = true ]; then
+    [ "$(cat /etc/default/fake-conffile.dpkg-dist 2>/dev/null)" = 'EXTRA_ARGS= # 2.0' ]
+    result $? 0 "${what}: the new version is beside it as .dpkg-dist"
+  fi
+done
+dpkg --purge fake-conffile >/dev/null 2>&1 || true
 
 echo "== ${pass} passed, ${fail} failed"
 [ "${fail}" -eq 0 ]
