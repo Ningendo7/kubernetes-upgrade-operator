@@ -2,15 +2,6 @@
 # Jobs fetch. Regenerate with hack/update-checksums.sh; review and commit.
 # DO NOT edit values by hand.
 versions:
-  v1.29.15:
-    amd64:
-      kubeadm: d0744fbaa1e67fc65c4a3409f083e01a4ede58181c759b2feeb08b1ef10d6201
-      kubelet: cd0228a5820f98bbb6371344e5d6645f6486d767c30f927a1d0ec8d17eca4da5
-      kubelet_deb: 4eb32327d2eaf1b39c0587a5d779462025d2c339b896600c70065f93a14e3fab
-    arm64:
-      kubeadm: 5f34cc54cf72426d05f9f10015446fb02dfc8c60c15f4dd8a80eff07d65f054e
-      kubelet: 6bba172d4712fd3d01c6df319db7752a57b47aeea1856b23b3d65a0122a346ce
-      kubelet_deb: 4d1f8cc9697af5cdd3e00a35b00740b547530c72cd54ba92b21b1847ceba297a
   v1.30.0:
     amd64:
       kubeadm: 29f4232c50e6524abba3443ff3b9948d386964d79eb8dfefb409e1f8a8434c14

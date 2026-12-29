@@ -331,9 +331,8 @@ printf "%s\n" "${CLUSTER_CONFIGURATION}" |
 #    CERT_KEPT_MARGIN_SECONDS (30 days). kubeadm renews certificates for a
 #    year even when their CA ends sooner, so they would all stop with it.
 # A certificate a node does not have, such as those of an external etcd,
-# is left out. kubeadm before v1.30 cannot print this list in a form read
-# here, so it is not checked for those targets. Ignoring the
-# CertificateExpiration check turns a failure into a warning.
+# is left out. Ignoring the CertificateExpiration check turns a failure
+# into a warning.
 case ",$(printf "%s" "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" | tr "[:upper:]" "[:lower:]")," in
   *,certificateexpiration,*) CERTS_IGNORED=true ;;
   *) CERTS_IGNORED=false ;;
@@ -370,8 +369,6 @@ if "${KUBEADM}" certs check-expiration --config "${WORKDIR}/cluster.yaml" -o go-
   done < "${WORKDIR}/certs"
   # The fix comes first, so a long list is what a shortened message loses.
   [ -z "${EXPIRING}" ] || CERTS_PROBLEM="Before upgrading, ${REMEDY}: ${EXPIRING}"
-elif grep -q "unknown shorthand flag" "${WORKDIR}/certs.err"; then
-  echo "kubeadm ${TARGET_VERSION} cannot list certificate expiry in a form this check reads; not checked"
 else
   # kubeadm ends its errors with a line on how to see the stack trace.
   CERTS_PROBLEM="could not list the certificates and when they expire: $(grep -v -e "^ *$" -e "stack trace" "${WORKDIR}/certs.err" | tail -1 | sed "s/^error: //")"

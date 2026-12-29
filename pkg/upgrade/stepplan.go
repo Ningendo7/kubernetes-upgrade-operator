@@ -97,7 +97,7 @@ func ComputeStepPlan(current, target string) ([]upgradev1alpha1.UpgradeStep, err
 		var to string
 		if i == int64(diff) {
 			// Final hop lands exactly on the requested target, preserving
-			// any patch/prerelease detail the caller actually asked for.
+			// the patch the caller asked for.
 			to = target
 		} else {
 			to = waypoint(uint64(major), uint64(minor+i))

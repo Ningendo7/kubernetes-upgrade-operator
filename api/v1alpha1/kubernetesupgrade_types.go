@@ -37,12 +37,13 @@ type KubernetesUpgradeSpec struct {
 	// targetVersion is the Kubernetes version to upgrade the cluster to, e.g. "v1.30.4".
 	// It cannot be changed: the upgrade plan is fixed when the upgrade starts, so an
 	// edit would be silently ignored. Create a new KubernetesUpgrade instead.
-	// The leading "v" is optional; a prerelease such as "v1.31.0-rc.1" is
-	// allowed, build metadata is not, since no release is published under it.
+	// The leading "v" is optional. It names a release: the checksum table pins
+	// no prerelease, and kubeadm refuses to upgrade to a release candidate
+	// unless told to, so "v1.31.0-rc.1" is refused, as is build metadata.
 	// Versions the cluster cannot reach from where it is (a downgrade, or too
 	// many minor versions ahead) fail the upgrade before any node is touched,
 	// with the reason in status.message.
-	// +kubebuilder:validation:Pattern=`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`
+	// +kubebuilder:validation:Pattern=`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=64
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="targetVersion is immutable; create a new KubernetesUpgrade to change it"

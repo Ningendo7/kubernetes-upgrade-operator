@@ -67,21 +67,21 @@ func TestComputeStepPlan(t *testing.T) {
 		{
 			name:    "target without a leading v, one minor",
 			current: "v1.29.4",
-			target:  "1.30.0-rc.1",
+			target:  "1.30.2",
 			want: []upgradev1alpha1.UpgradeStep{
-				{FromVersion: "v1.29.4", ToVersion: "v1.30.0-rc.1"},
+				{FromVersion: "v1.29.4", ToVersion: "v1.30.2"},
 			},
 		},
 		{
-			// 1.28 has no pinned release, so its waypoint falls back to
-			// .0; 1.29 does, so its waypoint is the newest pinned patch.
+			// 1.29 has no pinned release, so its waypoint falls back to
+			// .0; 1.30 does, so its waypoint is the newest pinned patch.
 			name:    "multi-minor hop decomposes into single-minor steps",
-			current: "v1.27.4",
-			target:  "v1.30.2",
+			current: "v1.28.4",
+			target:  "v1.31.2",
 			want: []upgradev1alpha1.UpgradeStep{
-				{FromVersion: "v1.27.4", ToVersion: "v1.28.0"},
-				{FromVersion: "v1.28.0", ToVersion: "v1.29.15"},
-				{FromVersion: "v1.29.15", ToVersion: "v1.30.2"},
+				{FromVersion: "v1.28.4", ToVersion: "v1.29.0"},
+				{FromVersion: "v1.29.0", ToVersion: "v1.30.14"},
+				{FromVersion: "v1.30.14", ToVersion: "v1.31.2"},
 			},
 		},
 		{
@@ -161,9 +161,9 @@ func TestNextGroupTarget(t *testing.T) {
 		},
 		{
 			name:         "group two minors behind: clamped to its own next minor, not hop target",
-			groupCurrent: "v1.28.15",
-			hopTarget:    "v1.30.14",
-			want:         "v1.29.15", // newest pinned 1.29 patch
+			groupCurrent: "v1.30.14",
+			hopTarget:    "v1.32.13",
+			want:         "v1.31.14", // newest pinned 1.31 patch
 		},
 		{
 			name:         "group three minors behind: still only one minor at a time",

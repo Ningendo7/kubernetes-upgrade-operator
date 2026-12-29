@@ -1718,8 +1718,6 @@ func TestExecutorPreflight_ChecksCertificateExpiry(t *testing.T) {
 			listed: "apiserver false false -5 2026-12-11T00:00:00Z renewed\n",
 			wantLine: "[WARNING CertificateExpiration]: Before upgrading, renew certificates with kubeadm certs " +
 				"renew all and restart the control-plane static pods: apiserver expired 2026-12-11T00:00:00Z"},
-		{name: "a kubeadm that cannot list them is not checked", stderr: "unknown shorthand flag: 'o' in -o", wantOK: true,
-			wantLine: "kubeadm v1.29.15 cannot list certificate expiry in a form this check reads; not checked"},
 		{name: "a kubeadm that fails to list them fails", stderr: "error: failure loading certificate for CA: " +
 			"couldn't load the certificate file /etc/kubernetes/pki/ca.crt\n" +
 			"To see the stack trace of this error execute with --v=5 or higher",
@@ -1748,7 +1746,7 @@ cat %[4]q
 			write("hostname", "#!/bin/sh\necho test-node\n")
 			cmd := exec.CommandContext(t.Context(), "sh", "-c",
 				"set -eu\nWORKDIR=\"$1\"\nKUBEADM=\"$1/kubeadm\"\n"+section, "sh", dir)
-			cmd.Env = append(os.Environ(), "PATH="+dir+":/usr/bin:/bin", "TARGET_VERSION=v1.29.15",
+			cmd.Env = append(os.Environ(), "PATH="+dir+":/usr/bin:/bin", "TARGET_VERSION=v1.31.14",
 				"KUBEADM_IGNORE_PREFLIGHT_ERRORS="+tc.ignore,
 				"CERT_RENEWED_MARGIN_SECONDS=86400", "CERT_KEPT_MARGIN_SECONDS=2592000")
 			out, err := cmd.CombinedOutput()

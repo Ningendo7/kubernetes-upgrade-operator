@@ -799,12 +799,12 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				}
 				return err
 			}
-			for _, v := range []string{"v1.36.7", "1.36.7", "v1.36.0-rc.1", "v1.36.0-alpha.2"} {
+			for _, v := range []string{"v1.36.7", "1.36.7"} {
 				Expect(create("version-ok", func(ku *upgradev1alpha1.KubernetesUpgrade) {
 					ku.Spec.TargetVersion = v
 				})).To(Succeed(), "targetVersion %q", v)
 			}
-			for _, v := range []string{"v1.36.7 ", "v1.36.7/../../x", "v1.36.7foo", "v01.36.7", "v1.36.7+build.1", "v1.36.7-", "v1.36"} {
+			for _, v := range []string{"v1.36.7 ", "v1.36.7/../../x", "v1.36.7foo", "v01.36.7", "v1.36.7+build.1", "v1.36.7-", "v1.36", "v1.36.0-rc.1", "v1.36.0-alpha.2"} {
 				Expect(create("version-bad", func(ku *upgradev1alpha1.KubernetesUpgrade) {
 					ku.Spec.TargetVersion = v
 				})).To(MatchError(ContainSubstring("targetVersion")), "targetVersion %q", v)
