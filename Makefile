@@ -69,6 +69,19 @@ vet: ## Run go vet against code.
 test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test -race $$(go list ./... | grep -v /e2e) -coverprofile cover.out -timeout 30m
 
+# The stress tests each run a whole upgrade against an API server of their
+# own (internal/controller/stress_test.go). They take minutes, so make test
+# skips them; the Weekly workflow runs both.
+.PHONY: test-scale
+test-scale: setup-envtest ## Upgrade 1,003 nodes in envtest and check API requests, object sizes and time against budgets
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" STRESS_TEST=scale \
+		go test ./internal/controller/ -run '^TestUpgradeAtScale$$' -v -count=1 -timeout 40m
+
+.PHONY: test-chaos
+test-chaos: setup-envtest ## Upgrade in envtest while API requests fail and the manager restarts, with the race detector (STRESS_SEED replays a run)
+	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" STRESS_TEST=chaos \
+		go test -race ./internal/controller/ -run '^TestUpgradeUnderFaults$$' -v -count=1 -timeout 30m
+
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:
