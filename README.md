@@ -40,6 +40,20 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 - **Monitoring:** a `ServiceMonitor`, alert rules and a Grafana dashboard, each off by default, and a cert-manager certificate so Prometheus can verify the metrics endpoint; see [docs/operating.md](docs/operating.md#monitoring).
 - **Without Helm:** each GitHub Release attaches `install.yaml`, the same objects with that release's images, by tag and digest: `kubectl apply -f install.yaml`. From a checkout, `kustomize build config/executor` and `kustomize build config/default` produce them; apply both. Set the manager's `EXECUTOR_IMAGE` to the executor of the same build, by a tag other than `latest` or by digest; `make deploy IMG=<image>:<tag>` and `make build-installer` set it to IMG's tag.
 
+## Supported clusters
+
+| | Supported | Covered in CI |
+|---|---|---|
+| Kubernetes version | The cluster runs 1.30 or later: the admission policies the operator installs need `admissionregistration.k8s.io/v1`. The target is a release pinned in [pkg/checksums/checksums.yaml](pkg/checksums/checksums.yaml), up to five minor versions above the cluster, which the operator takes one minor at a time. A release newer than the table needs an operator release that pins it, or `ALLOW_UNPINNED_CHECKSUMS=true` (see [SECURITY.md](SECURITY.md)). | 1.30 to 1.31, and 1.35 to 1.36 |
+| How the cluster was set up | With kubeadm, which leaves the `kubeadm-config` ConfigMap in `kube-system`. | Kind |
+| Control plane | One node, or several behind a load balancer. Each node is upgraded in turn, so the load balancer must check each API server's `/readyz` ([docs/operating.md](docs/operating.md)). | One node, and three behind HAProxy |
+| etcd | Stacked: checked for health and quorum before each control-plane node, with a snapshot on each node first. External: the upgrade waits for the API servers to report etcd healthy, and takes no snapshot. | Stacked, on etcd 3.5 and 3.6 |
+| API server address | IPv4 or IPv6, on any port, as kubeadm records on each API server's static pod. | IPv4, port 6443 |
+| Node OS | Linux on amd64 or arm64, with the kubelet run by systemd. A kubelet or kubeadm in a directory that cannot be written, as on hosts whose `/usr` is read-only, is refused before the upgrade starts. Windows nodes, virtual kubelets and EKS Fargate nodes are left out of every upgrade. | Kind's Debian-based nodes |
+| How the kubelet was installed | The release binary, or the Debian package from pkgs.k8s.io. A package dependency the node lacks comes from the Ubuntu or Debian archive, or from another one set with `OS_PACKAGE_ARCHIVE_BASE_URL` and `OS_PACKAGE_ARCHIVE_KEYRING`. A kubelet installed from an RPM is refused before any node changes. | Both on Kind. Dependency installs on Ubuntu 24.04 and Debian 12. The RPM refusal on Rocky Linux 9 |
+| Downloads | Each node fetches kubeadm, the kubelet and packages from dl.k8s.io and pkgs.k8s.io, or from mirrors ([SECURITY.md](SECURITY.md)). | The public sources |
+| Size | Groups of up to 1,000 nodes when an upgrade starts, and up to 256 groups ([docs/operating.md](docs/operating.md#scale)). | 1,003 nodes in envtest, weekly |
+
 ## Provider support
 
 | Provider | Strategy default | Status |
