@@ -417,6 +417,18 @@ func (a *Adapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, ba
 		if owner := groupUID(uc.Group); owner != "" {
 			job.Labels[groupUIDLabel] = owner
 		}
+		busy, err := runningExecutorPod(ctx, uc, node.Name, job.Name)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if busy != "" {
+			// PollBatch finds no Job for the node and comes back here once
+			// the pod has stopped (see replaceMissingJob).
+			uc.Log.Info("Waiting for another executor pod on the node to stop before creating its upgrade Job",
+				"job", job.Name, "pod", busy, "node", node.Name)
+			continue
+		}
 		if err := createOrClaimJob(ctx, uc, job); err != nil {
 			errs = append(errs, fmt.Errorf("creating upgrade job for node %q: %w", node.Name, err))
 		}
@@ -721,17 +733,14 @@ func (a *Adapter) replaceMissingJob(
 		}, nil
 	}
 
-	var pods corev1.PodList
-	if err := uc.Reader().List(ctx, &pods, client.InNamespace(ExecutorNamespace),
-		client.MatchingLabels{batchv1.JobNameLabel: jobName}); err != nil {
-		return provider.NodeResult{}, fmt.Errorf("listing pods of missing upgrade job %s: %w", jobName, err)
+	busy, err := runningExecutorPod(ctx, uc, node.Name, "")
+	if err != nil {
+		return provider.NodeResult{}, err
 	}
-	for _, pod := range pods.Items {
-		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed && !containerLost(&pod) {
-			uc.Log.Info("Waiting for a pod of a deleted upgrade Job to stop before creating the Job again",
-				"job", jobName, "pod", pod.Name, "node", node.Name)
-			return inProgress, nil
-		}
+	if busy != "" {
+		uc.Log.Info("Waiting for an executor pod on the node to stop before creating its upgrade Job again",
+			"job", jobName, "pod", busy, "node", node.Name)
+		return inProgress, nil
 	}
 
 	uc.Log.Info("Creating missing upgrade Job again", "job", jobName, "node", node.Name)
@@ -739,6 +748,30 @@ func (a *Adapter) replaceMissingJob(
 		return provider.NodeResult{}, fmt.Errorf("creating missing upgrade job %s again: %w", jobName, err)
 	}
 	return inProgress, nil
+}
+
+// runningExecutorPod names a pod of an executor Job other than except
+// that is still running on nodeName, or returns "". Pods are found by node
+// rather than by Job name: a Job deleted without its pods leaves them
+// running, and a manager of another version, as when the operator is
+// upgraded mid-upgrade, may name the same step's Job differently. Either
+// way a second kubeadm or package install must not start beside it.
+func runningExecutorPod(ctx context.Context, uc provider.UpgradeContext, nodeName, except string) (string, error) {
+	var pods corev1.PodList
+	if err := uc.Reader().List(ctx, &pods, client.InNamespace(ExecutorNamespace),
+		client.MatchingLabels{nodeNameLabel: sanitizeLabelValue(nodeName)}); err != nil {
+		return "", fmt.Errorf("listing executor pods on node %q: %w", nodeName, err)
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if except != "" && pod.Labels[batchv1.JobNameLabel] == except {
+			continue
+		}
+		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed && !containerLost(pod) {
+			return pod.Name, nil
+		}
+	}
+	return "", nil
 }
 
 func nodeStartedAt(group *upgradev1alpha1.NodeGroupUpgrade, nodeName string) *metav1.Time {

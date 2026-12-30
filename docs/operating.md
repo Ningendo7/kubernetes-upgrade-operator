@@ -160,6 +160,10 @@ The operator checks and upgrades each node with a Job in `kubernetes-upgrade-ope
 
 For a shell on a node, use the node itself (SSH, or your provider's console). Deleting the pods policy's binding, the one `kubectl get validatingadmissionpolicybindings` lists with a name ending in `executor-pods-binding`, lifts the refusal until it is restored; `helm upgrade`, or applying `config/executor` again, restores it.
 
+## Upgrading the operator
+
+`helm upgrade` to another release of the operator can run at any time, including while an upgrade is under way. The manager's replicas are replaced one at a time, and the new leader carries on from the upgrade's status, which is kept in the upgrade's objects rather than in the manager. The chart updates the CRDs as well. An executor Job already running keeps the executor image and settings it started with, retries included; nodes that start after the operator is upgraded use the new release's executor. A node's Job does not start while another executor pod is still running on that node, so even a release that named its Jobs differently would wait for the earlier Job's pod rather than start a second upgrade beside it.
+
 ## Uninstalling
 
 The operator removes the finalizers on its upgrades, uncordons the nodes it cordoned and releases the upgrade lease. Uninstalled first, it can do none of this: the upgrades could not be deleted and their nodes would stay cordoned. Deleting the executor namespace kills any upgrade Job still running there, partway through kubeadm or a package install on its node. So remove it in this order:

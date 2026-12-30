@@ -501,6 +501,26 @@ func TestExecutorJobNames_CarryA64BitHash(t *testing.T) {
 	}
 }
 
+// TestExecutorJobNames_StayTheSameAcrossReleases: a manager upgraded
+// mid-upgrade finds the Jobs the one before it started by these names,
+// and one named differently is a second Job for the same step. They are
+// fixed here so that a change to them is a decision, made with a way to
+// find the earlier names, rather than a side effect.
+func TestExecutorJobNames_StayTheSameAcrossReleases(t *testing.T) {
+	for got, want := range map[string]string{
+		jobNameFor("w-1", "v1.31.14", ""):                                           "kuo-upgrade-eb9a6bd2abaf3dc9",
+		jobNameFor("cp-1", "v1.31.14", upgradev1alpha1.StageControlPlaneComponents): "kuo-upgrade-ca4bb0e9c44370d9",
+		jobNameFor("cp-1", "v1.31.14", upgradev1alpha1.StageKubelet):                "kuo-upgrade-43b9ddb66d587196",
+		preflightJobName("w-1", "v1.31.14"):                                         "kuo-preflight-f2a1af0e0704f1ec",
+		etcdctlCheckJobName("cp-1"):                                                 "kuo-etcdctl-a94c2ad7bb9a6a22",
+		etcdSnapshotJobName("cp-1", "up-1234abcd-v1.31.14.db"):                      "kuo-etcd-snapshot-cf5783dfe7676da6",
+	} {
+		if got != want {
+			t.Errorf("job name %s, want %s", got, want)
+		}
+	}
+}
+
 // missingJobGroup is a worker group whose node w-1 started upgrading
 // startedAgo ago.
 func missingJobGroup(startedAgo time.Duration) *upgradev1alpha1.NodeGroupUpgrade {
@@ -532,31 +552,93 @@ func TestAdapter_PollBatch_RecreatesMissingJob(t *testing.T) {
 	}
 }
 
-// TestAdapter_PollBatch_MissingJobWaitsForItsPods: while a pod of the
-// deleted Job still runs, no new Job is created, so two upgrades never run
-// on the host at once.
+// executorPod is a pod of executor Job job on node, in phase.
+func executorPod(job, node string, phase corev1.PodPhase) *corev1.Pod {
+	return &corev1.Pod{
+		Name: job + "-abcde", Namespace: ExecutorNamespace,
+		Labels: map[string]string{batchv1.JobNameLabel: job, nodeNameLabel: node},
+		Status: corev1.PodStatus{Phase: phase},
+	}
+}
+
+// TestAdapter_PollBatch_MissingJobWaitsForItsPods: while an executor pod
+// still runs on the node, no new Job is created, so two upgrades never
+// run on the host at once. That pod may be the deleted Job's own, or one
+// of a Job named another way, as by a manager of another version during
+// an upgrade of the operator. A pod that has stopped, or runs on another
+// node, holds nothing up.
 func TestAdapter_PollBatch_MissingJobWaitsForItsPods(t *testing.T) {
 	name := jobNameFor("w-1", "v1.31.14", "")
-	pod := &corev1.Pod{
-		Name: name + "-abcde", Namespace: ExecutorNamespace,
-		Labels: map[string]string{batchv1.JobNameLabel: name},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	cases := []struct {
+		name     string
+		pod      *corev1.Pod
+		wantWait bool
+	}{
+		{"the deleted Job's pod", executorPod(name, "w-1", corev1.PodRunning), true},
+		{"another version's Job's pod", executorPod("kuo-upgrade-0123456789abcdef", "w-1", corev1.PodPending), true},
+		{"a pod that finished", executorPod("kuo-upgrade-0123456789abcdef", "w-1", corev1.PodSucceeded), false},
+		{"a pod on another node", executorPod(jobNameFor("w-2", "v1.31.14", ""), "w-2", corev1.PodRunning), false},
 	}
-	c := newAdapterTestClient(pod)
-	a := &Adapter{}
-	uc := provider.UpgradeContext{Client: c, Group: missingJobGroup(time.Minute), TargetVersion: "v1.31.14"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newAdapterTestClient(tc.pod)
+			a := &Adapter{}
+			uc := provider.UpgradeContext{Client: c, Group: missingJobGroup(time.Minute), TargetVersion: "v1.31.14"}
 
-	results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
-	if err != nil {
-		t.Fatalf("PollBatch: %v", err)
+			results, err := a.PollBatch(context.Background(), uc, []corev1.Node{testNode("w-1")})
+			if err != nil {
+				t.Fatalf("PollBatch: %v", err)
+			}
+			if len(results) != 1 || results[0].Phase != provider.NodePhaseInProgress {
+				t.Fatalf("results = %+v, want w-1 in progress", results)
+			}
+			var job batchv1.Job
+			err = c.Get(context.Background(), client.ObjectKey{Namespace: ExecutorNamespace, Name: name}, &job)
+			if created := err == nil; created == tc.wantWait {
+				t.Errorf("job created: %v (get err = %v), want %v", created, err, !tc.wantWait)
+			}
+		})
 	}
-	if len(results) != 1 || results[0].Phase != provider.NodePhaseInProgress {
-		t.Fatalf("results = %+v, want w-1 in progress", results)
+}
+
+// TestAdapter_BeginBatch_WaitsForAnotherExecutorPodOnTheNode: a batch
+// does not start a node's upgrade beside a running pod of another
+// executor Job there; the node's other batch members start, and the node
+// starts once that pod has stopped.
+func TestAdapter_BeginBatch_WaitsForAnotherExecutorPodOnTheNode(t *testing.T) {
+	other := executorPod("kuo-upgrade-0123456789abcdef", "w-1", corev1.PodRunning)
+	c := newAdapterTestClient(other)
+	a := &Adapter{}
+	ctx := context.Background()
+	uc := provider.UpgradeContext{Client: c, Group: missingJobGroup(time.Minute), TargetVersion: "v1.31.14"}
+	batch := []corev1.Node{testNode("w-1"), testNode("w-2")}
+	exists := func(node string) bool {
+		t.Helper()
+		var job batchv1.Job
+		err := c.Get(ctx, client.ObjectKey{Namespace: ExecutorNamespace, Name: jobNameFor(node, "v1.31.14", "")}, &job)
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Fatal(err)
+		}
+		return err == nil
 	}
-	var job batchv1.Job
-	err = c.Get(context.Background(), client.ObjectKey{Namespace: ExecutorNamespace, Name: name}, &job)
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("job created while the old pod still runs (get err = %v)", err)
+
+	if err := a.BeginBatch(ctx, uc, batch); err != nil {
+		t.Fatal(err)
+	}
+	if exists("w-1") || !exists("w-2") {
+		t.Fatalf("jobs: w-1 %v, w-2 %v; want only w-2's while another executor pod runs on w-1",
+			exists("w-1"), exists("w-2"))
+	}
+
+	other.Status.Phase = corev1.PodSucceeded
+	if err := c.Status().Update(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.BeginBatch(ctx, uc, batch); err != nil {
+		t.Fatal(err)
+	}
+	if !exists("w-1") {
+		t.Error("no job for w-1 once the other executor pod finished")
 	}
 }
 
@@ -758,7 +840,12 @@ func TestAdapter_BeginBatch_LeftoverJobsFromAnotherUpgrade(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			c := newAdapterTestClient(leftoverJob("old-group", tc.cond))
+			objs := []client.Object{leftoverJob("old-group", tc.cond)}
+			if tc.cond == "" {
+				// The running Job's pod, which is the one the group adopts.
+				objs = append(objs, executorPod(jobNameFor("w1", "v1.31.14", ""), "w1", corev1.PodRunning))
+			}
+			c := newAdapterTestClient(objs...)
 			uc := provider.UpgradeContext{Client: c, TargetVersion: "v1.31.14", Group: workerGroup("new-group")}
 			batch := []corev1.Node{testNode("w1")}
 
