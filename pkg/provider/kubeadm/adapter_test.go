@@ -503,10 +503,30 @@ func TestExecutorJobNames_CarryA64BitHash(t *testing.T) {
 
 // TestExecutorJobNames_StayTheSameAcrossReleases: a manager upgraded
 // mid-upgrade finds the Jobs the one before it started by these names,
-// and one named differently is a second Job for the same step. They are
-// fixed here so that a change to them is a decision, made with a way to
-// find the earlier names, rather than a side effect.
+// and one named differently is a second Job for the same step. A node's
+// executor Jobs and their pods are also found by the node label, which
+// keeps a second Job off the node whatever it is named (see
+// executorBusy), so every kind of executor Job and its pods carry it,
+// under a key that stays the same. Both are fixed here so that a change
+// to them is a decision, made with a way to find the earlier ones,
+// rather than a side effect.
 func TestExecutorJobNames_StayTheSameAcrossReleases(t *testing.T) {
+	if nodeNameLabel != "upgrade.ningendo7.github.io/node" {
+		t.Errorf("node label key %q, want upgrade.ningendo7.github.io/node", nodeNameLabel)
+	}
+	etcdPod := testEtcdPod("cp-1", "3.6.5-0")
+	for kind, job := range map[string]*batchv1.Job{
+		"upgrade":   buildUpgradeJob("cp-1", "v1.31.14", "", upgradeSteps{kubelet: true}, pinnedChecksums{}),
+		"preflight": buildPreflightJob("cp-1", "v1.31.14", "node", pinnedChecksums{}, ""),
+		"etcdctl":   buildEtcdctlHealthCheckJob("cp-1", etcdPod),
+		"snapshot":  buildEtcdSnapshotJob("cp-1", "up-1234abcd-v1.31.14.db", "up-1234abcd-", etcdPod),
+	} {
+		if job.Labels[nodeNameLabel] != "cp-1" || job.Spec.Template.Labels[nodeNameLabel] != "cp-1" {
+			t.Errorf("%s job labels %v, its pods' %v; want both to name node cp-1 under %s",
+				kind, job.Labels, job.Spec.Template.Labels, nodeNameLabel)
+		}
+	}
+
 	for got, want := range map[string]string{
 		jobNameFor("w-1", "v1.31.14", ""):                                           "kuo-upgrade-eb9a6bd2abaf3dc9",
 		jobNameFor("cp-1", "v1.31.14", upgradev1alpha1.StageControlPlaneComponents): "kuo-upgrade-ca4bb0e9c44370d9",
@@ -561,27 +581,45 @@ func executorPod(job, node string, phase corev1.PodPhase) *corev1.Pod {
 	}
 }
 
-// TestAdapter_PollBatch_MissingJobWaitsForItsPods: while an executor pod
-// still runs on the node, no new Job is created, so two upgrades never
-// run on the host at once. That pod may be the deleted Job's own, or one
-// of a Job named another way, as by a manager of another version during
-// an upgrade of the operator. A pod that has stopped, or runs on another
-// node, holds nothing up.
+// executorJob is executor Job name on node, with condition cond true, or
+// none for one still running.
+func executorJob(name, node string, cond batchv1.JobConditionType) *batchv1.Job {
+	job := &batchv1.Job{
+		Name: name, Namespace: ExecutorNamespace,
+		Labels: map[string]string{nodeNameLabel: node},
+	}
+	if cond != "" {
+		job.Status.Conditions = []batchv1.JobCondition{{Type: cond, Status: corev1.ConditionTrue}}
+	}
+	return job
+}
+
+// TestAdapter_PollBatch_MissingJobWaitsForItsPods: while an executor Job
+// has not finished on the node, or a pod of one still runs there, no new
+// Job is created, so two upgrades never run on the host at once. That pod
+// may be the deleted Job's own; the Job may be one named another way, as
+// by a manager of another version during an upgrade of the operator, and
+// have no pod yet. A Job or pod that has stopped, or is on another node,
+// holds nothing up.
 func TestAdapter_PollBatch_MissingJobWaitsForItsPods(t *testing.T) {
 	name := jobNameFor("w-1", "v1.31.14", "")
 	cases := []struct {
 		name     string
-		pod      *corev1.Pod
+		obj      client.Object
 		wantWait bool
 	}{
 		{"the deleted Job's pod", executorPod(name, "w-1", corev1.PodRunning), true},
 		{"another version's Job's pod", executorPod("kuo-upgrade-0123456789abcdef", "w-1", corev1.PodPending), true},
+		{"another version's Job with no pod yet", executorJob("kuo-upgrade-0123456789abcdef", "w-1", ""), true},
 		{"a pod that finished", executorPod("kuo-upgrade-0123456789abcdef", "w-1", corev1.PodSucceeded), false},
+		{"a Job that finished", executorJob("kuo-upgrade-0123456789abcdef", "w-1", batchv1.JobComplete), false},
+		{"a Job that failed", executorJob("kuo-upgrade-0123456789abcdef", "w-1", batchv1.JobFailed), false},
+		{"a Job on another node", executorJob(jobNameFor("w-2", "v1.31.14", ""), "w-2", ""), false},
 		{"a pod on another node", executorPod(jobNameFor("w-2", "v1.31.14", ""), "w-2", corev1.PodRunning), false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c := newAdapterTestClient(tc.pod)
+			c := newAdapterTestClient(tc.obj)
 			a := &Adapter{}
 			uc := provider.UpgradeContext{Client: c, Group: missingJobGroup(time.Minute), TargetVersion: "v1.31.14"}
 
@@ -604,7 +642,8 @@ func TestAdapter_PollBatch_MissingJobWaitsForItsPods(t *testing.T) {
 // TestAdapter_BeginBatch_WaitsForAnotherExecutorPodOnTheNode: a batch
 // does not start a node's upgrade beside a running pod of another
 // executor Job there; the node's other batch members start, and the node
-// starts once that pod has stopped.
+// starts once that pod has stopped. (The Job of that pod is not in the
+// client, as after it was deleted without its pods.)
 func TestAdapter_BeginBatch_WaitsForAnotherExecutorPodOnTheNode(t *testing.T) {
 	other := executorPod("kuo-upgrade-0123456789abcdef", "w-1", corev1.PodRunning)
 	c := newAdapterTestClient(other)
@@ -1161,6 +1200,17 @@ func TestAdapter_BeginBatch_ComponentsThenKubeletStage(t *testing.T) {
 	}
 	if got := jobEnv(t, c, "cp-1", "v1.30.0", stage, "UPGRADE_KUBELET"); got != "false" {
 		t.Errorf("components stage UPGRADE_KUBELET = %q, want false", got)
+	}
+
+	// The kubelet stage starts once the components stage is done.
+	var components batchv1.Job
+	key := client.ObjectKey{Namespace: ExecutorNamespace, Name: jobNameFor("cp-1", "v1.30.0", stage)}
+	if err := c.Get(context.Background(), key, &components); err != nil {
+		t.Fatal(err)
+	}
+	components.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(context.Background(), &components); err != nil {
+		t.Fatal(err)
 	}
 
 	group.Status.Stage = upgradev1alpha1.StageKubelet

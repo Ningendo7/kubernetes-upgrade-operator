@@ -417,16 +417,16 @@ func (a *Adapter) BeginBatch(ctx context.Context, uc provider.UpgradeContext, ba
 		if owner := groupUID(uc.Group); owner != "" {
 			job.Labels[groupUIDLabel] = owner
 		}
-		busy, err := runningExecutorPod(ctx, uc, node.Name, job.Name)
+		busy, err := executorBusy(ctx, uc, node.Name, job.Name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		if busy != "" {
 			// PollBatch finds no Job for the node and comes back here once
-			// the pod has stopped (see replaceMissingJob).
-			uc.Log.Info("Waiting for another executor pod on the node to stop before creating its upgrade Job",
-				"job", job.Name, "pod", busy, "node", node.Name)
+			// the other one has stopped (see replaceMissingJob).
+			uc.Log.Info("Waiting for another executor Job on the node to stop before creating its upgrade Job",
+				"job", job.Name, "running", busy, "node", node.Name)
 			continue
 		}
 		if err := createOrClaimJob(ctx, uc, job); err != nil {
@@ -733,13 +733,13 @@ func (a *Adapter) replaceMissingJob(
 		}, nil
 	}
 
-	busy, err := runningExecutorPod(ctx, uc, node.Name, "")
+	busy, err := executorBusy(ctx, uc, node.Name, "")
 	if err != nil {
 		return provider.NodeResult{}, err
 	}
 	if busy != "" {
-		uc.Log.Info("Waiting for an executor pod on the node to stop before creating its upgrade Job again",
-			"job", jobName, "pod", busy, "node", node.Name)
+		uc.Log.Info("Waiting for an executor Job on the node to stop before creating its upgrade Job again",
+			"job", jobName, "running", busy, "node", node.Name)
 		return inProgress, nil
 	}
 
@@ -750,16 +750,29 @@ func (a *Adapter) replaceMissingJob(
 	return inProgress, nil
 }
 
-// runningExecutorPod names a pod of an executor Job other than except
-// that is still running on nodeName, or returns "". Pods are found by node
-// rather than by Job name: a Job deleted without its pods leaves them
-// running, and a manager of another version, as when the operator is
-// upgraded mid-upgrade, may name the same step's Job differently. Either
-// way a second kubeadm or package install must not start beside it.
-func runningExecutorPod(ctx context.Context, uc provider.UpgradeContext, nodeName, except string) (string, error) {
+// executorBusy names an executor Job other than except that has not
+// finished on nodeName, or a pod of one still running there, or returns
+// "". Both are found by node rather than by Job name: a Job deleted
+// without its pods leaves them running, a Job just created may have no
+// pod yet, and a manager of another version, as when the operator is
+// upgraded mid-upgrade, may name the same step's Job differently. In each
+// case a second kubeadm or package install must not start beside it. Both
+// are read from the API server, not the cache, so a Job the manager
+// before this one created moments ago is seen.
+func executorBusy(ctx context.Context, uc provider.UpgradeContext, nodeName, except string) (string, error) {
+	onNode := client.MatchingLabels{nodeNameLabel: sanitizeLabelValue(nodeName)}
+	var jobs batchv1.JobList
+	if err := uc.Reader().List(ctx, &jobs, client.InNamespace(ExecutorNamespace), onNode); err != nil {
+		return "", fmt.Errorf("listing executor jobs on node %q: %w", nodeName, err)
+	}
+	for i := range jobs.Items {
+		job := &jobs.Items[i]
+		if job.Name != except && jobConditionState(job) == jobRunning {
+			return "job " + job.Name, nil
+		}
+	}
 	var pods corev1.PodList
-	if err := uc.Reader().List(ctx, &pods, client.InNamespace(ExecutorNamespace),
-		client.MatchingLabels{nodeNameLabel: sanitizeLabelValue(nodeName)}); err != nil {
+	if err := uc.Reader().List(ctx, &pods, client.InNamespace(ExecutorNamespace), onNode); err != nil {
 		return "", fmt.Errorf("listing executor pods on node %q: %w", nodeName, err)
 	}
 	for i := range pods.Items {
@@ -768,7 +781,7 @@ func runningExecutorPod(ctx context.Context, uc provider.UpgradeContext, nodeNam
 			continue
 		}
 		if pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed && !containerLost(pod) {
-			return pod.Name, nil
+			return "pod " + pod.Name, nil
 		}
 	}
 	return "", nil

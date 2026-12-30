@@ -162,7 +162,7 @@ For a shell on a node, use the node itself (SSH, or your provider's console). De
 
 ## Upgrading the operator
 
-`helm upgrade` to another release of the operator can run at any time, including while an upgrade is under way. The manager's replicas are replaced one at a time, and the new leader carries on from the upgrade's status, which is kept in the upgrade's objects rather than in the manager. The chart updates the CRDs as well. An executor Job already running keeps the executor image and settings it started with, retries included; nodes that start after the operator is upgraded use the new release's executor. A node's Job does not start while another executor pod is still running on that node, so even a release that named its Jobs differently would wait for the earlier Job's pod rather than start a second upgrade beside it.
+`helm upgrade` to another release of the operator can run at any time, including while an upgrade is under way. The manager's replicas are replaced one at a time, and the new leader carries on from the upgrade's status, which is kept in the upgrade's objects rather than in the manager. The chart updates the CRDs as well. An executor Job already running keeps the executor image and settings it started with, retries included; nodes that start after the operator is upgraded use the new release's executor. A node's Job does not start while another executor Job on that node has not finished, or a pod of one is still running there, so even a release that named its Jobs differently would wait for the earlier Job rather than start a second upgrade beside it.
 
 ## Uninstalling
 
