@@ -1,0 +1,36 @@
+# Weekly pull requests for the Go modules, the GitHub Actions the workflows
+# use, and the base images of the manager and executor. The weekly workflow
+# covers the pinned Kubernetes checksums and scans the built images; this
+# covers what they are built from. Updates that move together are grouped
+# into one pull request each, so a Kubernetes release is one change to
+# review rather than a dozen.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      kubernetes:
+        patterns:
+          - k8s.io/*
+          - sigs.k8s.io/*
+      go-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /images/kubeadm-executor
+    schedule:
+      interval: weekly

@@ -422,8 +422,9 @@ endef
 
 ##@ Helm Deployment
 
-## Helm binary to use for deploying the chart
-HELM ?= helm
+## Helm binary to use for deploying the chart, built at HELM_VERSION
+HELM ?= $(LOCALBIN)/helm
+HELM_VERSION ?= v4.3.3
 ## Namespace to deploy the Helm release
 HELM_NAMESPACE ?= kubernetes-upgrade-operator-system
 ## Name of the Helm release
@@ -484,12 +485,12 @@ helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in ch
 	sed -i -e '/^        \[\]$$/d' -e '/^      volumes:$$/r hack/helm/manager-metrics-cert-volume.yaml' charts/chart/templates/manager/manager.yaml
 	sed -i '/^      cert:$$/,/^        key: tls.key$$/d' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
 
+# Built with go install like the other tools, so the Go checksum database
+# verifies the source of the pinned version.
 .PHONY: install-helm
-install-helm: ## Install the latest version of Helm.
-	@command -v $(HELM) >/dev/null 2>&1 || { \
-		echo "Installing Helm..." && \
-		curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash; \
-	}
+install-helm: $(HELM) ## Build Helm at HELM_VERSION locally if necessary.
+$(HELM): $(LOCALBIN)
+	$(call go-install-tool,$(HELM),helm.sh/helm/v4/cmd/helm,$(HELM_VERSION))
 
 .PHONY: helm-deploy
 helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
@@ -504,17 +505,17 @@ helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify
 		$(HELM_EXTRA_ARGS)
 
 .PHONY: helm-uninstall
-helm-uninstall: ## Uninstall the Helm release from the K8s cluster.
+helm-uninstall: install-helm ## Uninstall the Helm release from the K8s cluster.
 	$(HELM) uninstall $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
 
 .PHONY: helm-status
-helm-status: ## Show Helm release status.
+helm-status: install-helm ## Show Helm release status.
 	$(HELM) status $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
 
 .PHONY: helm-history
-helm-history: ## Show Helm release history.
+helm-history: install-helm ## Show Helm release history.
 	$(HELM) history $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
 
 .PHONY: helm-rollback
-helm-rollback: ## Rollback to previous Helm release.
+helm-rollback: install-helm ## Rollback to previous Helm release.
 	$(HELM) rollback $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
