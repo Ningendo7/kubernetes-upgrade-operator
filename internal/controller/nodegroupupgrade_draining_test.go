@@ -1094,6 +1094,49 @@ func TestFinalize_DeletingAGroupUncordonsOnlyItsOwnNodes(t *testing.T) {
 	}
 }
 
+// TestGroup_UpgradesANodeSomeoneElseCordonedAndLeavesItCordoned: a node
+// cordoned before the upgrade, for a disk replacement or an investigation,
+// is drained and upgraded like the rest, since it is part of the group and
+// would otherwise be left behind the control plane, but its cordon is not
+// the operator's to lift. It stays cordoned, without the operator's mark,
+// and an event says so; a node the group cordoned itself is uncordoned.
+func TestGroup_UpgradesANodeSomeoneElseCordonedAndLeavesItCordoned(t *testing.T) {
+	ctx := context.Background()
+	adapter := &stagedSimAdapter{target: "v1.31.0", components: map[string]bool{}}
+	human := readyNode("human", "v1.30.14")
+	human.Spec.Unschedulable = true
+	r, ng := newGroupHarness(t, adapter, upgradev1alpha1.RoleWorker, human, readyNode("plain", "v1.30.14"))
+	recorder := events.NewFakeRecorder(500)
+	r.Recorder = recorder
+
+	ng = reconcileUntilDone(t, r, ng)
+	if ng.Status.Phase != upgradev1alpha1.NGComplete || ng.Status.UpgradedNodes != 2 {
+		t.Fatalf("phase %q, upgraded %d; want Complete with both nodes upgraded", ng.Status.Phase, ng.Status.UpgradedNodes)
+	}
+	for name, wantCordoned := range map[string]bool{"human": true, "plain": false} {
+		node, err := k8sutil.GetNode(ctx, r.Client, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if node.Status.NodeInfo.KubeletVersion != "v1.31.0" || node.Spec.Unschedulable != wantCordoned {
+			t.Errorf("%s: kubelet %s, cordoned %v; want v1.31.0, cordoned %v",
+				name, node.Status.NodeInfo.KubeletVersion, node.Spec.Unschedulable, wantCordoned)
+		}
+		if _, marked := node.Annotations[k8sutil.CordonedByAnnotation]; marked {
+			t.Errorf("%s still carries the operator's cordon mark: %v", name, node.Annotations)
+		}
+	}
+	var left []string
+	for _, e := range drainEvents(recorder) {
+		if strings.Contains(e, " NodeLeftCordoned ") {
+			left = append(left, e)
+		}
+	}
+	if len(left) != 1 || !strings.Contains(left[0], "Node human was cordoned before the upgrade") {
+		t.Errorf("NodeLeftCordoned events %q, want one naming human", left)
+	}
+}
+
 // TestFinalize_ReadsNodesWithoutCopyingTheCache: the cache holds every Node
 // in the cluster and groups are deleted several at a time, so finalizing
 // lists Nodes without copying them. Those are the cache's own objects, so

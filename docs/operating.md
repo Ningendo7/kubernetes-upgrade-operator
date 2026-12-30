@@ -24,6 +24,18 @@ Restart HAProxy after changing this rather than reloading it. A reload leaves th
 
 **The workloads on drained nodes.** A drain respects PodDisruptionBudgets, but a pod that exits the moment it is told to stop can still drop requests for the second or so before every node stops sending it traffic. A short `preStop` sleep closes that gap. Spreading replicas across nodes (`topologySpreadConstraints`) keeps one node going `NotReady` from taking every replica with it. A pod that no controller manages is not evicted, since nothing would recreate it: it holds the drain until you delete it, or until `spec.defaults.evictUnmanagedPods` allows evicting it. Pods using emptyDir volumes are evicted, and that data is lost, as it is whenever a pod moves.
 
+**A node someone already cordoned.** A node cordoned before its turn, for a disk replacement or an investigation, is drained and upgraded like the rest of its group: left at the old version, it would fall behind the control plane. The cordon is not the operator's, so the node stays cordoned afterwards, and its group records a `NodeLeftCordoned` event. The drain still evicts its pods. To keep such a node out of an upgrade, label it, for example `upgrade-hold=true`, and give the upgrade a `spec.scope.nodeSelector` that leaves it out:
+
+```yaml
+spec:
+  scope:
+    nodeSelector:
+      matchExpressions:
+      - {key: upgrade-hold, operator: DoesNotExist}
+```
+
+Upgrade it later with a scope that selects it. An upgrade refuses a target that would leave a node outside its scope further behind the control plane than a kubelet may be.
+
 **The operator itself.** Two manager replicas run, preferably on different nodes; one leads and the other takes the lease within seconds if the leader's node fails. A drain never evicts the leader's own pod. A PodDisruptionBudget (`maxUnavailable: 1`) keeps any drain, the operator's or anyone else's, from evicting both replicas at once. The manager runs at the built-in `system-cluster-critical` priority, so the pods a drain displaces cannot preempt it; `manager.priorityClassName` in the chart changes it. A cluster whose API server limits these priorities to namespaces with a matching ResourceQuota (`limitedResources` in its ResourceQuota admission configuration) needs one in the manager's namespace, as it does for the executor Jobs' `system-node-critical` in theirs.
 
 ## Maintenance windows and a deadline
