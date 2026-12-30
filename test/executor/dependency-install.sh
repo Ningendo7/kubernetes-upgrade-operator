@@ -29,6 +29,8 @@ fi
 # printf, not echo, which in dash turns the \n in their awk programs into
 # line breaks.
 printf '%s\n' "${FETCH}" "${FUNCTIONS}" > /tmp/functions.sh
+# The call is written out as text, for the shell that runs the block.
+# shellcheck disable=SC2016
 { cat /tmp/functions.sh; echo 'install_deb_dependencies "${WORKDIR}/kubelet.deb"'; } > "${BLOCK}"
 
 apt-get -qq update >/dev/null && apt-get -qq install -y curl >/dev/null
@@ -225,8 +227,8 @@ for held in true false; do
     what="a held package"
   fi
   rm -f "${WORKDIR}/kube-packages"
-  # shellcheck disable=SC1091,SC2016
-  (set -eu; . /tmp/functions.sh; KUBE_VERSION=1.36.1 KUBE_DEB_REPO_BASE_URL='file:///kube-repo/{minor}' \
+  # shellcheck disable=SC1091
+  (set -eu; . /tmp/functions.sh; export KUBE_VERSION=1.36.1 KUBE_DEB_REPO_BASE_URL='file:///kube-repo/{minor}' \
     ALLOW_UNPINNED_CHECKSUMS=false; install_kube_deb fake-held "${NEW_SHA}") </dev/null >/tmp/out 2>&1
   rc=$?
   tail -n 2 /tmp/out | sed 's/^/    /'
