@@ -31,14 +31,39 @@ func TestLookupKube_KnownVersionReturnsEveryChecksum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LookupKube: %v", err)
 	}
-	if !sha256Hex.MatchString(set.Kubeadm) {
-		t.Errorf("kubeadm checksum %q is not a 64-char hex sha256", set.Kubeadm)
+	for name, sum := range pinned(set) {
+		if !sha256Hex.MatchString(sum) {
+			t.Errorf("%s checksum %q is not a 64-char hex sha256", name, sum)
+		}
 	}
-	if !sha256Hex.MatchString(set.Kubelet) {
-		t.Errorf("kubelet checksum %q is not a 64-char hex sha256", set.Kubelet)
+}
+
+// pinned names each checksum of a set as the table does.
+func pinned(set KubeSet) map[string]string {
+	return map[string]string{
+		"kubeadm": set.Kubeadm, "kubeadm_deb": set.KubeadmDeb,
+		"kubelet": set.Kubelet, "kubelet_deb": set.KubeletDeb,
+		"kubectl": set.Kubectl, "kubectl_deb": set.KubectlDeb,
 	}
-	if !sha256Hex.MatchString(set.KubeletDeb) {
-		t.Errorf("kubelet_deb checksum %q is not a 64-char hex sha256", set.KubeletDeb)
+}
+
+// TestLookupKube_IncompleteSetFailsClosed: a set missing any checksum is
+// refused, since the upgrade could need any one of them.
+func TestLookupKube_IncompleteSetFailsClosed(t *testing.T) {
+	full := parsed.Versions["v1.31.9"]["amd64"]
+	for _, clear := range []func(*KubeSet){
+		func(s *KubeSet) { s.Kubeadm = "" }, func(s *KubeSet) { s.KubeadmDeb = "" },
+		func(s *KubeSet) { s.Kubelet = "" }, func(s *KubeSet) { s.KubeletDeb = "" },
+		func(s *KubeSet) { s.Kubectl = "" }, func(s *KubeSet) { s.KubectlDeb = "" },
+	} {
+		set := full
+		clear(&set)
+		parsed.Versions["v0.0.1"] = map[string]KubeSet{"amd64": set}
+		_, err := LookupKube("v0.0.1", "amd64")
+		delete(parsed.Versions, "v0.0.1")
+		if err == nil {
+			t.Errorf("LookupKube accepted a set missing a checksum: %+v", set)
+		}
 	}
 }
 
@@ -66,19 +91,10 @@ func TestEmbeddedTableIsWellFormed(t *testing.T) {
 			t.Errorf("kubernetes %s has no arches", version)
 		}
 		for arch, set := range byArch {
-			if !sha256Hex.MatchString(set.Kubeadm) {
-				t.Errorf("kubernetes %s/%s: kubeadm checksum %q is not a valid sha256", version, arch, set.Kubeadm)
-			}
-			if !sha256Hex.MatchString(set.Kubelet) {
-				t.Errorf("kubernetes %s/%s: kubelet checksum %q is not a valid sha256", version, arch, set.Kubelet)
-			}
-			if !sha256Hex.MatchString(set.KubeletDeb) {
-				t.Errorf(
-					"kubernetes %s/%s: kubelet_deb checksum %q is not a valid sha256",
-					version,
-					arch,
-					set.KubeletDeb,
-				)
+			for name, sum := range pinned(set) {
+				if !sha256Hex.MatchString(sum) {
+					t.Errorf("kubernetes %s/%s: %s checksum %q is not a valid sha256", version, arch, name, sum)
+				}
 			}
 		}
 	}

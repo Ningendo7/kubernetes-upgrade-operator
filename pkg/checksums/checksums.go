@@ -13,12 +13,15 @@ import (
 var raw []byte
 
 // KubeSet is the pinned SHA-256 checksums for one (Kubernetes version, arch).
+// Each tool is pinned twice: its release binary, for a host where no
+// package manager owns it, and its Debian package, for one where dpkg does.
 type KubeSet struct {
-	Kubeadm string `json:"kubeadm"`
-	// Kubelet is the release binary, for hosts whose kubelet no package
-	// manager owns; KubeletDeb is the package, for those dpkg does.
+	Kubeadm    string `json:"kubeadm"`
+	KubeadmDeb string `json:"kubeadm_deb"`
 	Kubelet    string `json:"kubelet"`
 	KubeletDeb string `json:"kubelet_deb"`
+	Kubectl    string `json:"kubectl"`
+	KubectlDeb string `json:"kubectl_deb"`
 }
 
 type table struct {
@@ -49,7 +52,8 @@ func LookupKube(version, arch string) (KubeSet, error) {
 	if !ok {
 		return KubeSet{}, fmt.Errorf("no pinned checksums for Kubernetes %s on %s", version, arch)
 	}
-	if set.Kubeadm == "" || set.Kubelet == "" || set.KubeletDeb == "" {
+	if set.Kubeadm == "" || set.KubeadmDeb == "" || set.Kubelet == "" || set.KubeletDeb == "" ||
+		set.Kubectl == "" || set.KubectlDeb == "" {
 		return KubeSet{}, fmt.Errorf("pinned checksums for Kubernetes %s/%s are incomplete", version, arch)
 	}
 	return set, nil

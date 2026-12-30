@@ -18,6 +18,8 @@ package kubeadm
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -212,22 +214,51 @@ func assertHardenedExecutorPod(t *testing.T, job *batchv1.Job, containerName str
 	}
 }
 
-// TestBuildUpgradeJob_PassesEveryPinnedChecksum: the script picks the
-// kubelet binary or package depending on how the host installed it, so it
-// needs the pin for both.
-func TestBuildUpgradeJob_PassesEveryPinnedChecksum(t *testing.T) {
-	job := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false),
-		pinnedChecksums{kubeadm: "ka", kubelet: "kb", kubeletDeb: "kd"})
-	container := job.Spec.Template.Spec.Containers[0]
-	for name, want := range map[string]string{
-		"KUBEADM_SHA256":     "ka",
-		"KUBELET_SHA256":     "kb",
-		"KUBELET_DEB_SHA256": "kd",
-	} {
-		if got := envValue(container, name); got != want {
-			t.Errorf("expected %s=%q, got %q", name, want, got)
+// everyPin has a distinct value for each checksum, and pinEnv the variable
+// the executor scripts read each from.
+var (
+	everyPin = pinnedChecksums{kubeadm: "ka", kubeadmDeb: "kad", kubelet: "kb", kubeletDeb: "kd",
+		kubectl: "kc", kubectlDeb: "kcd"}
+	pinEnv = map[string]string{
+		"KUBEADM_SHA256": "ka", "KUBEADM_DEB_SHA256": "kad", "KUBELET_SHA256": "kb",
+		"KUBELET_DEB_SHA256": "kd", "KUBECTL_SHA256": "kc", "KUBECTL_DEB_SHA256": "kcd",
+	}
+)
+
+// checksPinsTheScriptReads fails unless the container passes the pin of
+// every checksum variable the script exports, so a script never falls
+// back to an unpinned fetch for want of one.
+func checksPinsTheScriptReads(t *testing.T, container corev1.Container, script string) {
+	t.Helper()
+	read := regexp.MustCompile(`(?m)^export ([A-Z_]+_SHA256)=`).FindAllStringSubmatch(script, -1)
+	if len(read) == 0 {
+		t.Fatal("the script reads no checksums")
+	}
+	for _, m := range read {
+		want, known := pinEnv[m[1]]
+		if !known {
+			t.Errorf("the script reads %s, which no pin is passed in", m[1])
+			continue
+		}
+		if got := envValue(container, m[1]); got != want {
+			t.Errorf("expected %s=%q, got %q", m[1], want, got)
 		}
 	}
+}
+
+// TestBuildUpgradeJob_PassesEveryPinnedChecksum: the script installs
+// kubeadm, the kubelet and kubectl each as a release binary or a package,
+// depending on how the host installed it, so it needs the pin for both.
+func TestBuildUpgradeJob_PassesEveryPinnedChecksum(t *testing.T) {
+	job := buildUpgradeJob("worker-1", "v1.30.0", "", stepsFor("", false), everyPin)
+	checksPinsTheScriptReads(t, job.Spec.Template.Spec.Containers[0], executorScripts(t)["upgrade.sh"])
+}
+
+// TestBuildPreflightJob_PassesThePinsItChecks: preflight compares the
+// packages the upgrade will install with their pins.
+func TestBuildPreflightJob_PassesThePinsItChecks(t *testing.T) {
+	job := buildPreflightJob("cp-1", "v1.30.0", "apply", everyPin, "")
+	checksPinsTheScriptReads(t, job.Spec.Template.Spec.Containers[0], executorScripts(t)["preflight.sh"])
 }
 
 // TestArtifactSources_ReachEveryExecutorJob: a cluster that fetches
@@ -1144,8 +1175,8 @@ func TestExecutorScripts_ShareTheirHelpers(t *testing.T) {
 		}
 	}
 	for _, helper := range []string{
-		"kubelet_unit_binary", "kubelet_deb_repo", "kubelet_deb_field", "dep_names", "satisfied",
-		"use_os_archive", "verified_os_release",
+		"kubelet_unit_binary", "kube_deb_repo", "kube_deb_field", "kube_deb_index", "owned_by_dpkg",
+		"deb_at_target", "kubectl_binary", "dep_names", "satisfied", "use_os_archive", "verified_os_release",
 	} {
 		defs := defined[helper]
 		if defs["upgrade.sh"] == "" || defs["preflight.sh"] == "" {
@@ -1159,72 +1190,93 @@ func TestExecutorScripts_ShareTheirHelpers(t *testing.T) {
 	}
 }
 
-// TestExecutorPreflight_ProvesTheKubeletCanBeInstalled runs the section of
+// TestExecutorPreflight_ProvesTheToolsCanBeInstalled runs the section of
 // preflight.sh that looks up what the upgrade will fetch for the kubelet,
-// against a local server and stand-ins for dpkg, gpgv, the kubelet and
-// kubeadm. Found missing only by the upgrade, the node would already be
-// cordoned and drained, and on a control-plane node kubeadm would already
-// have upgraded its components.
-func TestExecutorPreflight_ProvesTheKubeletCanBeInstalled(t *testing.T) {
+// kubeadm and kubectl, against a local server and stand-ins for dpkg,
+// dpkg-query, rpm, gpgv and the tools. Found missing only by the upgrade,
+// the node would already be cordoned and drained, and on a control-plane
+// node kubeadm would already have upgraded its components.
+func TestExecutorPreflight_ProvesTheToolsCanBeInstalled(t *testing.T) {
 	script := executorScripts(t)["preflight.sh"]
 	start := strings.Index(script, "\nKUBE_VERSION=\"${TARGET_VERSION#v}\"\n")
 	end := strings.Index(script, "\necho \"fetching kubeadm ")
 	if start < 0 || end < start {
-		t.Fatal("preflight.sh has no kubelet section before it fetches kubeadm")
+		t.Fatal("preflight.sh has no install section before it fetches kubeadm")
 	}
 	functions := fetchDefinition(t, script) + "\n" + strings.Join(
 		regexp.MustCompile(`(?ms)^[a-z_]+\(\) \{\n.*?^\}\n`).FindAllString(script, -1), "\n")
 
 	const target = "v1.35.2"
 	debSHA := strings.Repeat("ab", 32)
-	entry := func(version, arch, sha, depends string) string {
-		return fmt.Sprintf("Package: kubelet\nVersion: %s\nArchitecture: %s\nDepends: %s\n"+
-			"Filename: pool/kubelet_%s_%s.deb\nSHA256: %s\n", version, arch, depends, version, arch, sha)
+	entry := func(pkg, version, arch, sha, depends string) string {
+		return fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s\nDepends: %s\n"+
+			"Filename: pool/%s_%s_%s.deb\nSHA256: %s\n", pkg, version, arch, depends, pkg, version, arch, sha)
 	}
 	// Entries the lookup must pass over: another build, another
-	// architecture, and a version that only starts the same.
+	// architecture, a version that only starts the same, and another
+	// package of the same version.
 	index := strings.Join([]string{
-		entry("1.35.20-1.1", "amd64", strings.Repeat("00", 32), "conntrack"),
-		entry("1.35.2-1.1", "arm64", strings.Repeat("11", 32), "conntrack"),
-		entry("1.35.2-1.1", "amd64", debSHA, "iptables (>= 1.4.21), kmod, conntrack | conntrack-tools, ethtool"),
+		entry("kubelet", "1.35.20-1.1", "amd64", strings.Repeat("00", 32), "conntrack"),
+		entry("kubelet", "1.35.2-1.1", "arm64", strings.Repeat("11", 32), "conntrack"),
+		entry("kubelet", "1.35.2-1.1", "amd64", debSHA, "iptables (>= 1.4.21), kmod, conntrack | conntrack-tools, ethtool"),
+		entry("kubeadm", "1.35.2-1.1", "arm64", strings.Repeat("22", 32), "cri-tools (>= 1.30.0)"),
+		entry("kubeadm", "1.35.2-1.1", "amd64", strings.Repeat("33", 32), "cri-tools (>= 1.30.0)"),
 	}, "\n")
-	indexWithout := entry("1.35.1-1.1", "amd64", debSHA, "conntrack")
+	indexWithout := entry("kubelet", "1.35.1-1.1", "amd64", debSHA, "conntrack")
+	kubeadmDebSHA := strings.Repeat("33", 32)
 
 	type tc struct {
 		name           string
 		current        string            // the kubelet's version now
 		ownedByDpkg    bool              // dpkg owns the kubelet
-		installed      string            // packages installed, for dpkg-query
+		kubeadmDeb     bool              // dpkg owns kubeadm
+		kubectl        string            // "bin", "deb", "rpm", or "" for something that is no kubectl
+		kubectlVersion string            // what kubectl version --client says
+		installed      string            // packages installed, name or name=version, for dpkg-query
 		serve          map[string]string // path -> body; others are 404
 		pinnedDeb      string
+		pinnedKubeadm  string // the kubeadm package's pin
 		gpgvFails      bool
 		kubeletDirRO   bool
 		kubeadmDirRO   bool
+		kubectlDirRO   bool
 		kubeadmCurrent bool   // kubeadm is already the pinned target
 		wantFail       string // empty: passes
 		wantFetched    []string
 		wantNotFetched []string
 	}
+	const (
+		kubeletRelease = "/release/v1.35.2/bin/linux/amd64/kubelet"
+		kubectlRelease = "/release/v1.35.2/bin/linux/amd64/kubectl"
+		kubeadmDeb     = "/deb/v1.35/pool/kubeadm_1.35.2-1.1_amd64.deb"
+	)
 	debServe := func(idx string) map[string]string {
-		return map[string]string{"/deb/v1.35/Packages": idx, "/deb/v1.35/pool/kubelet_1.35.2-1.1_amd64.deb": "deb"}
+		return map[string]string{"/deb/v1.35/Packages": idx, "/deb/v1.35/pool/kubelet_1.35.2-1.1_amd64.deb": "deb",
+			kubeadmDeb: "deb"}
+	}
+	withRelease := func(m map[string]string, paths ...string) map[string]string {
+		for _, p := range paths {
+			m[p] = "bin"
+		}
+		return m
 	}
 	allDeps := "iptables kmod conntrack ethtool"
 	cases := []tc{
 		{name: "a binary kubelet whose release is there", current: "v1.34.5",
-			serve:       map[string]string{"/release/v1.35.2/bin/linux/amd64/kubelet": "bin"},
-			wantFetched: []string{"/release/v1.35.2/bin/linux/amd64/kubelet"}},
+			serve:       map[string]string{kubeletRelease: "bin"},
+			wantFetched: []string{kubeletRelease}},
 		{name: "a binary kubelet whose release is missing", current: "v1.34.5",
 			wantFail: "404"},
 		{name: "a kubelet already at the target", current: target,
-			wantNotFetched: []string{"/release/v1.35.2/bin/linux/amd64/kubelet", "/deb/v1.35/Packages"}},
+			wantNotFetched: []string{kubeletRelease, "/deb/v1.35/Packages"}},
 		{name: "a kubelet that cannot be replaced", current: "v1.34.5", kubeletDirRO: true,
-			serve:    map[string]string{"/release/v1.35.2/bin/linux/amd64/kubelet": "bin"},
+			serve:    map[string]string{kubeletRelease: "bin"},
 			wantFail: "which cannot be written, so the upgrade cannot replace it"},
 		{name: "a kubeadm that cannot be replaced", current: "v1.34.5", kubeadmDirRO: true,
-			serve:    map[string]string{"/release/v1.35.2/bin/linux/amd64/kubelet": "bin"},
+			serve:    map[string]string{kubeletRelease: "bin"},
 			wantFail: "kubeadm on"},
 		{name: "a kubeadm already at the target where it cannot be written", current: "v1.34.5", kubeadmDirRO: true,
-			kubeadmCurrent: true, serve: map[string]string{"/release/v1.35.2/bin/linux/amd64/kubelet": "bin"}},
+			kubeadmCurrent: true, serve: map[string]string{kubeletRelease: "bin"}},
 		{name: "a deb kubelet with everything it needs", current: "v1.34.5", ownedByDpkg: true, installed: allDeps,
 			pinnedDeb: debSHA, serve: debServe(index),
 			wantFetched:    []string{"/deb/v1.35/pool/kubelet_1.35.2-1.1_amd64.deb"},
@@ -1252,6 +1304,32 @@ func TestExecutorPreflight_ProvesTheKubeletCanBeInstalled(t *testing.T) {
 			wantFail: "BAD signature"},
 		{name: "a missing dependency and an archive out of reach", current: "v1.34.5", ownedByDpkg: true,
 			installed: "iptables kmod conntrack", serve: debServe(index), wantFail: "404"},
+		{name: "a deb kubeadm whose package is there", current: target, kubeadmDeb: true,
+			installed: "kubeadm=1.34.5-1.1 cri-tools", pinnedKubeadm: kubeadmDebSHA, serve: debServe(index),
+			wantFetched: []string{kubeadmDeb}},
+		{name: "a deb kubeadm whose package is already the target", current: target, kubeadmDeb: true,
+			installed: "kubeadm=1.35.2-1.1 cri-tools", serve: debServe(index),
+			wantNotFetched: []string{"/deb/v1.35/Packages", kubeadmDeb}},
+		{name: "a deb kubeadm of another build than the pinned one", current: target, kubeadmDeb: true,
+			installed: "kubeadm=1.34.5-1.1 cri-tools", pinnedKubeadm: strings.Repeat("cd", 32), serve: debServe(index),
+			wantFail: "the kubeadm 1.35.2 package in"},
+		{name: "a deb kubeadm that cannot be replaced", current: target, kubeadmDeb: true, kubeadmDirRO: true,
+			installed: "kubeadm=1.34.5-1.1 cri-tools", serve: debServe(index), wantFail: "kubeadm on"},
+		{name: "a binary kubectl whose release is there", current: target, kubectl: "bin", kubectlVersion: "v1.34.5",
+			serve: withRelease(map[string]string{}, kubectlRelease), wantFetched: []string{kubectlRelease}},
+		{name: "a binary kubectl whose release is missing", current: target, kubectl: "bin", kubectlVersion: "v1.34.5",
+			wantFail: "404"},
+		{name: "a binary kubectl already at the target", current: target, kubectl: "bin", kubectlVersion: target,
+			wantNotFetched: []string{kubectlRelease}},
+		{name: "a kubectl that cannot be replaced", current: target, kubectl: "bin", kubectlVersion: "v1.34.5",
+			kubectlDirRO: true, serve: withRelease(map[string]string{}, kubectlRelease), wantFail: "kubectl on"},
+		{name: "a deb kubectl the repository lacks", current: target, kubectl: "deb", kubectlVersion: "v1.34.5",
+			installed: "kubectl=1.34.5-1.1", serve: debServe(index),
+			wantFail: "could not find a kubectl 1.35.2 package for amd64"},
+		{name: "an rpm kubectl, which the upgrade leaves", current: target, kubectl: "rpm", kubectlVersion: "v1.34.5",
+			wantNotFetched: []string{kubectlRelease, "/deb/v1.35/Packages"}},
+		{name: "something else named kubectl, which the upgrade leaves", current: target,
+			wantNotFetched: []string{kubectlRelease, "/deb/v1.35/Packages"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1270,7 +1348,8 @@ func TestExecutorPreflight_ProvesTheKubeletCanBeInstalled(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			dir := t.TempDir()
+			// Resolved, as the script resolves the kubectl it finds.
+			dir := resolvedTempDir(t)
 			write := func(rel, content string, mode os.FileMode) string {
 				t.Helper()
 				p := filepath.Join(dir, rel)
@@ -1284,17 +1363,42 @@ func TestExecutorPreflight_ProvesTheKubeletCanBeInstalled(t *testing.T) {
 			}
 			kubelet := write("kubelet/kubelet", "#!/bin/sh\necho Kubernetes "+c.current+"\n", 0o755)
 			kubeadm := write("kubeadm/kubeadm", "#!/bin/sh\nexit 0\n", 0o755)
-			owns := "1"
-			if c.ownedByDpkg {
-				owns = "0"
+			kubectlSays := "#!/bin/sh\necho \"snap 2.67\"\n"
+			if c.kubectl != "" {
+				kubectlSays = "#!/bin/sh\necho \"Client Version: " + c.kubectlVersion + "\"\necho \"Kustomize Version: v5.7.1\"\n"
 			}
-			write("stub/dpkg", "#!/bin/sh\n[ \"$1\" = -S ] && exit "+owns+"\nexit 1\n", 0o755)
+			kubectl := write("kubectl/kubectl", kubectlSays, 0o755)
+			var owned, rpmOwned []string
+			if c.ownedByDpkg {
+				owned = append(owned, kubelet)
+			}
+			if c.kubeadmDeb {
+				owned = append(owned, kubeadm)
+			}
+			switch c.kubectl {
+			case "deb":
+				owned = append(owned, kubectl)
+			case "rpm":
+				rpmOwned = append(rpmOwned, kubectl)
+			}
+			write("stub/dpkg", fmt.Sprintf("#!/bin/sh\n[ \"$1\" = -S ] || exit 1\n"+
+				"for p in %s; do [ \"$p\" = \"$2\" ] && exit 0; done\nexit 1\n", strings.Join(owned, " ")), 0o755)
+			write("stub/rpm", fmt.Sprintf("#!/bin/sh\n[ \"$1\" = -qf ] || exit 1\n"+
+				"for p in %s; do [ \"$p\" = \"$2\" ] && { echo kubectl-1.34.5-150500.1.1.x86_64; exit 0; }; done\nexit 1\n",
+				strings.Join(rpmOwned, " ")), 0o755)
 			write("stub/dpkg-query", fmt.Sprintf(`#!/bin/sh
 if [ $# -ge 3 ]; then
-  for p in %[1]s; do [ "$p" = "$3" ] && { echo "install ok installed"; exit 0; }; done
+  for e in %[1]s; do
+    [ "${e%%%%=*}" = "$3" ] || continue
+    case "$2" in
+      *Version*) echo "install ok installed ${e#*=}" ;;
+      *) echo "install ok installed" ;;
+    esac
+    exit 0
+  done
   exit 1
 fi
-for p in %[1]s; do echo "install ok installed|"; done
+for e in %[1]s; do echo "install ok installed|"; done
 `, c.installed), 0o755)
 			gpgv := "#!/bin/sh\ncp \"$5\" \"$4\"\n"
 			if c.gpgvFails {
@@ -1303,7 +1407,8 @@ for p in %[1]s; do echo "install ok installed|"; done
 			write("stub/gpgv", gpgv, 0o755)
 			keyring := write("keyring.gpg", "key", 0o644)
 			osRelease := write("os-release", "ID=ubuntu\nVERSION_CODENAME=noble\n", 0o644)
-			for ro, sub := range map[bool]string{c.kubeletDirRO: "kubelet", c.kubeadmDirRO: "kubeadm"} {
+			readOnly := map[string]bool{"kubelet": c.kubeletDirRO, "kubeadm": c.kubeadmDirRO, "kubectl": c.kubectlDirRO}
+			for sub, ro := range readOnly {
 				if ro {
 					if err := os.Chmod(filepath.Join(dir, sub), 0o555); err != nil {
 						t.Fatal(err)
@@ -1325,11 +1430,12 @@ for p in %[1]s; do echo "install ok installed|"; done
 			cmd := exec.CommandContext(t.Context(), "sh", "-c", "set -eu\n"+body+section)
 			cmd.Env = append(os.Environ(),
 				"PATH="+strings.Join([]string{filepath.Join(dir, "stub"), filepath.Join(dir, "kubeadm"),
-					"/usr/bin", "/bin", filepath.Dir(mustLookPath(t, "sha256sum"))}, ":"),
+					filepath.Join(dir, "kubectl"), "/usr/bin", "/bin", filepath.Dir(mustLookPath(t, "sha256sum"))}, ":"),
 				"ARCH=amd64", "TARGET_VERSION="+target, "WORKDIR="+dir,
 				"BASE_URL="+srv.URL+"/release", "KUBE_DEB_REPO_BASE_URL="+srv.URL+"/deb/{minor}",
 				"OS_PACKAGE_ARCHIVE_BASE_URL="+srv.URL+"/archive", "OS_PACKAGE_ARCHIVE_KEYRING="+keyring,
 				"KUBELET_BIN="+kubelet, "KUBEADM_SHA256="+kubeadmSHA, "KUBELET_DEB_SHA256="+c.pinnedDeb,
+				"KUBEADM_DEB_SHA256="+c.pinnedKubeadm, "KUBECTL_DEB_SHA256=",
 			)
 			out, err := cmd.CombinedOutput()
 			if c.wantFail == "" && err != nil {
@@ -1354,6 +1460,17 @@ for p in %[1]s; do echo "install ok installed|"; done
 	}
 }
 
+// resolvedTempDir returns a temporary directory by its path with links
+// resolved, as readlink -f prints it.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // mustLookPath returns the path of the command name, or skips the test.
 func mustLookPath(t *testing.T, name string) string {
 	t.Helper()
@@ -1369,23 +1486,25 @@ func mustLookPath(t *testing.T, name string) string {
 // unattended-upgrades holds the dpkg lock for minutes, daily and after a
 // boot, and dpkg fails at once when it finds the lock held, so an upgrade
 // that meets it waits; any other dpkg failure fails the step at once.
+// Every dpkg run that takes the lock goes through dpkg_run, which waits.
 func TestExecutorDpkgInstall_WaitsForTheLock(t *testing.T) {
 	script := executorScripts(t)["upgrade.sh"]
-	start := strings.Index(script, "\ndpkg_install() {\n")
-	end := strings.Index(script[max(start, 0):], "\n}\n")
-	if start < 0 || end < 0 {
-		t.Fatal("upgrade.sh defines no dpkg_install()")
+	run := regexp.MustCompile(`(?ms)^dpkg_run\(\) \{\n.*?^\}\n`).FindString(script)
+	install := regexp.MustCompile(`(?ms)^dpkg_install\(\) \{\n.*?^\}\n`).FindString(script)
+	if run == "" || install == "" {
+		t.Fatal("upgrade.sh defines no dpkg_run() or dpkg_install()")
 	}
-	def := script[start : start+end+3]
 	for _, want := range []string{`"locked by another process"`, "-ge 600", "sleep 10"} {
-		if !strings.Contains(def, want) {
-			t.Fatalf("dpkg_install() lacks %s:\n%s", want, def)
+		if !strings.Contains(run, want) {
+			t.Fatalf("dpkg_run() lacks %s:\n%s", want, run)
 		}
 	}
+	def := install + run
+	locking := regexp.MustCompile(`(^|[^_a-z-])dpkg (-i|--install|--set-selections|--force|--configure|--purge|-r)`)
 	for line := range strings.Lines(script) {
 		code, _, _ := strings.Cut(line, "#")
-		if strings.Contains(code, "dpkg -i ") && !strings.Contains(code, `until dpkg -i "$@"`) {
-			t.Errorf("upgrade.sh installs with dpkg directly, not through dpkg_install(): %s", strings.TrimSpace(line))
+		if locking.MatchString(code) {
+			t.Errorf("upgrade.sh runs dpkg directly, not through dpkg_run(): %s", strings.TrimSpace(line))
 		}
 	}
 
@@ -1917,13 +2036,13 @@ func TestExecutorUpgrade_RefusesAnRpmKubeletBeforeKubeadm(t *testing.T) {
 			} else {
 				rpm = "echo kubelet-1.35.2-150500.1.1.x86_64\n"
 			}
-			unitBinary, systemctl := kubeletUnitStandIns(t, script, bin)
+			_, systemctl := kubeletUnitStandIns(t, script, bin)
 			writeStandIns(t, bin, map[string]string{
 				"kubelet": "echo \"Kubernetes " + tc.version + "\"\n", "systemctl": systemctl, "dpkg": dpkg, "rpm": rpm,
 				"hostname": "echo test-node\n",
 			})
 			cmd := exec.CommandContext(t.Context(), "sh", "-c",
-				"set -eu\nKUBE_VERSION=1.36.1\n"+unitBinary+section+"\necho kubeadm-would-run\n")
+				"set -eu\nKUBE_VERSION=1.36.1\n"+scriptFunctions(script)+section+"\necho kubeadm-would-run\n")
 			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin")
 			out, err := cmd.CombinedOutput()
 			ran := err == nil && strings.Contains(string(out), "kubeadm-would-run")
@@ -1932,6 +2051,337 @@ func TestExecutorUpgrade_RefusesAnRpmKubeletBeforeKubeadm(t *testing.T) {
 			}
 			if !tc.wantOK && !strings.Contains(string(out), "cannot upgrade yet; nothing on the node was changed") {
 				t.Errorf("the refusal does not say why; output:\n%s", out)
+			}
+		})
+	}
+}
+
+// scriptFunctions returns every function a script defines, with fetch().
+func scriptFunctions(script string) string {
+	var b strings.Builder
+	for line := range strings.Lines(script) {
+		if strings.HasPrefix(line, "fetch() ") {
+			b.WriteString(line)
+		}
+	}
+	for _, def := range regexp.MustCompile(`(?ms)^[a-z_]+\(\) \{\n.*?^\}\n`).FindAllString(script, -1) {
+		b.WriteString(def)
+	}
+	return b.String()
+}
+
+// toolsDir returns a directory holding links to the named commands only,
+// so a script run with it on PATH finds no other tool of the machine the
+// test runs on, such as a kubectl or dpkg of its own.
+func toolsDir(t *testing.T, names ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range names {
+		if err := os.Symlink(mustLookPath(t, name), filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// TestExecutorUpgrade_ReplacesEachToolTheWayItWasInstalled runs
+// upgrade_kubeadm and upgrade_kubectl as upgrade.sh defines them, with the
+// installs they choose recorded instead of done. A tool dpkg owns is
+// replaced through its package, so the package database says what the
+// node runs, even when the binary is already the target; one no package
+// owns is replaced in place; one at the target is left alone. A node
+// without a kubectl, with something else named kubectl, or with one an
+// rpm owns keeps what it has.
+func TestExecutorUpgrade_ReplacesEachToolTheWayItWasInstalled(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	record := "install_kube_deb() { echo \"package $1 $2\"; }\n" +
+		"install_release_binary() { echo \"binary $1 $2 $3\"; }\n"
+	type tc struct {
+		name     string
+		step     string // the function run
+		tool     string // what the stand-in says, run with version: kubeadm or kubectl output
+		owner    string // "deb", "rpm" or ""
+		pkg      string // the version dpkg-query gives the tool's package
+		linked   bool   // the tool on PATH is a link to it
+		absent   bool   // no tool of that name on PATH
+		matchPin bool   // the kubeadm binary has the pinned checksum
+		want     string // the install recorded, or "" for none
+		wantLine string
+	}
+	cases := []tc{
+		{name: "kubeadm a package owns, below the target", step: "upgrade_kubeadm", owner: "deb", pkg: "1.35.4-1.1",
+			want: "package kubeadm kad"},
+		{name: "kubeadm a package owns, whose binary is the target but package is not", step: "upgrade_kubeadm",
+			owner: "deb", pkg: "1.35.4-1.1", matchPin: true, want: "package kubeadm kad"},
+		{name: "kubeadm whose package is the target", step: "upgrade_kubeadm", owner: "deb", pkg: "1.36.1-1.1",
+			wantLine: "kubeadm 1.36.1 package already installed"},
+		{name: "kubeadm no package owns, with the pinned checksum", step: "upgrade_kubeadm", matchPin: true,
+			wantLine: "already installed (matches pinned checksum)"},
+		{name: "kubeadm no package owns, below the target", step: "upgrade_kubeadm",
+			want: "binary kubeadm {bin}/kubeadm {pin}"},
+		{name: "kubectl a package owns, below the target", step: "upgrade_kubectl", tool: "v1.35.4", owner: "deb",
+			pkg: "1.35.4-1.1", want: "package kubectl kcd"},
+		{name: "kubectl whose package is the target", step: "upgrade_kubectl", tool: "v1.36.1", owner: "deb",
+			pkg: "1.36.1-1.1", wantLine: "kubectl 1.36.1 package already installed"},
+		{name: "kubectl no package owns, below the target", step: "upgrade_kubectl", tool: "v1.35.4",
+			want: "binary kubectl {bin}/kubectl kc"},
+		{name: "kubectl reached through a link", step: "upgrade_kubectl", tool: "v1.35.4", linked: true,
+			want: "binary kubectl {real}/kubectl kc"},
+		{name: "kubectl no package owns, at the target", step: "upgrade_kubectl", tool: "v1.36.1",
+			wantLine: "kubectl v1.36.1 already installed"},
+		{name: "kubectl an rpm owns", step: "upgrade_kubectl", tool: "v1.35.4", owner: "rpm",
+			wantLine: "comes from an rpm, which this operator cannot upgrade yet; left as it is"},
+		{name: "no kubectl", step: "upgrade_kubectl", absent: true, wantLine: "no kubectl on test-node to upgrade"},
+		{name: "something else named kubectl", step: "upgrade_kubectl", tool: "snap",
+			wantLine: "no kubectl on test-node to upgrade"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			bin, real := resolvedTempDir(t), resolvedTempDir(t)
+			name := strings.TrimPrefix(c.step, "upgrade_")
+			says := "echo v1.35.4\n"
+			if name == "kubectl" {
+				says = "echo \"Client Version: " + c.tool + "\"\n"
+				if c.tool == "snap" {
+					says = "echo \"snap 2.67\"\n"
+				}
+			}
+			toolDir := bin
+			if c.linked {
+				toolDir = real
+			}
+			path := filepath.Join(toolDir, name)
+			if !c.absent {
+				writeStandIns(t, toolDir, map[string]string{name: says})
+				if c.linked {
+					if err := os.Symlink(path, filepath.Join(bin, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			dpkg, rpm := "exit 1\n", "exit 1\n"
+			switch c.owner {
+			case "deb":
+				dpkg = fmt.Sprintf("[ \"$1 $2\" = \"-S %s\" ]\n", path)
+			case "rpm":
+				rpm = fmt.Sprintf("[ \"$1 $2\" = \"-qf %s\" ] && echo %s-1.35.4-150500.1.1.x86_64\n", path, name)
+			}
+			query := "exit 1\n"
+			if c.pkg != "" {
+				query = fmt.Sprintf("[ \"$3\" = %s ] && echo \"install ok installed %s\"\n", name, c.pkg)
+			}
+			writeStandIns(t, bin, map[string]string{"dpkg": dpkg, "rpm": rpm, "dpkg-query": query,
+				"hostname": "echo test-node\n"})
+			pin := strings.Repeat("ef", 32)
+			if c.matchPin {
+				sum := sha256.Sum256([]byte("#!/bin/sh\n" + says))
+				pin = hex.EncodeToString(sum[:])
+			}
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c",
+				"set -eu\n"+scriptFunctions(script)+record+c.step+"\n")
+			cmd.Env = []string{
+				"PATH=" + bin + ":" + toolsDir(t, "readlink", "sed", "grep", "sha256sum"),
+				"KUBE_VERSION=1.36.1", "TARGET_VERSION=v1.36.1", "ARCH=amd64",
+				"KUBEADM_SHA256=" + pin, "KUBEADM_DEB_SHA256=kad", "KUBECTL_SHA256=kc", "KUBECTL_DEB_SHA256=kcd",
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s failed (%v); output:\n%s", c.step, err, out)
+			}
+			var installs []string
+			for line := range strings.Lines(string(out)) {
+				if strings.HasPrefix(line, "package ") || strings.HasPrefix(line, "binary ") {
+					installs = append(installs, strings.TrimSpace(line))
+				}
+			}
+			want := strings.NewReplacer("{bin}", bin, "{real}", real, "{pin}", pin).Replace(c.want)
+			if c.want == "" && len(installs) > 0 || c.want != "" && !slices.Equal(installs, []string{want}) {
+				t.Errorf("installed %q, want %q; output:\n%s", installs, want, out)
+			}
+			if c.wantLine != "" && !strings.Contains(string(out), c.wantLine) {
+				t.Errorf("output does not say %q:\n%s", c.wantLine, out)
+			}
+		})
+	}
+}
+
+// TestExecutorUpgrade_InstallsAKubePackage runs install_kube_deb as
+// upgrade.sh defines it, against a local package repository and a stand-in
+// dpkg. It installs the target build of the package named, for the node's
+// architecture, only with the pinned checksum, fetching the repository
+// index once per run. dpkg -i drops a hold on the package, as the kubeadm
+// docs have admins set, so a held package is held again after.
+func TestExecutorUpgrade_InstallsAKubePackage(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	debBody := map[string]string{"kubeadm": "kubeadm 1.36.1 amd64", "kubectl": "kubectl 1.36.1 amd64"}
+	sha := func(body string) string {
+		sum := sha256.Sum256([]byte(body))
+		return hex.EncodeToString(sum[:])
+	}
+	entry := func(pkg, version, arch, body string) string {
+		return fmt.Sprintf("Package: %s\nVersion: %s\nArchitecture: %s\nFilename: pool/%s_%s_%s.deb\nSHA256: %s\n",
+			pkg, version, arch, pkg, version, arch, sha(body))
+	}
+	index := strings.Join([]string{
+		entry("kubeadm", "1.36.10-1.1", "amd64", "newer"),
+		entry("kubeadm", "1.36.1-1.1", "arm64", "arm"),
+		entry("kubelet", "1.36.1-1.1", "amd64", "kubelet"),
+		entry("kubeadm", "1.36.1-1.1", "amd64", debBody["kubeadm"]),
+		entry("kubectl", "1.36.1-1.1", "amd64", debBody["kubectl"]),
+	}, "\n")
+	cases := []struct {
+		name       string
+		installs   []string // the packages installed, in turn
+		pins       map[string]string
+		held       bool
+		unpinnedOK bool
+		wantFail   string
+		wantHold   bool
+	}{
+		{name: "pinned", installs: []string{"kubeadm"}, pins: map[string]string{"kubeadm": sha(debBody["kubeadm"])}},
+		{name: "held", installs: []string{"kubeadm"}, pins: map[string]string{"kubeadm": sha(debBody["kubeadm"])},
+			held: true, wantHold: true},
+		{name: "another build than the pinned one", installs: []string{"kubeadm"},
+			pins: map[string]string{"kubeadm": sha("other")}, wantFail: "FAILED"},
+		{name: "unpinned", installs: []string{"kubeadm"}, wantFail: "no pinned checksum for the kubeadm 1.36.1 package"},
+		{name: "unpinned where allowed", installs: []string{"kubeadm"}, unpinnedOK: true},
+		{name: "two packages, one index", installs: []string{"kubeadm", "kubectl"},
+			pins: map[string]string{"kubeadm": sha(debBody["kubeadm"]), "kubectl": sha(debBody["kubectl"])}},
+		{name: "a package the repository lacks", installs: []string{"kubelet-extra"},
+			wantFail: "could not find a kubelet-extra 1.36.1 package for amd64"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var fetched []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				fetched = append(fetched, r.URL.Path)
+				mu.Unlock()
+				switch r.URL.Path {
+				case "/deb/v1.36/Packages":
+					_, _ = w.Write([]byte(index))
+				case "/deb/v1.36/pool/kubeadm_1.36.1-1.1_amd64.deb":
+					_, _ = w.Write([]byte(debBody["kubeadm"]))
+				case "/deb/v1.36/pool/kubectl_1.36.1-1.1_amd64.deb":
+					_, _ = w.Write([]byte(debBody["kubectl"]))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			dir, bin := t.TempDir(), t.TempDir()
+			calls := filepath.Join(dir, "dpkg-calls")
+			status := "install ok installed"
+			if c.held {
+				status = "hold ok installed"
+			}
+			writeStandIns(t, bin, map[string]string{
+				"dpkg":       fmt.Sprintf("echo \"$*|$(cat)\" >> %q\n", calls),
+				"dpkg-query": fmt.Sprintf("echo %q\n", status),
+				"dpkg-deb":   "exit 0\n",
+			})
+			var run strings.Builder
+			for _, pkg := range c.installs {
+				fmt.Fprintf(&run, "install_kube_deb %s %q\n", pkg, c.pins[pkg])
+			}
+			cmd := exec.CommandContext(t.Context(), "sh", "-c", "set -eu\n"+scriptFunctions(script)+run.String())
+			cmd.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin:"+filepath.Dir(mustLookPath(t, "sha256sum")),
+				"KUBE_VERSION=1.36.1", "ARCH=amd64", "WORKDIR="+dir, "KUBE_DEB_REPO_BASE_URL="+srv.URL+"/deb/{minor}",
+				"ALLOW_UNPINNED_CHECKSUMS="+strconv.FormatBool(c.unpinnedOK))
+			out, err := cmd.CombinedOutput()
+			got, _ := os.ReadFile(calls)
+			if c.wantFail != "" {
+				if err == nil || !strings.Contains(string(out), c.wantFail) {
+					t.Fatalf("err=%v, want a failure saying %q; output:\n%s", err, c.wantFail, out)
+				}
+				if strings.Contains(string(got), " -i ") {
+					t.Errorf("dpkg installed something after all: %s", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("failed (%v); output:\n%s", err, out)
+			}
+			var want []string
+			for _, pkg := range c.installs {
+				want = append(want, "--force-confdef --force-confold -i "+filepath.Join(dir, pkg+".deb")+"|")
+				if c.wantHold {
+					want = append(want, "--set-selections|"+pkg+" hold")
+				}
+			}
+			if lines := strings.Split(strings.TrimSpace(string(got)), "\n"); !slices.Equal(lines, want) {
+				t.Errorf("dpkg ran\n%s\nwant\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			const indexPath = "/deb/v1.36/Packages"
+			if n := slices.Index(fetched, indexPath); n < 0 || slices.Contains(fetched[n+1:], indexPath) {
+				t.Errorf("the index was not fetched exactly once: %v", fetched)
+			}
+		})
+	}
+}
+
+// TestExecutorUpgrade_InstallsAReleaseBinary runs install_release_binary
+// as upgrade.sh defines it. The file is swapped for the release binary only
+// once it has the pinned checksum, in one rename, so the path never holds
+// a partial or unverified file.
+func TestExecutorUpgrade_InstallsAReleaseBinary(t *testing.T) {
+	script := executorScripts(t)["upgrade.sh"]
+	const release = "kubectl v1.36.1"
+	sum := sha256.Sum256([]byte(release))
+	pin := hex.EncodeToString(sum[:])
+	cases := []struct {
+		name, pin  string
+		unpinnedOK bool
+		wantOK     bool
+	}{
+		{name: "pinned", pin: pin, wantOK: true},
+		{name: "another binary than the pinned one", pin: strings.Repeat("ef", 32)},
+		{name: "unpinned", pin: ""},
+		{name: "unpinned where allowed", pin: "", unpinnedOK: true, wantOK: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/release/v1.36.1/bin/linux/amd64/kubectl":
+					_, _ = w.Write([]byte(release))
+				case "/release/v1.36.1/bin/linux/amd64/kubectl.sha256":
+					_, _ = w.Write([]byte(pin))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			dir, node := t.TempDir(), t.TempDir()
+			old := filepath.Join(node, "kubectl")
+			if err := os.WriteFile(old, []byte("kubectl v1.35.4"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), "sh", "-c",
+				"set -eu\n"+scriptFunctions(script)+fmt.Sprintf("install_release_binary kubectl %q %q\n", old, c.pin))
+			cmd.Env = append(os.Environ(), "PATH=/usr/bin:/bin:"+filepath.Dir(mustLookPath(t, "sha256sum")),
+				"TARGET_VERSION=v1.36.1", "ARCH=amd64", "WORKDIR="+dir, "BASE_URL="+srv.URL+"/release",
+				"ALLOW_UNPINNED_CHECKSUMS="+strconv.FormatBool(c.unpinnedOK))
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != c.wantOK {
+				t.Fatalf("succeeded=%v, want %v; output:\n%s", err == nil, c.wantOK, out)
+			}
+			got, _ := os.ReadFile(old)
+			want := "kubectl v1.35.4"
+			if c.wantOK {
+				want = release
+			}
+			if string(got) != want {
+				t.Errorf("the node's kubectl holds %q, want %q", got, want)
+			}
+			if info, err := os.Stat(old); err != nil || info.Mode().Perm() != 0o755 {
+				t.Errorf("the node's kubectl is not mode 0755: %v %v", info, err)
+			}
+			if left, _ := filepath.Glob(filepath.Join(node, "*.kuo-new")); len(left) > 0 {
+				t.Errorf("left %v beside it", left)
 			}
 		})
 	}

@@ -32,6 +32,9 @@ export TARGET_VERSION UPGRADE_MODE UPGRADE_KUBELET
 export KUBEADM_SHA256="${KUBEADM_SHA256:-}"
 export KUBELET_SHA256="${KUBELET_SHA256:-}"
 export KUBELET_DEB_SHA256="${KUBELET_DEB_SHA256:-}"
+export KUBEADM_DEB_SHA256="${KUBEADM_DEB_SHA256:-}"
+export KUBECTL_SHA256="${KUBECTL_SHA256:-}"
+export KUBECTL_DEB_SHA256="${KUBECTL_DEB_SHA256:-}"
 export ALLOW_UNPINNED_CHECKSUMS="${ALLOW_UNPINNED_CHECKSUMS:-false}"
 # Comma-separated kubeadm preflight checks the cluster admin chose to
 # ignore on every node (see SetIgnorePreflightErrors); empty ignores none.
@@ -80,23 +83,22 @@ kubelet_unit_binary() {
   esac
 }
 
-# kubelet_deb_repo prints the Kubernetes package repository the kubelet
-# KUBE_VERSION package comes from. The repository is per minor version, so
-# one setting serves every hop of an upgrade through the {minor}
-# placeholder. The default is a variable of its own: inside
-# ${...:-default} the shell would end the default at the brace that
-# closes {minor}.
-kubelet_deb_repo() {
+# kube_deb_repo prints the Kubernetes package repository the KUBE_VERSION
+# packages come from. The repository is per minor version, so one setting
+# serves every hop of an upgrade through the {minor} placeholder. The
+# default is a variable of its own: inside ${...:-default} the shell would
+# end the default at the brace that closes {minor}.
+kube_deb_repo() {
   deb_repo_default="https://pkgs.k8s.io/core:/stable:/{minor}/deb"
   printf "%s" "${KUBE_DEB_REPO_BASE_URL:-${deb_repo_default}}" |
     sed "s|{minor}|v$(printf "%s" "${KUBE_VERSION}" | cut -d. -f1,2)|g"
 }
 
-# kubelet_deb_field prints a field of the kubelet KUBE_VERSION package for
-# ARCH from the repository index on stdin, and fails if the index has no
-# such package.
-kubelet_deb_field() {
-  awk -v arch="${ARCH}" -v ver="${KUBE_VERSION}-" -v field="$1" "
+# kube_deb_field prints the field $2 of the KUBE_VERSION package named $1
+# for ARCH from the repository index on stdin, and fails if the index has
+# no such package.
+kube_deb_field() {
+  awk -v pkg="$1" -v arch="${ARCH}" -v ver="${KUBE_VERSION}-" -v field="$2" "
     BEGIN { RS=\"\"; FS=\"\n\" }
     {
       p=\"\"; a=\"\"; v=\"\"; f=\"\"
@@ -106,10 +108,42 @@ kubelet_deb_field() {
         else if (\$i ~ /^Version: /)           { v=substr(\$i, 10) }
         if (index(\$i, field \": \") == 1)      { f=substr(\$i, length(field)+3) }
       }
-      if (p==\"kubelet\" && a==arch && index(v, ver)==1) { print f; found=1; exit }
+      if (p==pkg && a==arch && index(v, ver)==1) { print f; found=1; exit }
     }
     END { exit !found }
   "
+}
+
+# kube_deb_index prints the index of the Kubernetes package repository,
+# fetched once per run.
+kube_deb_index() {
+  if [ ! -f "${WORKDIR}/kube-packages" ]; then
+    fetch -o "${WORKDIR}/kube-packages.part" "$(kube_deb_repo)/Packages"
+    mv "${WORKDIR}/kube-packages.part" "${WORKDIR}/kube-packages"
+  fi
+  cat "${WORKDIR}/kube-packages"
+}
+
+# owned_by_dpkg reports whether a package dpkg installed owns the file.
+owned_by_dpkg() {
+  command -v dpkg >/dev/null 2>&1 && dpkg -S "$1" >/dev/null 2>&1
+}
+
+# deb_at_target reports whether the package named $1 is installed at
+# KUBE_VERSION, held or not.
+deb_at_target() {
+  dpkg-query -W -f="\${Status} \${Version}\n" "$1" 2>/dev/null | grep -qF " installed ${KUBE_VERSION}-"
+}
+
+# kubectl_binary prints the kubectl first on PATH, with links resolved, or
+# nothing when the node has none. Anything else under that name, such as a
+# wrapper around another tool, prints nothing, so it is never replaced.
+kubectl_binary() {
+  kubectl_bin="$(command -v kubectl 2>/dev/null)" || return 0
+  kubectl_bin="$(readlink -f "${kubectl_bin}")"
+  case "$("${kubectl_bin}" version --client 2>/dev/null)" in
+    "Client Version: v"*) echo "${kubectl_bin}" ;;
+  esac
 }
 
 # dep_names reads a Depends field on stdin and prints one package name per
@@ -172,220 +206,36 @@ verified_os_release() {
 # which dpkg writes beside it as .dpkg-dist. Without these options dpkg
 # would ask, find no one on stdin, and leave the package unconfigured.
 dpkg_install() {
+  dpkg_run --force-confdef --force-confold -i "$@"
+}
+
+# dpkg_run runs dpkg with the arguments given and DPKG_INPUT on its stdin,
+# waiting for the lock as dpkg_install describes.
+dpkg_run() {
   waited=0
-  until dpkg --force-confdef --force-confold -i "$@" 2>"${WORKDIR}/dpkg-install.err"; do
-    cat "${WORKDIR}/dpkg-install.err" >&2
-    if ! grep -q "locked by another process" "${WORKDIR}/dpkg-install.err" || [ "${waited}" -ge 600 ]; then
+  until printf "%s" "${DPKG_INPUT:-}" | dpkg "$@" 2>"${WORKDIR}/dpkg.err"; do
+    cat "${WORKDIR}/dpkg.err" >&2
+    if ! grep -q "locked by another process" "${WORKDIR}/dpkg.err" || [ "${waited}" -ge 600 ]; then
       return 1
     fi
     echo "dpkg is in use by another package manager run; trying again in 10s"
     sleep 10
     waited=$((waited + 10))
   done
-  cat "${WORKDIR}/dpkg-install.err" >&2
+  cat "${WORKDIR}/dpkg.err" >&2
 }
 
-# run_kubeadm runs kubeadm, showing its output as it goes. When kubeadm
-# fails after it began replacing static Pod manifests, it has put the
-# earlier ones back, but what made the new ones fail, usually the
-# cluster configuration, is still there: running it again would take this
-# node control plane down for the same several minutes. Such a failure
-# exits with KUBEADM_ROLLED_BACK_EXIT, on which the Job fails at once. A
-# failure before any manifest was replaced changed nothing, and keeps the
-# Job retries. kubeadm only says which component did not come up, so the
-# last line adds the error that component last logged, which is what an
-# admin needs to fix the configuration.
-run_kubeadm() {
-  rm -f "${WORKDIR}/kubeadm.status"
-  { "$@" 2>&1 || echo "$?" > "${WORKDIR}/kubeadm.status"; } | tee "${WORKDIR}/kubeadm.log"
-  [ -f "${WORKDIR}/kubeadm.status" ] || return 0
-  if ! grep -q "^\[upgrade/staticpods\] .*backing up" "${WORKDIR}/kubeadm.log"; then
-    return "$(cat "${WORKDIR}/kubeadm.status")"
-  fi
-  echo "kubeadm restored the static Pod manifests it had replaced; not retrying, since the same cause would take this node down again" >&2
-  cause="$(grep "^error: " "${WORKDIR}/kubeadm.log" | tail -1)"
-  comp="$(sed -n "s/.*static Pod hash for component \([a-z-]*\) on Node.*/\1/p" "${WORKDIR}/kubeadm.log" | tail -1)"
-  if [ -n "${comp}" ] && command -v crictl >/dev/null 2>&1; then
-    id="$(crictl ps -a --state exited --name "${comp}" -q 2>/dev/null | head -1)"
-    if [ -n "${id}" ]; then
-      words="$(crictl logs --tail 50 "${id}" 2>&1 | grep -E "^(Error: |[EF][0-9]{4} )" | tail -1)"
-      [ -z "${words}" ] || cause="${comp} did not start: ${words}"
-    fi
-  fi
-  echo "${cause}" >&2
-  exit "${KUBEADM_ROLLED_BACK_EXIT}"
-}
-
-case "$(uname -m)" in
-  x86_64)  ARCH=amd64 ;;
-  aarch64) ARCH=arm64 ;;
-  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
-esac
-
-BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
-
-# Every file this script writes along the way goes in a directory made
-# afresh for this run, that only root can enter. Any user of the node can
-# create a fixed name in /tmp first and keep the right to write it, and so
-# swap the kubeadm fetched there between its checksum check and its
-# install. Kept beside the work directories of preflight.sh rather than in
-# /tmp, which many hosts hold in memory.
-STATE_DIR=/var/lib/kubernetes-upgrade-operator
-mkdir -p "${STATE_DIR}"
-WORKDIR="$(mktemp -d "${STATE_DIR}/upgrade.XXXXXX")"
-# Expanded now on purpose: the directory does not change.
-# shellcheck disable=SC2064
-trap "rm -rf ${WORKDIR}; rmdir ${STATE_DIR} 2>/dev/null || true" EXIT
-
-# This script must be safe to run more than once on the same host. Its last
-# step restarts kubelet, and a restarted kubelet can re-run this
-# still-attached container even under restartPolicy: Never; the Job
-# backoffLimit can re-run it too. So every step below either skips work
-# that is already done or is itself idempotent - above all, a re-run must
-# not restart kubelet again, or the two can keep re-triggering each other.
-KUBE_VERSION="${TARGET_VERSION#v}"
-
-KUBELET_BIN="$(kubelet_unit_binary)"
-CURRENT_KUBELET="$("${KUBELET_BIN}" --version | awk "{print \$2}")"
-# The kubelet is replaced the way it was installed. One no package owns -
-# installed as a plain binary, as in the kubeadm docs for hosts without a
-# package manager, and in Kind node images - is replaced in place by the
-# release binary: installing the package over it would leave two kubelets
-# and pull in dependencies the host never had.
-KUBELET_PKG=none
-if command -v dpkg >/dev/null 2>&1 && dpkg -S "${KUBELET_BIN}" >/dev/null 2>&1; then
-  KUBELET_PKG=deb
-elif command -v rpm >/dev/null 2>&1 && rpm -qf "${KUBELET_BIN}" >/dev/null 2>&1; then
-  KUBELET_PKG=rpm
-fi
-# A kubelet an rpm owns cannot be upgraded yet: the repository the kubeadm
-# docs set up excludes it from dnf and serves one minor version. Found only
-# at the kubelet step, the node would already run the new control plane
-# with its old kubelet, so it is refused before kubeadm changes anything.
-# Preflight refuses such a node too; this covers one that joined since.
-if [ "${KUBELET_PKG}" = "rpm" ] && [ "${CURRENT_KUBELET#v}" != "${KUBE_VERSION}" ]; then
-  echo "the kubelet on $(hostname) is installed from the rpm package $(rpm -qf "${KUBELET_BIN}"), which this operator cannot upgrade yet; nothing on the node was changed" >&2
-  exit 1
-fi
-
-if [ "${UPGRADE_MODE}" != "none" ]; then
-  # Replaced where it is, not always in /usr/bin: a kubeadm installed by
-  # hand usually lives in /usr/local/bin, which comes first on PATH, so a
-  # new one written elsewhere would never run.
-  KUBEADM_BIN="$(command -v kubeadm || echo /usr/bin/kubeadm)"
-  if [ -n "${KUBEADM_SHA256}" ] && echo "${KUBEADM_SHA256}  ${KUBEADM_BIN}" | sha256sum -c - >/dev/null 2>&1; then
-    echo "kubeadm ${TARGET_VERSION} already installed (matches pinned checksum); skipping fetch"
-  else
-    echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
-    fetch -o "${WORKDIR}/kubeadm" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm"
-
-    EXPECTED_KUBEADM_SHA="${KUBEADM_SHA256}"
-    if [ -z "${EXPECTED_KUBEADM_SHA}" ]; then
-      if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
-        echo "no pinned checksum for kubeadm ${TARGET_VERSION}; refusing an unverifiable fetch" >&2
-        exit 1
-      fi
-      echo "WARNING: kubeadm ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
-      EXPECTED_KUBEADM_SHA="$(fetch "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubeadm.sha256")"
-    fi
-    echo "${EXPECTED_KUBEADM_SHA}  ${WORKDIR}/kubeadm" | sha256sum -c -
-    install -m 0755 "${WORKDIR}/kubeadm" "${KUBEADM_BIN}"
-  fi
-
-  # kubeadm upgrade apply/node must run BEFORE the kubelet package is
-  # touched: it expects the currently-running kubelet during its own
-  # health checks and manifest updates. Upgrading kubelet first risks it
-  # picking up control-plane manifests kubeadm has not finished writing yet.
-  # Only the checks the cluster admin listed are ignored: the operator ran
-  # these same checks on every node before starting (see preflight.sh), so
-  # any other one failing now means the node changed since, and kubeadm
-  # should stop.
-  if [ -n "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" ]; then
-    set -- "--ignore-preflight-errors=${KUBEADM_IGNORE_PREFLIGHT_ERRORS}"
-  else
-    set --
-  fi
-  # kubeadm applies patches only when it is given them; otherwise it writes
-  # the static Pod manifests and kubelet configuration of this node again
-  # without them. A node without the directory has none to keep.
-  if [ -n "${KUBEADM_PATCHES_DIR}" ] && [ -d "${KUBEADM_PATCHES_DIR}" ]; then
-    set -- "$@" "--patches=${KUBEADM_PATCHES_DIR}"
-  fi
-  if [ "${UPGRADE_MODE}" = "apply" ]; then
-    run_kubeadm "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y "$@"
-  else
-    run_kubeadm "${KUBEADM_BIN}" upgrade node "$@"
-  fi
-fi
-
-if [ "${UPGRADE_KUBELET}" != "true" ]; then
-  echo "kubeadm step for ${TARGET_VERSION} complete; kubelet left for its own stage"
-  exit 0
-fi
-
-if [ "${CURRENT_KUBELET#v}" = "${KUBE_VERSION}" ]; then
-  echo "kubelet ${TARGET_VERSION} already installed; skipping package install"
-elif [ "${KUBELET_PKG}" = "none" ]; then
-  echo "kubelet at ${KUBELET_BIN} belongs to no package; replacing the binary"
-  NEW_KUBELET="${KUBELET_BIN}.kuo-new"
-  fetch -o "${NEW_KUBELET}" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet"
-  EXPECTED_KUBELET_SHA="${KUBELET_SHA256}"
-  if [ -z "${EXPECTED_KUBELET_SHA}" ]; then
-    if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
-      rm -f "${NEW_KUBELET}"
-      echo "no pinned checksum for kubelet ${TARGET_VERSION}; refusing an unverifiable fetch" >&2
-      exit 1
-    fi
-    echo "WARNING: kubelet ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
-    EXPECTED_KUBELET_SHA="$(fetch "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/kubelet.sha256")"
-  fi
-  if ! echo "${EXPECTED_KUBELET_SHA}  ${NEW_KUBELET}" | sha256sum -c -; then
-    rm -f "${NEW_KUBELET}"
-    exit 1
-  fi
-  chmod 0755 "${NEW_KUBELET}"
-  # Written next to the old binary so this is a rename within one
-  # filesystem: the path never holds a partial file, and the running
-  # kubelet keeps its own copy until it is restarted below.
-  mv -f "${NEW_KUBELET}" "${KUBELET_BIN}"
-elif [ "${KUBELET_PKG}" = "deb" ]; then
-  # apt-get is not used: it drops privileges to the _apt user to fetch
-  # package lists, then needs to chmod and unlink the files it owns in
-  # /var/lib/apt/lists/partial, which needs CAP_FOWNER, a capability this
-  # process deliberately does not have. Fetching the exact .deb directly
-  # and installing it with dpkg touches only the root-owned dpkg database,
-  # and keeps the same checksum-verified direct fetch as the kubeadm
-  # binary above.
-  DEB_BASE_URL="$(kubelet_deb_repo)"
-  PKG_INDEX="$(fetch "${DEB_BASE_URL}/Packages")"
-  if ! DEB_PATH="$(printf "%s" "${PKG_INDEX}" | kubelet_deb_field Filename)"; then
-    echo "could not find a kubelet ${KUBE_VERSION} package for ${ARCH} in ${DEB_BASE_URL}" >&2
-    exit 1
-  fi
-  INDEX_DEB_SHA256="$(printf "%s" "${PKG_INDEX}" | kubelet_deb_field SHA256)"
-
-  EXPECTED_KUBELET_DEB_SHA="${KUBELET_DEB_SHA256}"
-  if [ -z "${EXPECTED_KUBELET_DEB_SHA}" ]; then
-    if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
-      echo "no pinned checksum for the kubelet ${KUBE_VERSION} package; refusing an unverifiable fetch" >&2
-      exit 1
-    fi
-    echo "WARNING: kubelet ${KUBE_VERSION} package is not pinned; falling back to the checksum from the package index" >&2
-    EXPECTED_KUBELET_DEB_SHA="${INDEX_DEB_SHA256}"
-  fi
-  fetch -o "${WORKDIR}/kubelet.deb" "${DEB_BASE_URL}/${DEB_PATH}"
-  echo "${EXPECTED_KUBELET_DEB_SHA}  ${WORKDIR}/kubelet.deb" | sha256sum -c -
-
-  # dpkg -i does not resolve dependencies the way apt-get normally would -
-  # a host whose kubelet was never installed with real apt dependency
-  # resolution (e.g. this dpkg path is all it has ever gone through) can
-  # be missing plain packages kubelet depends on (conntrack, ethtool,
-  # socat, ebtables, and similar), and those packages can be missing their
-  # own. Read the REAL dependency list out of the .deb itself rather than
-  # guessing/hardcoding one, and fetch any that are missing, with theirs,
-  # from the distro archive rather than the Kubernetes package repo.
+# install_deb_dependencies installs what the package file $1 depends on
+# and the node lacks. dpkg -i does not resolve dependencies the way apt-get
+# would: a host whose kubelet was never installed with apt dependency
+# resolution can be missing plain packages it depends on (conntrack,
+# ethtool, socat, ebtables, and similar), and those can be missing their
+# own. The list is read from the package itself rather than guessed, and
+# what is missing, with its own dependencies, comes from the distro
+# archive rather than the Kubernetes package repository.
+install_deb_dependencies() {
   MISSING_DEPS="$(
-    dpkg-deb -f "${WORKDIR}/kubelet.deb" Depends | dep_names |
+    dpkg-deb -f "$1" Depends | dep_names |
       while read -r dep; do
         satisfied "$dep" || echo "$dep"
       done
@@ -464,8 +314,244 @@ elif [ "${KUBELET_PKG}" = "deb" ]; then
     # shellcheck disable=SC2086
     dpkg_install ${DEP_DEBS}
   fi
+}
 
-  dpkg_install "${WORKDIR}/kubelet.deb"
+# install_kube_deb installs the KUBE_VERSION package named $1 from the
+# Kubernetes package repository, checked against the pinned checksum $2,
+# with what it depends on. apt-get is not used: it drops privileges to the
+# _apt user to fetch package lists, then needs to chmod and unlink the
+# files it owns in /var/lib/apt/lists/partial, which needs CAP_FOWNER, a
+# capability this process deliberately does not have. Fetching the exact
+# .deb and installing it with dpkg touches only the root-owned dpkg
+# database. dpkg -i installs a package the admin holds, as the kubeadm
+# docs have them do, and drops the hold, so the hold is put back.
+install_kube_deb() {
+  deb_index="$(kube_deb_index)"
+  if ! deb_path="$(printf "%s" "${deb_index}" | kube_deb_field "$1" Filename)"; then
+    echo "could not find a $1 ${KUBE_VERSION} package for ${ARCH} in $(kube_deb_repo)" >&2
+    exit 1
+  fi
+  deb_sha="$2"
+  if [ -z "${deb_sha}" ]; then
+    if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
+      echo "no pinned checksum for the $1 ${KUBE_VERSION} package; refusing an unverifiable fetch" >&2
+      exit 1
+    fi
+    echo "WARNING: $1 ${KUBE_VERSION} package is not pinned; falling back to the checksum from the package index" >&2
+    deb_sha="$(printf "%s" "${deb_index}" | kube_deb_field "$1" SHA256)"
+  fi
+  fetch -o "${WORKDIR}/$1.deb" "$(kube_deb_repo)/${deb_path}"
+  echo "${deb_sha}  ${WORKDIR}/$1.deb" | sha256sum -c -
+  install_deb_dependencies "${WORKDIR}/$1.deb"
+  deb_held=false
+  case "$(dpkg-query -W -f="\${Status}" "$1" 2>/dev/null)" in
+    "hold "*) deb_held=true ;;
+  esac
+  dpkg_install "${WORKDIR}/$1.deb"
+  if [ "${deb_held}" = "true" ]; then
+    DPKG_INPUT="$1 hold
+"
+    dpkg_run --set-selections
+    DPKG_INPUT=""
+    echo "$1 is held again, as it was"
+  fi
+}
+
+# install_release_binary replaces the file $2 with the TARGET_VERSION
+# release binary $1, checked against the pinned checksum $3. It is copied
+# beside the old one and renamed over it, within one filesystem: the path
+# never holds a partial file, and a running process keeps its own copy.
+install_release_binary() {
+  fetch -o "${WORKDIR}/$1" "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/$1"
+  bin_sha="$3"
+  if [ -z "${bin_sha}" ]; then
+    if [ "${ALLOW_UNPINNED_CHECKSUMS}" != "true" ]; then
+      echo "no pinned checksum for $1 ${TARGET_VERSION}; refusing an unverifiable fetch" >&2
+      exit 1
+    fi
+    echo "WARNING: $1 ${TARGET_VERSION} is not in the pinned checksum table; falling back to the checksum served alongside the binary" >&2
+    bin_sha="$(fetch "${BASE_URL}/${TARGET_VERSION}/bin/linux/${ARCH}/$1.sha256")"
+  fi
+  echo "${bin_sha}  ${WORKDIR}/$1" | sha256sum -c -
+  install -m 0755 "${WORKDIR}/$1" "$2.kuo-new"
+  mv -f "$2.kuo-new" "$2"
+}
+
+# upgrade_kubeadm replaces kubeadm the way it was installed, as the
+# kubelet is: through its package where dpkg owns it, so that the package
+# database says what the node runs, and otherwise in place. It is replaced
+# where it is, not always in /usr/bin: a kubeadm installed by hand usually
+# lives in /usr/local/bin, which comes first on PATH, so a new one written
+# elsewhere would never run. It sets KUBEADM_BIN.
+upgrade_kubeadm() {
+  KUBEADM_BIN="$(command -v kubeadm || echo /usr/bin/kubeadm)"
+  if owned_by_dpkg "${KUBEADM_BIN}"; then
+    if deb_at_target kubeadm; then
+      echo "kubeadm ${KUBE_VERSION} package already installed; skipping fetch"
+    else
+      echo "installing the kubeadm ${KUBE_VERSION} package"
+      install_kube_deb kubeadm "${KUBEADM_DEB_SHA256}"
+    fi
+  elif [ -n "${KUBEADM_SHA256}" ] && echo "${KUBEADM_SHA256}  ${KUBEADM_BIN}" | sha256sum -c - >/dev/null 2>&1; then
+    echo "kubeadm ${TARGET_VERSION} already installed (matches pinned checksum); skipping fetch"
+  else
+    echo "fetching kubeadm ${TARGET_VERSION} for linux/${ARCH}"
+    install_release_binary kubeadm "${KUBEADM_BIN}" "${KUBEADM_SHA256}"
+  fi
+}
+
+# upgrade_kubectl replaces the node kubectl the way it was installed, as
+# the kubelet is. kubectl takes no part in the cluster, but the kubeadm
+# docs upgrade it with the kubelet, and one more than a minor version
+# behind the API server is outside the skew kubectl supports. A node with
+# none is left without, and one an rpm owns is left as it is.
+upgrade_kubectl() {
+  KUBECTL_BIN="$(kubectl_binary)"
+  if [ -z "${KUBECTL_BIN}" ]; then
+    echo "no kubectl on $(hostname) to upgrade"
+  elif owned_by_dpkg "${KUBECTL_BIN}"; then
+    if deb_at_target kubectl; then
+      echo "kubectl ${KUBE_VERSION} package already installed; skipping fetch"
+    else
+      echo "installing the kubectl ${KUBE_VERSION} package"
+      install_kube_deb kubectl "${KUBECTL_DEB_SHA256}"
+    fi
+  elif [ "$("${KUBECTL_BIN}" version --client | sed -n "s/^Client Version: //p")" = "v${KUBE_VERSION}" ]; then
+    echo "kubectl v${KUBE_VERSION} already installed; skipping fetch"
+  elif command -v rpm >/dev/null 2>&1 && rpm -qf "${KUBECTL_BIN}" >/dev/null 2>&1; then
+    echo "kubectl at ${KUBECTL_BIN} comes from an rpm, which this operator cannot upgrade yet; left as it is"
+  else
+    echo "kubectl at ${KUBECTL_BIN} belongs to no package; replacing the binary"
+    install_release_binary kubectl "${KUBECTL_BIN}" "${KUBECTL_SHA256}"
+  fi
+}
+
+# run_kubeadm runs kubeadm, showing its output as it goes. When kubeadm
+# fails after it began replacing static Pod manifests, it has put the
+# earlier ones back, but what made the new ones fail, usually the
+# cluster configuration, is still there: running it again would take this
+# node control plane down for the same several minutes. Such a failure
+# exits with KUBEADM_ROLLED_BACK_EXIT, on which the Job fails at once. A
+# failure before any manifest was replaced changed nothing, and keeps the
+# Job retries. kubeadm only says which component did not come up, so the
+# last line adds the error that component last logged, which is what an
+# admin needs to fix the configuration.
+run_kubeadm() {
+  rm -f "${WORKDIR}/kubeadm.status"
+  { "$@" 2>&1 || echo "$?" > "${WORKDIR}/kubeadm.status"; } | tee "${WORKDIR}/kubeadm.log"
+  [ -f "${WORKDIR}/kubeadm.status" ] || return 0
+  if ! grep -q "^\[upgrade/staticpods\] .*backing up" "${WORKDIR}/kubeadm.log"; then
+    return "$(cat "${WORKDIR}/kubeadm.status")"
+  fi
+  echo "kubeadm restored the static Pod manifests it had replaced; not retrying, since the same cause would take this node down again" >&2
+  cause="$(grep "^error: " "${WORKDIR}/kubeadm.log" | tail -1)"
+  comp="$(sed -n "s/.*static Pod hash for component \([a-z-]*\) on Node.*/\1/p" "${WORKDIR}/kubeadm.log" | tail -1)"
+  if [ -n "${comp}" ] && command -v crictl >/dev/null 2>&1; then
+    id="$(crictl ps -a --state exited --name "${comp}" -q 2>/dev/null | head -1)"
+    if [ -n "${id}" ]; then
+      words="$(crictl logs --tail 50 "${id}" 2>&1 | grep -E "^(Error: |[EF][0-9]{4} )" | tail -1)"
+      [ -z "${words}" ] || cause="${comp} did not start: ${words}"
+    fi
+  fi
+  echo "${cause}" >&2
+  exit "${KUBEADM_ROLLED_BACK_EXIT}"
+}
+
+case "$(uname -m)" in
+  x86_64)  ARCH=amd64 ;;
+  aarch64) ARCH=arm64 ;;
+  *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+BASE_URL="${KUBEADM_RELEASE_BASE_URL:-https://dl.k8s.io/release}"
+
+# Every file this script writes along the way goes in a directory made
+# afresh for this run, that only root can enter. Any user of the node can
+# create a fixed name in /tmp first and keep the right to write it, and so
+# swap the kubeadm fetched there between its checksum check and its
+# install. Kept beside the work directories of preflight.sh rather than in
+# /tmp, which many hosts hold in memory.
+STATE_DIR=/var/lib/kubernetes-upgrade-operator
+mkdir -p "${STATE_DIR}"
+WORKDIR="$(mktemp -d "${STATE_DIR}/upgrade.XXXXXX")"
+# Expanded now on purpose: the directory does not change.
+# shellcheck disable=SC2064
+trap "rm -rf ${WORKDIR}; rmdir ${STATE_DIR} 2>/dev/null || true" EXIT
+
+# This script must be safe to run more than once on the same host. Its last
+# step restarts kubelet, and a restarted kubelet can re-run this
+# still-attached container even under restartPolicy: Never; the Job
+# backoffLimit can re-run it too. So every step below either skips work
+# that is already done or is itself idempotent - above all, a re-run must
+# not restart kubelet again, or the two can keep re-triggering each other.
+KUBE_VERSION="${TARGET_VERSION#v}"
+
+KUBELET_BIN="$(kubelet_unit_binary)"
+CURRENT_KUBELET="$("${KUBELET_BIN}" --version | awk "{print \$2}")"
+# The kubelet is replaced the way it was installed. One no package owns -
+# installed as a plain binary, as in the kubeadm docs for hosts without a
+# package manager, and in Kind node images - is replaced in place by the
+# release binary: installing the package over it would leave two kubelets
+# and pull in dependencies the host never had.
+KUBELET_PKG=none
+if owned_by_dpkg "${KUBELET_BIN}"; then
+  KUBELET_PKG=deb
+elif command -v rpm >/dev/null 2>&1 && rpm -qf "${KUBELET_BIN}" >/dev/null 2>&1; then
+  KUBELET_PKG=rpm
+fi
+# A kubelet an rpm owns cannot be upgraded yet: the repository the kubeadm
+# docs set up excludes it from dnf and serves one minor version. Found only
+# at the kubelet step, the node would already run the new control plane
+# with its old kubelet, so it is refused before kubeadm changes anything.
+# Preflight refuses such a node too; this covers one that joined since.
+if [ "${KUBELET_PKG}" = "rpm" ] && [ "${CURRENT_KUBELET#v}" != "${KUBE_VERSION}" ]; then
+  echo "the kubelet on $(hostname) is installed from the rpm package $(rpm -qf "${KUBELET_BIN}"), which this operator cannot upgrade yet; nothing on the node was changed" >&2
+  exit 1
+fi
+
+if [ "${UPGRADE_MODE}" != "none" ]; then
+  upgrade_kubeadm
+
+  # kubeadm upgrade apply/node must run BEFORE the kubelet package is
+  # touched: it expects the currently-running kubelet during its own
+  # health checks and manifest updates. Upgrading kubelet first risks it
+  # picking up control-plane manifests kubeadm has not finished writing yet.
+  # Only the checks the cluster admin listed are ignored: the operator ran
+  # these same checks on every node before starting (see preflight.sh), so
+  # any other one failing now means the node changed since, and kubeadm
+  # should stop.
+  if [ -n "${KUBEADM_IGNORE_PREFLIGHT_ERRORS}" ]; then
+    set -- "--ignore-preflight-errors=${KUBEADM_IGNORE_PREFLIGHT_ERRORS}"
+  else
+    set --
+  fi
+  # kubeadm applies patches only when it is given them; otherwise it writes
+  # the static Pod manifests and kubelet configuration of this node again
+  # without them. A node without the directory has none to keep.
+  if [ -n "${KUBEADM_PATCHES_DIR}" ] && [ -d "${KUBEADM_PATCHES_DIR}" ]; then
+    set -- "$@" "--patches=${KUBEADM_PATCHES_DIR}"
+  fi
+  if [ "${UPGRADE_MODE}" = "apply" ]; then
+    run_kubeadm "${KUBEADM_BIN}" upgrade apply "${TARGET_VERSION}" -y "$@"
+  else
+    run_kubeadm "${KUBEADM_BIN}" upgrade node "$@"
+  fi
+fi
+
+if [ "${UPGRADE_KUBELET}" != "true" ]; then
+  echo "kubeadm step for ${TARGET_VERSION} complete; kubelet left for its own stage"
+  exit 0
+fi
+
+upgrade_kubectl
+
+if [ "${CURRENT_KUBELET#v}" = "${KUBE_VERSION}" ]; then
+  echo "kubelet ${TARGET_VERSION} already installed; skipping package install"
+elif [ "${KUBELET_PKG}" = "none" ]; then
+  echo "kubelet at ${KUBELET_BIN} belongs to no package; replacing the binary"
+  install_release_binary kubelet "${KUBELET_BIN}" "${KUBELET_SHA256}"
+elif [ "${KUBELET_PKG}" = "deb" ]; then
+  install_kube_deb kubelet "${KUBELET_DEB_SHA256}"
 else
   echo "kubelet at ${KUBELET_BIN} comes from an rpm, which this operator cannot upgrade yet" >&2
   exit 1

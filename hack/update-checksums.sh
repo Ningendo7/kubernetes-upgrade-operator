@@ -6,15 +6,15 @@
 #
 # Every value comes from something Kubernetes signed, never from what a
 # server says on its own:
-#   - kubeadm and kubelet: each binary is downloaded and its sigstore
-#     signature verified with cosign against the Kubernetes release signer
-#     (K8S_SIGNER_IDENTITY, K8S_SIGNER_ISSUER); the table records the
-#     SHA-256 of the verified bytes.
-#   - the kubelet .deb: the package repository's InRelease must carry a
-#     valid signature by PKGS_KEY_FINGERPRINT, checked against the copy of
-#     that key in hack/pkgs.k8s.io-release-key.asc; the Packages file must
-#     match the hash InRelease gives it, and the .deb's SHA-256 is read
-#     from that Packages file.
+#   - the kubeadm, kubelet and kubectl binaries: each is downloaded and its
+#     sigstore signature verified with cosign against the Kubernetes
+#     release signer (K8S_SIGNER_IDENTITY, K8S_SIGNER_ISSUER); the table
+#     records the SHA-256 of the verified bytes.
+#   - their .debs: the package repository's InRelease must carry a valid
+#     signature by PKGS_KEY_FINGERPRINT, checked against the copy of that
+#     key in hack/pkgs.k8s.io-release-key.asc; the Packages file must match
+#     the hash InRelease gives it, and each .deb's SHA-256 is read from that
+#     Packages file.
 # The script fails on anything that does not verify.
 #
 # Versions already in the table keep their values, since they were
@@ -145,10 +145,13 @@ verified_packages() {
   printf '%s\n' "$dir/Packages"
 }
 
-kubelet_deb_sha() { # version arch
+# deb_sha <version> <arch> <package> prints the SHA-256 the verified
+# Packages file gives the package, the first build of the version as the
+# executor scripts pick it.
+deb_sha() {
   local ver="${1#v}" arch="$2" packages
   packages="$(verified_packages "$(printf %s "$ver" | cut -d. -f1,2)")"
-  awk -v arch="$arch" -v ver="${ver}-" '
+  awk -v arch="$arch" -v ver="${ver}-" -v pkg="$3" '
     BEGIN { RS=""; FS="\n" }
     {
       p=""; a=""; v=""; s=""
@@ -159,7 +162,7 @@ kubelet_deb_sha() { # version arch
         else if (line ~ /^Version: /)      { v=line; sub(/^Version: /,"",v) }
         else if (line ~ /^SHA256: /)       { s=line; sub(/^SHA256: /,"",s) }
       }
-      if (p=="kubelet" && a==arch && index(v, ver)==1) { print s; exit }
+      if (p==pkg && a==arch && index(v, ver)==1) { print s; exit }
     }
   ' "$packages"
 }
@@ -175,7 +178,7 @@ value() {
   fi
   echo "update-checksums: verifying $1/$2/$3" >&2
   case "$3" in
-  kubelet_deb) kubelet_deb_sha "$1" "$2" ;;
+  *_deb) deb_sha "$1" "$2" "${3%_deb}" ;;
   *) verified_binary_sha "$1" "$2" "$3" ;;
   esac
 }
@@ -190,14 +193,12 @@ emit "versions:"
 for v in "${KUBE_VERSIONS[@]}"; do
   emit "  ${v}:"
   for arch in "${ARCHES[@]}"; do
-    ka="$(value "$v" "$arch" kubeadm)"
-    kb="$(value "$v" "$arch" kubelet)"
-    kd="$(value "$v" "$arch" kubelet_deb)"
-    [ -n "$kd" ] || fail "the v${v#v} repository has no kubelet ${v#v} for ${arch}"
     emit "    ${arch}:"
-    emit "      kubeadm: ${ka}"
-    emit "      kubelet: ${kb}"
-    emit "      kubelet_deb: ${kd}"
+    for name in kubeadm kubeadm_deb kubelet kubelet_deb kubectl kubectl_deb; do
+      sum="$(value "$v" "$arch" "$name")"
+      [ -n "$sum" ] || fail "the v${v#v} repository has no ${name%_deb} ${v#v} for ${arch}"
+      emit "      ${name}: ${sum}"
+    done
   done
 done
 

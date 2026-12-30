@@ -364,8 +364,11 @@ func stepsFor(stage upgradev1alpha1.UpgradeStage, useApply bool) upgradeSteps {
 // fetch-alongside checksum.
 type pinnedChecksums struct {
 	kubeadm    string
+	kubeadmDeb string
 	kubelet    string
 	kubeletDeb string
+	kubectl    string
+	kubectlDeb string
 }
 
 // upgradeJobDeadline bounds one upgrade pod's run. It is longer than
@@ -417,8 +420,11 @@ func buildUpgradeJob(
 			{Name: kubeadmRolledBackExitEnv, Value: strconv.Itoa(int(kubeadmRolledBackExit))},
 			{Name: "UPGRADE_KUBELET", Value: boolEnv(steps.kubelet)},
 			{Name: "KUBEADM_SHA256", Value: sums.kubeadm},
+			{Name: "KUBEADM_DEB_SHA256", Value: sums.kubeadmDeb},
 			{Name: "KUBELET_SHA256", Value: sums.kubelet},
 			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
+			{Name: "KUBECTL_SHA256", Value: sums.kubectl},
+			{Name: "KUBECTL_DEB_SHA256", Value: sums.kubectlDeb},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
 		}, kubeadmSettingsEnv()...),
 	})
@@ -487,7 +493,9 @@ func buildPreflightJob(nodeName, targetVersion, mode string, sums pinnedChecksum
 			{Name: "TARGET_VERSION", Value: targetVersion},
 			{Name: "PREFLIGHT_MODE", Value: mode},
 			{Name: "KUBEADM_SHA256", Value: sums.kubeadm},
+			{Name: "KUBEADM_DEB_SHA256", Value: sums.kubeadmDeb},
 			{Name: "KUBELET_DEB_SHA256", Value: sums.kubeletDeb},
+			{Name: "KUBECTL_DEB_SHA256", Value: sums.kubectlDeb},
 			{Name: allowUnpinnedEnv, Value: boolEnv(AllowUnpinnedChecksums)},
 		}, append(kubeadmSettingsEnv(), pullEnv...)...),
 	})

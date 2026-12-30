@@ -640,10 +640,11 @@ spec:
 					"node at %s is not below %s; recreate the e2e cluster", v, target)
 			}
 
-			// Kind installs the kubelet as a plain binary, which the
-			// control-plane nodes keep; the workers get it from its Debian
-			// package, so the upgrade replaces the kubelet both ways.
-			By("installing each worker's kubelet and kubeadm from the Kubernetes Debian packages")
+			// Kind installs the kubelet, kubeadm and kubectl as plain
+			// binaries, which the control-plane nodes keep; the workers get
+			// them from their Debian packages, so the upgrade replaces each
+			// both ways.
+			By("installing each worker's kubelet, kubeadm and kubectl from the Kubernetes Debian packages")
 			workerOut, err := kubectl("get", "nodes", "-l", "!node-role.kubernetes.io/control-plane",
 				"-o", "jsonpath={.items[*].metadata.name}")
 			Expect(err).NotTo(HaveOccurred())
@@ -655,7 +656,7 @@ spec:
 			Expect(err).NotTo(HaveOccurred())
 			for _, node := range workerNodes {
 				install := exec.CommandContext(context.Background(), containerTool(), "exec", "-i", node,
-					"sh", "-c", installKubeletDeb)
+					"sh", "-c", installKubeTools)
 				install.Stdin = bytes.NewReader(repoKey)
 				out, err := install.CombinedOutput()
 				Expect(err).NotTo(HaveOccurred(), string(out))
@@ -880,18 +881,28 @@ spec: {targetVersion: %q}
 			for _, line := range utils.GetNonEmptyLines(nodes) {
 				Expect(line).To(HaveSuffix("="+target+",,True"), "node not upgraded, Ready and schedulable: %s", line)
 			}
-			By("checking the workers' kubelet was upgraded through its package, and the control plane's in place")
+			By("checking the workers' tools were upgraded through their packages, still held, and the control plane's in place")
 			for _, node := range workerNodes {
-				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
-					"dpkg-query", "-W", "-f", "${Version} ${Status}", "kubelet").CombinedOutput()
-				Expect(err).NotTo(HaveOccurred(), string(out))
-				Expect(string(out)).To(HavePrefix(strings.TrimPrefix(target, "v")+"-"), node)
-				Expect(string(out)).To(HaveSuffix(" ok installed"), node)
+				for _, pkg := range []string{"kubelet", "kubeadm", "kubectl"} {
+					out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
+						"dpkg-query", "-W", "-f", "${Version} ${Status}", pkg).CombinedOutput()
+					Expect(err).NotTo(HaveOccurred(), string(out))
+					Expect(string(out)).To(HavePrefix(strings.TrimPrefix(target, "v")+"-"), "%s on %s", pkg, node)
+					Expect(string(out)).To(HaveSuffix(" hold ok installed"), "%s on %s", pkg, node)
+				}
 			}
 			for node := range strings.FieldsSeq(cpNames) {
 				out, err := exec.CommandContext(context.Background(), containerTool(), "exec", node,
 					"dpkg", "-S", "/usr/bin/kubelet").CombinedOutput()
 				Expect(err).To(HaveOccurred(), "%s's kubelet belongs to a package: %s", node, out)
+				out, err = exec.CommandContext(context.Background(), containerTool(), "exec", node,
+					"kubectl", "version", "--client").CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+				Expect(string(out)).To(ContainSubstring("Client Version: "+target+"\n"), node)
+				out, err = exec.CommandContext(context.Background(), containerTool(), "exec", node,
+					"kubeadm", "version", "-o", "short").CombinedOutput()
+				Expect(err).NotTo(HaveOccurred(), string(out))
+				Expect(strings.TrimSpace(string(out))).To(Equal(target), node)
 			}
 			serverVersion, err := kubectl("get", "--raw", "/version")
 			Expect(err).NotTo(HaveOccurred())
@@ -1023,15 +1034,15 @@ func kubectlApply(manifest string) error {
 	return err
 }
 
-// installKubeletDeb, run on a Kind node, installs the kubelet and kubeadm
-// packages of the version the node runs as the kubeadm installation docs
-// do on a Debian host: from the signed pkgs.k8s.io repository, held. The
+// installKubeTools, run on a Kind node, installs the kubelet, kubeadm and
+// kubectl packages of the version the node runs as the kubeadm installation
+// docs do on a Debian host: from the signed pkgs.k8s.io repository, held. The
 // node's own /etc/default/kubelet is kept, as an admin's edited one would
 // be, and the kubelet restarted onto the packaged binary. The signing key
 // is read from stdin, the repository's copy in hack/: the copy the
 // repositories of some older minors serve has expired, and apt refuses
 // their signatures with it, while hack/ holds the same key renewed.
-const installKubeletDeb = `set -eu
+const installKubeTools = `set -eu
 v="$(kubelet --version | sed 's/^Kubernetes v//')"
 minor="v$(echo "${v}" | cut -d. -f1,2)"
 mkdir -p /etc/apt/keyrings
@@ -1040,8 +1051,9 @@ echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.asc] https://pkgs.
   > /etc/apt/sources.list.d/kubernetes.list
 export DEBIAN_FRONTEND=noninteractive
 apt-get -qq update
-apt-get -qq install -y --no-install-recommends -o Dpkg::Options::=--force-confold "kubelet=${v}-*" "kubeadm=${v}-*"
-apt-mark hold kubelet kubeadm
+apt-get -qq install -y --no-install-recommends -o Dpkg::Options::=--force-confold \
+  "kubelet=${v}-*" "kubeadm=${v}-*" "kubectl=${v}-*"
+apt-mark hold kubelet kubeadm kubectl
 systemctl restart kubelet
 dpkg -S "$(readlink -f /usr/bin/kubelet)"
 `

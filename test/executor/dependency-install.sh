@@ -1,33 +1,22 @@
 #!/bin/sh
-# Runs the block of upgrade.sh that installs kubelet's missing distro
-# dependencies, for real, inside a Debian or Ubuntu container (see
-# make test-executor-deps). The block runs as root on every node being
-# upgraded and trusts nothing it fetches until the archive's signature
-# vouches for it, so it is checked against the live archive, against a
-# faithful mirror, and against forgeries it must refuse.
+# Runs the package installs of upgrade.sh for real, inside a Debian or
+# Ubuntu container (see make test-executor-deps). The install of the
+# missing distro dependencies of the kubelet runs as root on every node
+# being upgraded and trusts nothing it fetches until the archive's
+# signature vouches for it, so it is checked against the live archive,
+# against a faithful mirror, and against forgeries it must refuse.
 #
 # Expects upgrade.sh mounted at /upgrade.sh. Needs network access.
 set -u
 export DEBIAN_FRONTEND=noninteractive
 
-# The block is cut from upgrade.sh itself, so this tests the script that
-# ships, not a copy of it.
+# The functions are taken from upgrade.sh itself, so this tests the script
+# that ships, not a copy of it.
 BLOCK=/tmp/dependency-block.sh
-# The markers are upgrade.sh's own text, ${WORKDIR} included.
-# shellcheck disable=SC2016
-sed -n '/# dpkg -i does not resolve dependencies the way apt-get/,/^  dpkg_install "${WORKDIR}\/kubelet.deb"$/p' \
-  /upgrade.sh > "${BLOCK}"
-# shellcheck disable=SC2016
-if ! tail -n 1 "${BLOCK}" | grep -qF 'dpkg_install "${WORKDIR}/kubelet.deb"'; then
-  echo "could not find the dependency block in upgrade.sh; update the markers in $0" >&2
-  exit 1
-fi
-# Installing kubelet itself is not part of what is tested.
-sed -i '$d' "${BLOCK}"
-# The block runs with the functions upgrade.sh defines, every one of them.
 FETCH="$(grep '^fetch() ' /upgrade.sh)"
 FUNCTIONS="$(sed -n '/^[a-z_]*() {$/,/^}$/p' /upgrade.sh)"
-for f in dpkg_install dep_names satisfied use_os_archive verified_os_release; do
+for f in install_deb_dependencies install_kube_deb kube_deb_index kube_deb_repo kube_deb_field \
+  dpkg_install dpkg_run dep_names satisfied use_os_archive verified_os_release; do
   if ! printf '%s\n' "${FUNCTIONS}" | grep -q "^${f}() {$"; then
     echo "could not find ${f}() in upgrade.sh; update $0" >&2
     exit 1
@@ -37,9 +26,10 @@ if [ -z "${FETCH}" ]; then
   echo "could not find fetch() in upgrade.sh; update $0" >&2
   exit 1
 fi
-{ echo "${FETCH}"; echo "${FUNCTIONS}"; cat "${BLOCK}"; } > "${BLOCK}.new" && mv "${BLOCK}.new" "${BLOCK}"
-# The functions alone, for the install of kubelet itself.
-printf '%s\n' "${FUNCTIONS}" > /tmp/functions.sh
+# printf, not echo, which in dash turns the \n in their awk programs into
+# line breaks.
+printf '%s\n' "${FETCH}" "${FUNCTIONS}" > /tmp/functions.sh
+{ cat /tmp/functions.sh; echo 'install_deb_dependencies "${WORKDIR}/kubelet.deb"'; } > "${BLOCK}"
 
 apt-get -qq update >/dev/null && apt-get -qq install -y curl >/dev/null
 ARCH="$(dpkg --print-architecture)"
@@ -59,22 +49,21 @@ result() {
   fi
 }
 
-# A stand-in for the kubelet .deb. Its dependencies cover each case the
-# block handles: one missing with missing dependencies of its own
+# A stand-in for the kubelet .deb. Its dependencies cover each case
+# install_deb_dependencies handles: one missing with missing dependencies of its own
 # (conntrack), one Architecture: all (netbase), a virtual package that an
 # installed one provides (debconf-2.0), and one always installed (libc6).
 mkdir -p /fake/DEBIAN
 printf 'Package: fake-kubelet\nVersion: 1.0\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in for kubelet\nDepends: conntrack (>= 1:1.4), netbase, debconf-2.0, libc6 (>= 2.34)\n' \
   > /fake/DEBIAN/control
-# The block finds the package, and keeps what it fetches, in the work
-# directory upgrade.sh makes.
+# It keeps what it fetches in the work directory upgrade.sh makes.
 WORKDIR="$(mktemp -d)"
 export WORKDIR
 dpkg-deb --build /fake "${WORKDIR}/kubelet.deb" >/dev/null
 DEPS_UNDER_TEST="conntrack libnetfilter-conntrack3 libnfnetlink0 libmnl0 netbase"
 
-# run_block <archive URL> runs the block with the dependencies under test
-# removed, so each run has to fetch them again.
+# run_block <archive URL> installs the dependencies of the stand-in, with
+# the dependencies under test removed, so each run has to fetch them again.
 run_block() {
   # shellcheck disable=SC2086
   dpkg --purge --force-depends ${DEPS_UNDER_TEST} >/dev/null 2>&1 || true
@@ -208,6 +197,51 @@ for edited in true false; do
   fi
 done
 dpkg --purge fake-conffile >/dev/null 2>&1 || true
+
+# A package the admin holds, as the kubeadm docs have them hold kubeadm,
+# the kubelet and kubectl, is upgraded from a Kubernetes package
+# repository and held again: dpkg -i drops the hold, and without it a
+# later apt-get upgrade moves the package on unasked.
+held_deb() {
+  rm -rf /held
+  mkdir -p /held/DEBIAN
+  printf 'Package: fake-held\nVersion: %s\nArchitecture: all\nMaintainer: test <test@example.com>\nDescription: stand-in for kubeadm\n' \
+    "$1" > /held/DEBIAN/control
+  dpkg-deb --build /held "$2" >/dev/null
+}
+REPO=/kube-repo/v1.36
+mkdir -p "${REPO}/pool"
+held_deb 1.35.4-1.1 /tmp/fake-held-old.deb
+held_deb 1.36.1-1.1 "${REPO}/pool/fake-held.deb"
+NEW_SHA="$(sha256sum "${REPO}/pool/fake-held.deb" | cut -d' ' -f1)"
+printf 'Package: fake-held\nVersion: 1.36.1-1.1\nArchitecture: %s\nFilename: pool/fake-held.deb\nSHA256: %s\n' \
+  "${ARCH}" "${NEW_SHA}" > "${REPO}/Packages"
+for held in true false; do
+  dpkg --purge fake-held >/dev/null 2>&1 || true
+  dpkg -i /tmp/fake-held-old.deb >/dev/null
+  what="a package no one holds"
+  if [ "${held}" = true ]; then
+    apt-mark hold fake-held >/dev/null
+    what="a held package"
+  fi
+  rm -f "${WORKDIR}/kube-packages"
+  # shellcheck disable=SC1091,SC2016
+  (set -eu; . /tmp/functions.sh; KUBE_VERSION=1.36.1 KUBE_DEB_REPO_BASE_URL='file:///kube-repo/{minor}' \
+    ALLOW_UNPINNED_CHECKSUMS=false; install_kube_deb fake-held "${NEW_SHA}") </dev/null >/tmp/out 2>&1
+  rc=$?
+  tail -n 2 /tmp/out | sed 's/^/    /'
+  result "${rc}" 0 "${what}: upgraded from the Kubernetes repository"
+  dpkg-query -W -f='${Version}' fake-held | grep -qx '1.36.1-1.1'
+  result $? 0 "${what}: at the new version"
+  if [ "${held}" = true ]; then
+    apt-mark showhold | grep -qx fake-held
+    result $? 0 "${what}: held again"
+  else
+    if apt-mark showhold | grep -qx fake-held; then rc=1; else rc=0; fi
+    result "${rc}" 0 "${what}: still not held"
+  fi
+done
+dpkg --purge fake-held >/dev/null 2>&1 || true
 
 echo "== ${pass} passed, ${fail} failed"
 [ "${fail}" -eq 0 ]

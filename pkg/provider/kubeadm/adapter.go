@@ -583,7 +583,11 @@ func pinnedSumsFor(targetVersion string, node corev1.Node) (pinnedChecksums, err
 		}
 		return pinnedChecksums{}, fmt.Errorf("refusing to upgrade node %q: %w", node.Name, err)
 	}
-	return pinnedChecksums{kubeadm: set.Kubeadm, kubelet: set.Kubelet, kubeletDeb: set.KubeletDeb}, nil
+	return pinnedChecksums{
+		kubeadm: set.Kubeadm, kubeadmDeb: set.KubeadmDeb,
+		kubelet: set.Kubelet, kubeletDeb: set.KubeletDeb,
+		kubectl: set.Kubectl, kubectlDeb: set.KubectlDeb,
+	}, nil
 }
 
 func stageOf(group *upgradev1alpha1.NodeGroupUpgrade) upgradev1alpha1.UpgradeStage {
