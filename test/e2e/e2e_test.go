@@ -1199,5 +1199,5 @@ func e2eTargetVersion() string {
 	if v := os.Getenv("E2E_TARGET_VERSION"); v != "" {
 		return v
 	}
-	return "v1.36.7"
+	return "v1.38.0"
 }

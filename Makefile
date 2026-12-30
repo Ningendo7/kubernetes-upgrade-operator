@@ -91,8 +91,8 @@ KIND_CLUSTER ?= kubernetes-upgrade-operator-test-e2e
 # E2E_TARGET_VERSION (one minor apart, and pinned in pkg/checksums). It
 # only ever talks to the cluster through KIND_KUBECONFIG, never the
 # current kubectl context.
-KIND_NODE_IMAGE ?= kindest/node:v1.35.1
-E2E_TARGET_VERSION ?= v1.36.7
+KIND_NODE_IMAGE ?= kindest/node:v1.37.0
+E2E_TARGET_VERSION ?= v1.38.0
 KIND_KUBECONFIG ?= $(LOCALBIN)/kind-e2e.kubeconfig
 KIND_CONFIG ?= test/e2e/kind-config.yaml
 

@@ -42,6 +42,7 @@ KUBE_VERSIONS=(
   v1.36.7
   v1.36.8
   v1.37.4
+  v1.38.0
 )
 ARCHES=(amd64 arm64)
 

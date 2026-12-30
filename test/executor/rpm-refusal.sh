@@ -10,7 +10,7 @@
 # minor above) set. Needs network access.
 set -u
 : "${KUBELET_VERSION:?KUBELET_VERSION must be set, e.g. 1.35.1}"
-: "${TARGET_VERSION:?TARGET_VERSION must be set, e.g. v1.36.7}"
+: "${TARGET_VERSION:?TARGET_VERSION must be set, e.g. v1.38.0}"
 KUBELET_VERSION="${KUBELET_VERSION#v}"
 MINOR="v$(echo "${KUBELET_VERSION}" | cut -d. -f1,2)"
 
