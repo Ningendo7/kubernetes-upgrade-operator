@@ -19,6 +19,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -46,11 +48,13 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/util/jsonpath"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -2114,4 +2118,114 @@ func serverMinor() (uint64, uint64, string) {
 	v, err := k8sutil.ParseVersion(serverVersion.GitVersion)
 	Expect(err).NotTo(HaveOccurred())
 	return v.Major(), v.Minor(), serverVersion.GitVersion
+}
+
+// TestCRDs_ListWithTheirState: kubectl get shows each upgrade's phase and
+// versions, and each group's role, phase and progress, and takes the
+// short names ku and ngu. Every column's JSONPath is evaluated the way the
+// API server does against an object with each field set, so a path that
+// names no field, or the wrong one, fails here.
+func TestCRDs_ListWithTheirState(t *testing.T) {
+	type column struct {
+		Name     string `json:"name"`
+		JSONPath string `json:"jsonPath"`
+		Priority int32  `json:"priority"`
+	}
+	type crd struct {
+		Spec struct {
+			Names struct {
+				ShortNames []string `json:"shortNames"`
+			} `json:"names"`
+			Versions []struct {
+				Columns []column `json:"additionalPrinterColumns"`
+			} `json:"versions"`
+		} `json:"spec"`
+	}
+	created := metav1.NewTime(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	cases := []struct {
+		file      string
+		shortName string
+		obj       any
+		want      map[string]string
+		wide      []string
+	}{
+		{
+			file:      "upgrade.ningendo7.github.io_kubernetesupgrades.yaml",
+			shortName: "ku",
+			obj: &upgradev1alpha1.KubernetesUpgrade{
+				CreationTimestamp: created,
+				Spec:              upgradev1alpha1.KubernetesUpgradeSpec{TargetVersion: "v1.38.0"},
+				Status: upgradev1alpha1.KubernetesUpgradeStatus{
+					Phase: upgradev1alpha1.PhaseWorkersUpgrade, StartingVersion: "v1.36.4", Message: "Upgrading workers",
+				},
+			},
+			want: map[string]string{
+				"Phase": "WorkersUpgrade", "From": "v1.36.4", "Target": "v1.38.0",
+				"Age": "2026-12-01T09:00:00Z", "Message": "Upgrading workers",
+			},
+			wide: []string{"Message"},
+		},
+		{
+			file:      "upgrade.ningendo7.github.io_nodegroupupgrades.yaml",
+			shortName: "ngu",
+			obj: &upgradev1alpha1.NodeGroupUpgrade{
+				CreationTimestamp: created,
+				Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
+					Role: upgradev1alpha1.RoleControlPlane, TargetVersion: "v1.37.4", Provider: upgradev1alpha1.ProviderKubeadm,
+				},
+				Status: upgradev1alpha1.NodeGroupUpgradeStatus{
+					Phase: upgradev1alpha1.NGUpgrading, Stage: upgradev1alpha1.StageKubelet,
+					UpgradedNodes: 2, TotalNodes: 3, Message: "Upgrading cp-3",
+				},
+			},
+			want: map[string]string{
+				"Role": "ControlPlane", "Phase": "Upgrading", "Target": "v1.37.4", "Upgraded": "2", "Nodes": "3",
+				"Age": "2026-12-01T09:00:00Z", "Provider": "Kubeadm", "Stage": "Kubelet", "Message": "Upgrading cp-3",
+			},
+			wide: []string{"Provider", "Stage", "Message"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.shortName, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", "bases", tc.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var def crd
+			if err := yaml.Unmarshal(raw, &def); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(def.Spec.Names.ShortNames, []string{tc.shortName}) {
+				t.Errorf("short names %v, want [%s]", def.Spec.Names.ShortNames, tc.shortName)
+			}
+			objJSON, err := json.Marshal(tc.obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var data any
+			if err := json.Unmarshal(objJSON, &data); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for _, version := range def.Spec.Versions {
+				for _, col := range version.Columns {
+					jp := jsonpath.New(col.Name)
+					if err := jp.Parse("{" + col.JSONPath + "}"); err != nil {
+						t.Fatalf("column %s: %v", col.Name, err)
+					}
+					var out bytes.Buffer
+					if err := jp.Execute(&out, data); err != nil {
+						t.Errorf("column %s (%s): %v", col.Name, col.JSONPath, err)
+					}
+					got[col.Name] = out.String()
+					if wide := slices.Contains(tc.wide, col.Name); wide != (col.Priority > 0) {
+						t.Errorf("column %s has priority %d; want it shown only with -o wide: %v", col.Name, col.Priority, wide)
+					}
+				}
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("columns %v, want %v", got, tc.want)
+			}
+		})
+	}
 }

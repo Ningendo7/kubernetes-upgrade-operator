@@ -11,10 +11,43 @@ spec:
     kind: NodeGroupUpgrade
     listKind: NodeGroupUpgradeList
     plural: nodegroupupgrades
+    shortNames:
+    - ngu
     singular: nodegroupupgrade
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.role
+      name: Role
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.targetVersion
+      name: Target
+      type: string
+    - jsonPath: .status.upgradedNodes
+      name: Upgraded
+      type: integer
+    - jsonPath: .status.totalNodes
+      name: Nodes
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    - jsonPath: .spec.provider
+      name: Provider
+      priority: 1
+      type: string
+    - jsonPath: .status.stage
+      name: Stage
+      priority: 1
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: |-

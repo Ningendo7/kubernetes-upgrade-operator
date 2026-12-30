@@ -11,10 +11,29 @@ spec:
     kind: KubernetesUpgrade
     listKind: KubernetesUpgradeList
     plural: kubernetesupgrades
+    shortNames:
+    - ku
     singular: kubernetesupgrade
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.startingVersion
+      name: From
+      type: string
+    - jsonPath: .spec.targetVersion
+      name: Target
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: KubernetesUpgrade is the Schema for the kubernetesupgrades API

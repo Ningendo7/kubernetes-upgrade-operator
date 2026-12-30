@@ -470,7 +470,12 @@ type ExcludedNodes struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:resource:scope=Cluster,shortName=ku
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="From",type=string,JSONPath=`.status.startingVersion`
+// +kubebuilder:printcolumn:name="Target",type=string,JSONPath=`.spec.targetVersion`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be no more than 63 characters: it is the value of a label on the upgrade's NodeGroupUpgrades"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName) : []) && (has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy) : []))",message="groupOverrides[].strategy cannot change once the upgrade has started: it would change how groups already part way through are upgraded"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.skip) && o.skip).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.skip) && o.skip).map(o, o.groupName) : []))",message="groupOverrides[].skip cannot change once the upgrade has started: delete the upgrade and create it again with the group skipped"

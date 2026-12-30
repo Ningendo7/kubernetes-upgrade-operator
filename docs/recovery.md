@@ -5,9 +5,12 @@ The operator never rolls an upgrade back and never resumes a failed one. A `Kube
 ## Find what failed
 
 ```sh
+kubectl get ku -o wide
 kubectl get kubernetesupgrade <name> -o yaml
-kubectl get nodegroupupgrades -l upgrade.ningendo7.github.io/kubernetesupgrade=<name>
+kubectl get ngu -o wide -l upgrade.ningendo7.github.io/kubernetesupgrade=<name>
 ```
+
+`ku` and `ngu` are the short names of `kubernetesupgrades` and `nodegroupupgrades`. A list shows each upgrade's phase and the versions it goes from and to, and each group's role, phase and how many of its nodes are upgraded; `-o wide` adds the message, and for a group its provider and stage.
 
 `status.message` says what failed. A failure before any node changed is also in a condition: `Preflight` names the node and kubeadm's `[ERROR ...]` line, `EtcdSnapshot` each node that could not save etcd. A failure after every node of a hop was upgraded is in `Postchecks`, with the check that did not pass. A failed `NodeGroupUpgrade` names the node in its `status.message`, and `status.nodeProgress[].error` holds each node's reason.
 
