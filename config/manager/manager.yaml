@@ -125,4 +125,8 @@ spec:
         volumeMounts: []
       volumes: []
       serviceAccountName: controller-manager
-      terminationGracePeriodSeconds: 10
+      # A stopped manager waits up to 30s for its reconciles, then up to the
+      # renew deadline (10s) to give up its leader lease, so a standby takes
+      # over at once instead of waiting the lease out. Raising
+      # --leader-elect-renew-deadline needs this raised as much.
+      terminationGracePeriodSeconds: 45

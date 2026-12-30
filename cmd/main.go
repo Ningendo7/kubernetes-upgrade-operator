@@ -119,7 +119,7 @@ func main() {
 	var leaderElectionHTTP1 bool
 	flag.DurationVar(&leaseDuration, "leader-elect-lease-duration", 15*time.Second,
 		"How long a standby waits after the leader's last renewal before taking over.")
-	flag.DurationVar(&renewDeadline, "leader-elect-renew-deadline", 10*time.Second,
+	flag.DurationVar(&renewDeadline, "leader-elect-renew-deadline", defaultRenewDeadline,
 		"How long the leader keeps retrying a renewal before it gives up leadership and exits. "+
 			"Must be shorter than the lease duration.")
 	flag.DurationVar(&retryPeriod, "leader-elect-retry-period", 2*time.Second,
@@ -242,6 +242,7 @@ func main() {
 		}
 	}
 
+	shutdownTimeout := gracefulShutdownTimeout
 	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                              scheme,
 		Cache:                               controller.CacheOptions(kubeadm.ExecutorNamespace),
@@ -262,6 +263,7 @@ func main() {
 		// once. This is safe only because main returns as soon as the manager
 		// stops: nothing may run after mgr.Start.
 		LeaderElectionReleaseOnCancel: true,
+		GracefulShutdownTimeout:       &shutdownTimeout,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -498,6 +500,16 @@ func setMemoryLimit(containerLimit, goMemLimit string) {
 	debug.SetMemoryLimit(soft)
 	setupLog.Info("Set Go memory limit", "bytes", soft, "containerLimit", limit)
 }
+
+// gracefulShutdownTimeout bounds how long a stopped manager waits for the
+// reconciles in progress before it gives up its leader lease. Giving it up
+// can take up to the renew deadline more. The pod's grace period covers
+// both: a manager killed before it lets the lease go leaves a standby
+// waiting out the lease duration instead of taking over at once.
+const gracefulShutdownTimeout = 30 * time.Second
+
+// defaultRenewDeadline is the default of --leader-elect-renew-deadline.
+const defaultRenewDeadline = 10 * time.Second
 
 // apiServerWait bounds the wait for an API server at startup. It stays
 // inside the liveness probe's budget (config/manager/manager.yaml: 15s

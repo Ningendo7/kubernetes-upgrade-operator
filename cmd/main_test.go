@@ -367,6 +367,35 @@ func TestManagerDisruptionBudget_KeepsAReplica(t *testing.T) {
 	}
 }
 
+// TestManagerShutdown_FitsTheGracePeriod: a stopped manager waits for its
+// reconciles and then gives up its leader lease. Its pod's grace period
+// covers both, with room to spare, so the manager is not killed while it
+// still holds the lease, which a standby would then have to wait out.
+func TestManagerShutdown_FitsTheGracePeriod(t *testing.T) {
+	raw, err := os.ReadFile("../config/manager/manager.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grace *int64
+	for doc := range strings.SplitSeq(string(raw), "\n---\n") {
+		var deployment appsv1.Deployment
+		if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+			t.Fatal(err)
+		}
+		if deployment.Kind == "Deployment" {
+			grace = deployment.Spec.Template.Spec.TerminationGracePeriodSeconds
+		}
+	}
+	if grace == nil {
+		t.Fatal("the manager's Deployment sets no terminationGracePeriodSeconds")
+	}
+	const spare = 5 * time.Second
+	if need := gracefulShutdownTimeout + defaultRenewDeadline + spare; time.Duration(*grace)*time.Second < need {
+		t.Errorf("terminationGracePeriodSeconds is %d, want at least %s: %s for the reconciles, "+
+			"%s to give up the lease and %s to spare", *grace, need, gracefulShutdownTimeout, defaultRenewDeadline, spare)
+	}
+}
+
 // TestCheckFlags: the manager refuses to start with no worker for the
 // groups, no requests to the API server, or a reconcile timeout that is
 // off or long enough to let the active upgrade's lease lapse.
