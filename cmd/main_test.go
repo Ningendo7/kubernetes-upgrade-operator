@@ -34,6 +34,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -483,19 +484,68 @@ func TestCheckFlags(t *testing.T) {
 func TestSetExecutorImage_AllowsLatestOnlyWhenAsked(t *testing.T) {
 	previous := kubeadm.ExecutorImage
 	t.Cleanup(func() { kubeadm.ExecutorImage = previous })
-	for _, allowLatest := range []string{"", "false", "1", "TRUE"} {
+	for _, allowLatest := range []string{"", "false", "0", "FALSE"} {
 		if err := setExecutorImage("executor:latest", allowLatest); err == nil {
 			t.Errorf("latest accepted with ALLOW_LATEST_EXECUTOR_IMAGE=%q", allowLatest)
 		}
 	}
-	if err := setExecutorImage("executor:latest", "true"); err != nil {
-		t.Errorf("latest refused with ALLOW_LATEST_EXECUTOR_IMAGE=true: %v", err)
+	for _, allowLatest := range []string{"true", "True", "1"} {
+		if err := setExecutorImage("executor:latest", allowLatest); err != nil {
+			t.Errorf("latest refused with ALLOW_LATEST_EXECUTOR_IMAGE=%q: %v", allowLatest, err)
+		}
+	}
+	if err := setExecutorImage("executor:v0.1.0", "yes"); err == nil ||
+		!strings.Contains(err.Error(), "ALLOW_LATEST_EXECUTOR_IMAGE") {
+		t.Errorf("ALLOW_LATEST_EXECUTOR_IMAGE=yes: err %v, want it refused by name", err)
 	}
 	if err := setExecutorImage("executor:v0.1.0", ""); err != nil {
 		t.Errorf("a version tag refused: %v", err)
 	}
 	if kubeadm.ExecutorImage != "executor:v0.1.0" {
 		t.Errorf("ExecutorImage = %q, want executor:v0.1.0", kubeadm.ExecutorImage)
+	}
+}
+
+// TestApplyExecutorSettings_RefusesWhatItCannotRead: a socket group ID or
+// an ALLOW_UNPINNED_CHECKSUMS the manager cannot read stops it at start,
+// naming the setting, as every other bad setting does, rather than
+// starting without it. True and false are taken as strconv.ParseBool
+// takes them.
+func TestApplyExecutorSettings_RefusesWhatItCannotRead(t *testing.T) {
+	gid, allow := kubeadm.ContainerdSocketGID, kubeadm.AllowUnpinnedChecksums
+	t.Cleanup(func() { kubeadm.ContainerdSocketGID, kubeadm.AllowUnpinnedChecksums = gid, allow })
+	for _, tc := range []struct {
+		gid, allow string
+		refused    string
+		wantGID    *int64
+		wantAllow  bool
+	}{
+		{gid: "", allow: "", wantGID: nil},
+		{gid: "1001", allow: "true", wantGID: ptr.To[int64](1001), wantAllow: true},
+		{gid: "0", allow: "1", wantGID: ptr.To[int64](0), wantAllow: true},
+		{gid: "", allow: "False", wantGID: nil},
+		{gid: "docker", refused: "CONTAINERD_SOCKET_GID"},
+		{gid: "-1", refused: "CONTAINERD_SOCKET_GID"},
+		{gid: "4294967296", refused: "CONTAINERD_SOCKET_GID"},
+		{allow: "yes", refused: "ALLOW_UNPINNED_CHECKSUMS"},
+	} {
+		kubeadm.ContainerdSocketGID, kubeadm.AllowUnpinnedChecksums = nil, false
+		err := applyExecutorSettings(tc.gid, tc.allow)
+		if tc.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.refused) {
+				t.Errorf("gid %q allow %q: err %v, want it refused naming %s", tc.gid, tc.allow, err, tc.refused)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("gid %q allow %q: %v", tc.gid, tc.allow, err)
+			continue
+		}
+		if !reflect.DeepEqual(kubeadm.ContainerdSocketGID, tc.wantGID) || kubeadm.AllowUnpinnedChecksums != tc.wantAllow {
+			t.Errorf("gid %q allow %q: socket GID %v, unpinned %v; want %v, %v", tc.gid, tc.allow,
+				ptr.Deref(kubeadm.ContainerdSocketGID, -1), kubeadm.AllowUnpinnedChecksums,
+				ptr.Deref(tc.wantGID, -1), tc.wantAllow)
+		}
 	}
 }
 

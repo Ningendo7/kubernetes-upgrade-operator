@@ -289,18 +289,10 @@ func main() {
 			apiServerWait, 2*time.Second)
 	}
 
-	if gidStr := os.Getenv("CONTAINERD_SOCKET_GID"); gidStr != "" {
-		gid, err := strconv.ParseInt(gidStr, 10, 64)
-		if err != nil {
-			setupLog.Error(err, "Ignoring invalid CONTAINERD_SOCKET_GID", "value", gidStr)
-		} else {
-			kubeadm.SetContainerdSocketGID(gid)
-		}
-	}
-	if os.Getenv("ALLOW_UNPINNED_CHECKSUMS") == "true" {
-		setupLog.Info("ALLOW_UNPINNED_CHECKSUMS=true: upgrades to versions missing from the pinned checksum table " +
-			"will fall back to a fetch-alongside checksum (an integrity check, not an authenticity one)")
-		kubeadm.SetAllowUnpinnedChecksums(true)
+	err = applyExecutorSettings(os.Getenv("CONTAINERD_SOCKET_GID"), os.Getenv("ALLOW_UNPINNED_CHECKSUMS"))
+	if err != nil {
+		setupLog.Error(err, "Invalid executor setting")
+		os.Exit(1)
 	}
 	for _, name := range kubeadm.ArtifactSourceSettings {
 		if value := os.Getenv(name); value != "" {
@@ -391,11 +383,52 @@ func setExecutorNamespace() {
 	}
 }
 
+// envBool reads the true-or-false setting name from value: empty is
+// false, and a value strconv.ParseBool does not take is refused rather
+// than read as false without a word.
+func envBool(name, value string) (bool, error) {
+	if value == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s=%q is neither true nor false", name, value)
+	}
+	return b, nil
+}
+
+// applyExecutorSettings applies CONTAINERD_SOCKET_GID, a group ID, and
+// ALLOW_UNPINNED_CHECKSUMS, refusing a value it cannot read as the other
+// settings are refused: an executor started without the setting meant
+// for it fails later, on a node, far from the setting that caused it.
+func applyExecutorSettings(socketGID, allowUnpinned string) error {
+	if socketGID != "" {
+		gid, err := strconv.ParseUint(socketGID, 10, 32)
+		if err != nil {
+			return fmt.Errorf("CONTAINERD_SOCKET_GID=%q is not a group ID", socketGID)
+		}
+		kubeadm.SetContainerdSocketGID(int64(gid))
+	}
+	allow, err := envBool("ALLOW_UNPINNED_CHECKSUMS", allowUnpinned)
+	if err != nil {
+		return err
+	}
+	if allow {
+		setupLog.Info("ALLOW_UNPINNED_CHECKSUMS=true: upgrades to versions missing from the pinned checksum table " +
+			"will fall back to a fetch-alongside checksum (an integrity check, not an authenticity one)")
+	}
+	kubeadm.SetAllowUnpinnedChecksums(allow)
+	return nil
+}
+
 // setExecutorImage applies EXECUTOR_IMAGE, which may select latest only
-// when allowLatest, from ALLOW_LATEST_EXECUTOR_IMAGE, is "true" (see
+// when allowLatest, from ALLOW_LATEST_EXECUTOR_IMAGE, is true (see
 // kubeadm.SetExecutorImage).
 func setExecutorImage(image, allowLatest string) error {
-	allow := allowLatest == "true"
+	allow, err := envBool("ALLOW_LATEST_EXECUTOR_IMAGE", allowLatest)
+	if err != nil {
+		return err
+	}
 	if err := kubeadm.SetExecutorImage(image, allow); err != nil {
 		return err
 	}
