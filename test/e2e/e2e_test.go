@@ -482,7 +482,7 @@ spec:
 			Eventually(func(g Gomega) {
 				g.Expect(upgradeField(g, testName, "{.status.phase}")).To(Equal("Failed"))
 				msg := upgradeField(g, testName, "{.status.message}")
-				g.Expect(msg).To(ContainSubstring(`node group "ng-1" is AWSEKSManagedNodeGroup`))
+				g.Expect(msg).To(ContainSubstring(`node group "eks-ng-1" is AWSEKSManagedNodeGroup`))
 				g.Expect(msg).To(ContainSubstring("cannot upgrade yet"))
 			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 			Expect(children(testName)).To(BeEmpty())
@@ -493,7 +493,7 @@ spec:
 			By("discovering the rest once that group is skipped")
 			skipName := testName + "-skip"
 			Expect(kubectlApply(upgradeManifest(skipName,
-				"  groupOverrides:\n    - {groupName: ng-1, skip: true}\n"))).To(Succeed())
+				"  groupOverrides:\n    - {groupName: eks-ng-1, skip: true}\n"))).To(Succeed())
 			DeferCleanup(func() {
 				_, _ = kubectl("delete", "kubernetesupgrade", skipName, "--ignore-not-found")
 			})
