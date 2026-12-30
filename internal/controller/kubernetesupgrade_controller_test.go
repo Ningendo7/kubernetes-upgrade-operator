@@ -208,7 +208,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 					Name: "discovery-worker-1",
 				},
 				{
-					// AWS providerID + EKS nodegroup label -> AWSEKSManagedNodeGroup, group "ng-1".
+					// AWS providerID + EKS nodegroup label -> AWSEKSManagedNodeGroup, group "eks-ng-1".
 					Name:   "discovery-eks-1",
 					Labels: map[string]string{upgrade.EKSNodeGroupLabel: "ng-1"},
 					Spec:   corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-0123456789abcdef0"},
@@ -280,8 +280,8 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			Expect(workers.Provider).To(Equal(upgradev1alpha1.ProviderKubeadm))
 			Expect(workers.Strategy).To(Equal(upgradev1alpha1.StrategyInPlace))
 
-			eks, ok := byName["ng-1"]
-			Expect(ok).To(BeTrue(), "expected an ng-1 group")
+			eks, ok := byName["eks-ng-1"]
+			Expect(ok).To(BeTrue(), "expected an eks-ng-1 group")
 			Expect(eks.Provider).To(Equal(upgradev1alpha1.ProviderAWSEKSManagedNodeGroup))
 			Expect(eks.Strategy).To(Equal(upgradev1alpha1.StrategyReplace))
 

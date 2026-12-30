@@ -19,6 +19,7 @@ package upgrade
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strings"
 
@@ -92,6 +93,10 @@ func DiscoverGroups(
 				ProviderRef: ref,
 			}
 			groups[name] = g
+		}
+		if g.Provider != provider {
+			// Only Kubeadm and Generic nodes share a name (see groupName).
+			g.Provider = upgradev1alpha1.ProviderKubeadm
 		}
 		g.Heuristic = g.Heuristic || heuristic
 		g.Nodes = append(g.Nodes, node.Name)
@@ -265,18 +270,48 @@ func isKnownProvider(p upgradev1alpha1.ProviderType) bool {
 	}
 }
 
+// groupNamePrefixes start the group names of every provider but Kubeadm
+// and Generic.
+var groupNamePrefixes = map[upgradev1alpha1.ProviderType]string{
+	upgradev1alpha1.ProviderAWSEKSManagedNodeGroup: "eks-",
+	upgradev1alpha1.ProviderLinodeLKE:              "lke-",
+	upgradev1alpha1.ProviderAWSAutoScalingGroup:    "asg-",
+}
+
+// groupName names the group node belongs to. Kubeadm and Generic nodes are
+// upgraded the same way, by the kubeadm executor, so they share the
+// built-in names. Every other provider's names start with its own prefix,
+// so neither a pool named like a built-in group nor a node of a provider
+// the operator cannot upgrade joins another provider's group, where it
+// would be upgraded, or refused, as that provider's. The name depends on
+// the node alone, so a group keeps it as nodes come and go.
 func groupName(role upgradev1alpha1.NodeGroupRole, provider upgradev1alpha1.ProviderType, node *corev1.Node) string {
-	if role == upgradev1alpha1.RoleControlPlane {
-		return ControlPlaneGroupName
+	name := defaultWorkerGroupName
+	switch {
+	case role == upgradev1alpha1.RoleControlPlane:
+		name = ControlPlaneGroupName
+	case provider == upgradev1alpha1.ProviderAWSEKSManagedNodeGroup:
+		name = sanitizeGroupName(node.Labels[EKSNodeGroupLabel])
+	case provider == upgradev1alpha1.ProviderLinodeLKE:
+		name = sanitizeGroupName(node.Labels[LinodeLKEPoolLabel])
 	}
-	switch provider {
-	case upgradev1alpha1.ProviderAWSEKSManagedNodeGroup:
-		return sanitizeGroupName(node.Labels[EKSNodeGroupLabel])
-	case upgradev1alpha1.ProviderLinodeLKE:
-		return sanitizeGroupName(node.Labels[LinodeLKEPoolLabel])
-	default:
-		return defaultWorkerGroupName
+	return fitLabelValue(groupNamePrefixes[provider] + name)
+}
+
+// fitLabelValue keeps a group name within the 63 characters of a label
+// value, as its children carry it in one. A longer name keeps its first
+// 54 characters and ends in a hash of the whole, so two names that share
+// those characters stay apart. A pool name comes from a node label, so it
+// is a valid label value, and so is a prefix and it.
+func fitLabelValue(name string) string {
+	const limit = 63
+	if len(name) <= limit {
+		return name
 	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	suffix := fmt.Sprintf("-%08x", h.Sum32())
+	return name[:limit-len(suffix)] + suffix
 }
 
 func sanitizeGroupName(s string) string {

@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -28,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -80,7 +83,7 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 				"aws:///us-east-1a/i-0123456789abcdef0"),
 			wantRole:      upgradev1alpha1.RoleWorker,
 			wantProvider:  upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-			wantGroup:     "ng-1",
+			wantGroup:     "eks-ng-1",
 			wantHeuristic: false,
 			checkRef: func(t *testing.T, ref *upgradev1alpha1.ProviderRef) {
 				if ref == nil || ref.AWSEKS == nil {
@@ -97,7 +100,7 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 			node:          node("asg-1", nil, nil, "aws:///us-west-2b/i-0fedcba9876543210"),
 			wantRole:      upgradev1alpha1.RoleWorker,
 			wantProvider:  upgradev1alpha1.ProviderAWSAutoScalingGroup,
-			wantGroup:     "workers",
+			wantGroup:     "asg-workers",
 			wantHeuristic: true,
 			checkRef: func(t *testing.T, ref *upgradev1alpha1.ProviderRef) {
 				if ref == nil || ref.AWSASG == nil || ref.AWSASG.Region != "us-west-2" {
@@ -113,7 +116,7 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 				"linode://98765"),
 			wantRole:      upgradev1alpha1.RoleWorker,
 			wantProvider:  upgradev1alpha1.ProviderLinodeLKE,
-			wantGroup:     "pool-1",
+			wantGroup:     "lke-pool-1",
 			wantHeuristic: false,
 			checkRef: func(t *testing.T, ref *upgradev1alpha1.ProviderRef) {
 				if ref == nil || ref.LinodeLKE == nil || ref.LinodeLKE.PoolID != "pool-1" ||
@@ -148,7 +151,7 @@ func TestDiscoverGroups_Classification(t *testing.T) {
 			kubeadmCluster: true,
 			wantRole:       upgradev1alpha1.RoleWorker,
 			wantProvider:   upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-			wantGroup:      "ng-2",
+			wantGroup:      "eks-ng-2",
 			wantHeuristic:  false,
 		},
 		{
@@ -230,12 +233,130 @@ func TestDiscoverGroups_GroupsMultipleNodesTogether(t *testing.T) {
 		t.Errorf("control-plane nodes = %v, want [cp-1 cp-2]", cp.Nodes)
 	}
 
-	ng1, ok := byName["ng-1"]
+	ng1, ok := byName["eks-ng-1"]
 	if !ok {
-		t.Fatalf("expected an ng-1 group, got %+v", byName)
+		t.Fatalf("expected an eks-ng-1 group, got %+v", byName)
 	}
 	if !reflect.DeepEqual(ng1.Nodes, []string{"eks-a", "eks-b"}) {
-		t.Errorf("ng-1 nodes = %v, want [eks-a eks-b] (sorted)", ng1.Nodes)
+		t.Errorf("eks-ng-1 nodes = %v, want [eks-a eks-b] (sorted)", ng1.Nodes)
+	}
+}
+
+// TestDiscoverGroups_KeepsProvidersApart: a group holds nodes of one
+// provider, or Kubeadm and Generic nodes, which are upgraded the same way.
+// A pool named like a built-in group and a worker of a provider the
+// operator cannot upgrade each get a group of their own, whatever order
+// the nodes come in; a mixed Kubeadm and Generic group is Kubeadm.
+func TestDiscoverGroups_KeepsProvidersApart(t *testing.T) {
+	cp := map[string]string{k8sutil.ControlPlaneLabelKey: ""}
+	type group struct {
+		provider upgradev1alpha1.ProviderType
+		nodes    []string
+	}
+	cases := []struct {
+		name           string
+		kubeadmCluster bool
+		nodes          []corev1.Node
+		want           map[string]group
+	}{
+		{
+			name: "EKS node groups named like the built-in groups",
+			nodes: []corev1.Node{
+				node("cp-1", cp, nil, ""),
+				node("w-1", nil, nil, ""),
+				node("eks-w", map[string]string{EKSNodeGroupLabel: "workers"}, nil, "aws:///us-east-1a/i-1"),
+				node("eks-cp", map[string]string{EKSNodeGroupLabel: "control-plane"}, nil, "aws:///us-east-1a/i-2"),
+			},
+			want: map[string]group{
+				"control-plane":     {upgradev1alpha1.ProviderKubeadm, []string{"cp-1"}},
+				"workers":           {upgradev1alpha1.ProviderKubeadm, []string{"w-1"}},
+				"eks-workers":       {upgradev1alpha1.ProviderAWSEKSManagedNodeGroup, []string{"eks-w"}},
+				"eks-control-plane": {upgradev1alpha1.ProviderAWSEKSManagedNodeGroup, []string{"eks-cp"}},
+			},
+		},
+		{
+			name: "kubeadm and Auto Scaling Group nodes",
+			nodes: []corev1.Node{
+				node("asg-cp", cp, nil, "aws:///us-east-1a/i-1"),
+				node("asg-w", nil, nil, "aws:///us-east-1a/i-2"),
+				node("cp-1", cp, nil, ""),
+				node("w-1", nil, nil, ""),
+			},
+			want: map[string]group{
+				"control-plane":     {upgradev1alpha1.ProviderKubeadm, []string{"cp-1"}},
+				"workers":           {upgradev1alpha1.ProviderKubeadm, []string{"w-1"}},
+				"asg-control-plane": {upgradev1alpha1.ProviderAWSAutoScalingGroup, []string{"asg-cp"}},
+				"asg-workers":       {upgradev1alpha1.ProviderAWSAutoScalingGroup, []string{"asg-w"}},
+			},
+		},
+		{
+			name:           "kubeadm and Generic nodes",
+			kubeadmCluster: true,
+			nodes: []corev1.Node{
+				node("cp-1", cp, nil, "aws:///us-east-1a/i-1"),
+				node("cp-2", cp, nil, ""),
+				node("w-1", nil, nil, "custom://w-1"),
+				node("w-2", nil, nil, ""),
+				node("w-3", nil, nil, "custom://w-3"),
+			},
+			want: map[string]group{
+				"control-plane": {upgradev1alpha1.ProviderKubeadm, []string{"cp-1", "cp-2"}},
+				"workers":       {upgradev1alpha1.ProviderKubeadm, []string{"w-1", "w-2", "w-3"}},
+			},
+		},
+	}
+	for _, tc := range cases {
+		for _, order := range []string{"listed", "reversed"} {
+			t.Run(tc.name+", "+order, func(t *testing.T) {
+				nodes := slices.Clone(tc.nodes)
+				if order == "reversed" {
+					slices.Reverse(nodes)
+				}
+				groups, err := DiscoverGroups(nodes, nil, tc.kubeadmCluster)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := map[string]group{}
+				for _, g := range groups {
+					got[g.Name] = group{g.Provider, g.Nodes}
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("groups %v, want %v", got, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestDiscoverGroups_NamesFitALabelValue: a group's children carry its
+// name in a label, so a name longer than a label value allows, as an EKS
+// node group's of 63 characters is with its prefix, is shortened to one
+// that is still a valid label value and still tells two such groups apart.
+func TestDiscoverGroups_NamesFitALabelValue(t *testing.T) {
+	long := strings.Repeat("a", 60)
+	nodes := []corev1.Node{
+		node("eks-1", map[string]string{EKSNodeGroupLabel: long + "-x1"}, nil, "aws:///us-east-1a/i-1"),
+		node("eks-2", map[string]string{EKSNodeGroupLabel: long + "-y1"}, nil, "aws:///us-east-1a/i-2"),
+		node("eks-3", map[string]string{EKSNodeGroupLabel: "short"}, nil, "aws:///us-east-1a/i-3"),
+	}
+	groups, err := DiscoverGroups(nodes, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 3 {
+		t.Fatalf("got %d groups, want 3: %+v", len(groups), groups)
+	}
+	for _, g := range groups {
+		if errs := validation.IsValidLabelValue(g.Name); len(errs) > 0 {
+			t.Errorf("group %q (nodes %v) is not a valid label value: %v", g.Name, g.Nodes, errs)
+		}
+		if g.Nodes[0] == "eks-3" && g.Name != "eks-short" {
+			t.Errorf("group %q, want a name that fits kept as eks-short", g.Name)
+		}
+	}
+	again, _ := DiscoverGroups(nodes, nil, false)
+	if !reflect.DeepEqual(groups, again) {
+		t.Errorf("names differ between passes: %v then %v", groups, again)
 	}
 }
 
