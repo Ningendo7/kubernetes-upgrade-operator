@@ -27,10 +27,14 @@ See **[docs/architecture.md](docs/architecture.md)** for the full state machines
 Install a release of the operator with its Helm chart:
 
 ```sh
+kubectl create namespace kubernetes-upgrade-operator-system
+kubectl label namespace kubernetes-upgrade-operator-system pod-security.kubernetes.io/enforce=restricted
 helm install kubernetes-upgrade-operator oci://ghcr.io/ningendo7/charts/kubernetes-upgrade-operator \
   --version <version> \
-  --namespace kubernetes-upgrade-operator-system --create-namespace
+  --namespace kubernetes-upgrade-operator-system
 ```
+
+The label holds every pod in the release namespace to the `restricted` Pod Security Standard, which the manager and the chart's uninstall check meet. `helm install --create-namespace` would create the namespace without it; for an existing install, add it with the same `kubectl label`.
 
 The chart installs the two CRDs, the manager and its RBAC. It also creates the `kubernetes-upgrade-operator-executor` namespace, where the operator runs the Jobs that check and upgrade nodes. That namespace runs at the `privileged` Pod Security Standard, and the operator may create Jobs only there. Two admission policies hold that namespace to the operator's own Jobs, and refuse `kubectl exec` and `kubectl debug` on their pods (see [SECURITY.md](SECURITY.md)). The chart also adds two Roles in `kube-system`: one lets the operator read the `kubeadm-config` ConfigMap, the other lets it hold its two Leases, and neither grants anything else there. The Leases are in `kube-system` rather than the release namespace so that a second install on the cluster waits as a standby instead of acting alongside the first. Upgrading the operator to another release can be done mid-upgrade; see [docs/operating.md](docs/operating.md#upgrading-the-operator). Uninstalling keeps the CRDs. It is refused while any upgrade exists or an executor Job is running; see [docs/operating.md](docs/operating.md#uninstalling) for the order to remove it in.
 

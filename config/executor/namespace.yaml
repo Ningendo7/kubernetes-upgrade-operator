@@ -7,7 +7,7 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
     app.kubernetes.io/component: executor
     # This namespace intentionally runs at the "privileged" Pod Security
-    # Standard, unlike every other namespace this operator touches (the
-    # manager's own namespace runs "restricted"). Only the short-lived,
-    # node-pinned executor Jobs (pkg/provider/kubeadm) run here.
+    # Standard, unlike the manager's own namespace, which enforces
+    # "restricted". Only the short-lived, node-pinned executor Jobs
+    # (pkg/provider/kubeadm) run here.
     pod-security.kubernetes.io/enforce: privileged

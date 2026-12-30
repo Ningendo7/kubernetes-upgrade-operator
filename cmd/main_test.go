@@ -53,6 +53,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -364,6 +365,55 @@ func TestManagerDisruptionBudget_KeepsAReplica(t *testing.T) {
 	}
 	if got := deployment.Spec.Template.Spec.PriorityClassName; got != "system-cluster-critical" {
 		t.Errorf("the manager runs at priority class %q, want system-cluster-critical", got)
+	}
+}
+
+// TestManagerNamespace_RunsRestricted: the manager's namespace holds every
+// pod in it to the restricted Pod Security Standard, and the manager's
+// pod meets it, so admission lets it run there.
+func TestManagerNamespace_RunsRestricted(t *testing.T) {
+	raw, err := os.ReadFile("../config/manager/manager.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ns *corev1.Namespace
+	var pod *corev1.PodSpec
+	for doc := range strings.SplitSeq(string(raw), "\n---\n") {
+		var meta metav1.TypeMeta
+		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			t.Fatal(err)
+		}
+		switch meta.Kind {
+		case "Namespace":
+			ns = &corev1.Namespace{}
+			if err := yaml.Unmarshal([]byte(doc), ns); err != nil {
+				t.Fatal(err)
+			}
+		case "Deployment":
+			var deployment appsv1.Deployment
+			if err := yaml.Unmarshal([]byte(doc), &deployment); err != nil {
+				t.Fatal(err)
+			}
+			pod = &deployment.Spec.Template.Spec
+		}
+	}
+	if ns == nil || pod == nil {
+		t.Fatal("manager.yaml has no Namespace or no Deployment")
+	}
+	if got := ns.Labels["pod-security.kubernetes.io/enforce"]; got != "restricted" {
+		t.Errorf("the manager's namespace enforces Pod Security %q, want restricted", got)
+	}
+	if sc := pod.SecurityContext; sc == nil || !ptr.Deref(sc.RunAsNonRoot, false) ||
+		sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("the manager's pod security context %+v does not run as non-root with the runtime's seccomp profile",
+			pod.SecurityContext)
+	}
+	for _, c := range pod.Containers {
+		sc := c.SecurityContext
+		if sc == nil || ptr.Deref(sc.AllowPrivilegeEscalation, true) || sc.Capabilities == nil ||
+			!slices.Equal(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) || len(sc.Capabilities.Add) > 0 {
+			t.Errorf("container %s security context %+v allows what restricted refuses", c.Name, sc)
+		}
 	}
 }
 

@@ -132,10 +132,11 @@ jobs:
       # images.
       - name: Install the published chart
         run: |
+          kubectl create namespace "$NAMESPACE"
+          kubectl label namespace "$NAMESPACE" pod-security.kubernetes.io/enforce=restricted
           helm install kubernetes-upgrade-operator "$CHART" \
             --version "${VERSION#v}" \
             --namespace "$NAMESPACE" \
-            --create-namespace \
             --wait --timeout 5m
 
       - name: Check the manager runs the published images

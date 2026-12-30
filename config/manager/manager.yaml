@@ -5,6 +5,10 @@ metadata:
     control-plane: controller-manager
     app.kubernetes.io/name: kubernetes-upgrade-operator
     app.kubernetes.io/managed-by: kustomize
+    # The manager's pods meet the restricted Pod Security Standard, so
+    # admission holds every pod here to it: only the executor's namespace
+    # runs privileged.
+    pod-security.kubernetes.io/enforce: restricted
   name: system
 ---
 apiVersion: apps/v1
