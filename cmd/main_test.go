@@ -52,6 +52,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -333,11 +334,11 @@ func TestManagerDisruptionBudget_KeepsAReplica(t *testing.T) {
 			t.Fatal(err)
 		}
 		for doc := range strings.SplitSeq(string(raw), "\n---\n") {
-			var meta metav1.TypeMeta
-			if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			var typeMeta metav1.TypeMeta
+			if err := yaml.Unmarshal([]byte(doc), &typeMeta); err != nil {
 				t.Fatal(err)
 			}
-			if meta.Kind == kind {
+			if typeMeta.Kind == kind {
 				if err := yaml.Unmarshal([]byte(doc), into); err != nil {
 					t.Fatal(err)
 				}
@@ -380,11 +381,11 @@ func TestManagerNamespace_RunsRestricted(t *testing.T) {
 	var ns *corev1.Namespace
 	var pod *corev1.PodSpec
 	for doc := range strings.SplitSeq(string(raw), "\n---\n") {
-		var meta metav1.TypeMeta
-		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+		var typeMeta metav1.TypeMeta
+		if err := yaml.Unmarshal([]byte(doc), &typeMeta); err != nil {
 			t.Fatal(err)
 		}
-		switch meta.Kind {
+		switch typeMeta.Kind {
 		case "Namespace":
 			ns = &corev1.Namespace{}
 			if err := yaml.Unmarshal([]byte(doc), ns); err != nil {
@@ -594,7 +595,7 @@ func TestUninstallCheck(t *testing.T) {
 		"Job kuo-executor/kuo-upgrade-w1, still running",
 		// Pods may still run until Complete or Failed is set.
 		"Job kuo-executor/kuo-preflight-w2, still running",
-		"helm uninstall --no-hooks",
+		"helm uninstall --no-hooks, or force=true to make undeploy",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("report %q does not say %q", out, want)
@@ -628,6 +629,42 @@ func TestUninstallCheck(t *testing.T) {
 	}).Build()
 	if code, out := check(broken); code != 1 || !strings.Contains(out, "Could not check") {
 		t.Errorf("unreadable Jobs: exit %d, %q; want 1", code, out)
+	}
+
+	// A cluster with the manager but not the CRDs, as before `make install`
+	// or after `make uninstall`: there is no upgrade to strand, but an
+	// executor Job still running on a node is.
+	withoutCRDs := func(objs ...ctrlclient.Object) ctrlclient.Client {
+		return build(objs...).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList,
+				opts ...ctrlclient.ListOption) error {
+				switch list.(type) {
+				case *upgradev1alpha1.KubernetesUpgradeList, *upgradev1alpha1.NodeGroupUpgradeList:
+					return &meta.NoKindMatchError{GroupKind: upgradev1alpha1.GroupVersion.WithKind("x").GroupKind()}
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+	}
+	if code, out := check(withoutCRDs(job(executorNS, "done", batchv1.JobComplete))); code != 0 ||
+		!strings.Contains(out, "can be removed") {
+		t.Errorf("no CRDs: exit %d, %q; want 0", code, out)
+	}
+	if code, out := check(withoutCRDs(job(executorNS, "kuo-upgrade-w1", ""))); code != 1 ||
+		!strings.Contains(out, "Job kuo-executor/kuo-upgrade-w1, still running") {
+		t.Errorf("no CRDs, Job running: exit %d, %q; want 1 naming the Job", code, out)
+	}
+	unreadableUpgrades := build().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c ctrlclient.WithWatch, list ctrlclient.ObjectList,
+			opts ...ctrlclient.ListOption) error {
+			if _, ok := list.(*upgradev1alpha1.NodeGroupUpgradeList); ok {
+				return errors.New("forbidden")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	if code, out := check(unreadableUpgrades); code != 1 || !strings.Contains(out, "Could not check") {
+		t.Errorf("unreadable NodeGroupUpgrades: exit %d, %q; want 1", code, out)
 	}
 }
 

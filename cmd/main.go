@@ -482,7 +482,7 @@ func uninstallCheck(ctx context.Context, c ctrlclient.Reader, executorNamespace 
 	}
 	_, _ = fmt.Fprintln(out, "Pause the upgrades, wait for their executor Jobs to finish, delete every KubernetesUpgrade "+
 		"and wait until it is gone, then uninstall again (see \"Uninstalling\" in docs/operating.md). "+
-		"helm uninstall --no-hooks skips this check.")
+		"helm uninstall --no-hooks, or force=true to make undeploy and make uninstall, skips this check.")
 	return 1
 }
 

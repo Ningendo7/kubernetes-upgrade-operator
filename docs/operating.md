@@ -177,7 +177,7 @@ Before it deletes anything, `helm uninstall` runs a check, a `pre-delete` hook, 
 
 The CRDs stay, so that uninstalling does not delete anything recorded in them. Delete them by hand once no upgrade is left: `kubectl delete crd kubernetesupgrades.upgrade.ningendo7.github.io nodegroupupgrades.upgrade.ningendo7.github.io`.
 
-Installed without Helm, nothing checks: follow the same order, then delete what was applied.
+Installed without Helm, follow the same order, then delete what was applied. From a checkout, `make undeploy` and `make uninstall` run the same check against the current kubeconfig, `go run ./cmd --check-uninstall`, and delete nothing while it fails; `force=true` skips it. A cluster without the CRDs has no upgrade to leave behind, so there the check looks only for executor Jobs.
 
 ## kubeadm patches
 

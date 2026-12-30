@@ -12,7 +12,7 @@ The project follows the standard kubebuilder v4 layout; [AGENTS.md](../AGENTS.md
 
 ## The Helm chart
 
-The chart in `charts/chart` is generated from `config/` by `make helm-generate`, which also reapplies what the chart adds on top of the kubebuilder plugin's output. CI fails when the committed chart differs from a fresh one, so change `config/` (or the files under `hack/helm/`) and regenerate rather than editing the chart. The alert rules and the Grafana dashboard reach the chart the same way: `make helm-generate` copies `config/prometheus/alerts.yaml` and `config/grafana/dashboard.json` into `charts/chart/files/`, which the chart's own templates read. `make test-alerts` unit-tests the rules as the chart renders them.
+The chart in `charts/chart` is generated from `config/` by `make helm-generate`, which also reapplies what the chart adds on top of the kubebuilder plugin's output. CI fails when the committed chart differs from a fresh one, so change `config/` (or the files under `hack/helm/`) and regenerate rather than editing the chart. `make helm-generate` edits the plugin's output with GNU sed, which it takes from `gsed` when that is on PATH, as `brew install gnu-sed` puts it on macOS; set `GNU_SED` for another path. The alert rules and the Grafana dashboard reach the chart the same way: `make helm-generate` copies `config/prometheus/alerts.yaml` and `config/grafana/dashboard.json` into `charts/chart/files/`, which the chart's own templates read. `make test-alerts` unit-tests the rules as the chart renders them.
 
 ## Releasing
 

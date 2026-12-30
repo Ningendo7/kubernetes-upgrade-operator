@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	batchv1 "k8s.io/api/batch/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
@@ -35,8 +36,10 @@ import (
 //     it, partway through kubeadm or a package install on its node.
 func UninstallBlockers(ctx context.Context, c client.Reader, executorNamespace string) ([]string, error) {
 	var blockers []string
+	// Without its CRD the cluster holds no object of a kind, so there is
+	// nothing of it to strand, as when only the manager was installed.
 	var upgrades upgradev1alpha1.KubernetesUpgradeList
-	if err := c.List(ctx, &upgrades); err != nil {
+	if err := c.List(ctx, &upgrades); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("listing KubernetesUpgrades: %w", err)
 	}
 	for _, ku := range upgrades.Items {
@@ -44,7 +47,7 @@ func UninstallBlockers(ctx context.Context, c client.Reader, executorNamespace s
 			string(ku.Status.Phase), ku.DeletionTimestamp != nil)))
 	}
 	var groups upgradev1alpha1.NodeGroupUpgradeList
-	if err := c.List(ctx, &groups); err != nil {
+	if err := c.List(ctx, &groups); err != nil && !meta.IsNoMatchError(err) {
 		return nil, fmt.Errorf("listing NodeGroupUpgrades: %w", err)
 	}
 	for _, ng := range groups.Items {

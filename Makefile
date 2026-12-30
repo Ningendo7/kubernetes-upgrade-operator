@@ -305,8 +305,15 @@ install: manifests kustomize ## Install CRDs into the K8s cluster specified in ~
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" apply -f -; else echo "No CRDs to install; skipping."; fi
 
+# Deleting the CRDs deletes every upgrade's record with them, and removing
+# the manager or the executor namespace strands what it was finishing, so
+# both wait for the check the Helm chart's pre-delete hook runs.
+.PHONY: check-uninstall
+check-uninstall: ## Refuse while removing the operator would strand an upgrade or a running executor Job; force=true skips it.
+	@[ "$(force)" = true ] || go run ./cmd --check-uninstall
+
 .PHONY: uninstall
-uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
+uninstall: manifests kustomize check-uninstall ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	@out="$$( "$(KUSTOMIZE)" build config/crd 2>/dev/null || true )"; \
 	if [ -n "$$out" ]; then echo "$$out" | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -; else echo "No CRDs to delete; skipping."; fi
 
@@ -317,7 +324,7 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 	"$(KUSTOMIZE)" build config/default | $(SET_EXECUTOR_IMAGE) | "$(KUBECTL)" apply -f -
 
 .PHONY: undeploy
-undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
+undeploy: kustomize check-uninstall ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	"$(KUSTOMIZE)" build config/executor | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -
 	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -
 
@@ -422,6 +429,9 @@ endef
 
 ##@ Helm Deployment
 
+## GNU sed, which helm-generate's in-place edits need: gsed where it is
+## installed under that name, as by Homebrew on macOS, else sed.
+GNU_SED ?= $(shell command -v gsed 2>/dev/null || echo sed)
 ## Helm binary to use for deploying the chart, built at HELM_VERSION
 HELM ?= $(LOCALBIN)/helm
 HELM_VERSION ?= v4.3.3
@@ -436,6 +446,8 @@ HELM_EXTRA_ARGS ?=
 
 .PHONY: helm-generate
 helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in charts/ from config/, then reapply what the chart adds. Manifests Drift CI fails when the committed chart differs from this.
+	@$(GNU_SED) --version 2>/dev/null | grep -q 'GNU sed' || { \
+		echo "helm-generate needs GNU sed: install it (on macOS, brew install gnu-sed) or set GNU_SED" >&2; exit 1; }
 	@# The plugin runs make build-installer, which pins IMG into
 	@# config/manager/kustomization.yaml. That file is put back as it was.
 	@cp config/manager/kustomization.yaml "$(LOCALBIN)/kustomization.yaml.keep"
@@ -445,45 +457,45 @@ helm-generate: manifests generate kubebuilder ## Regenerate the Helm chart in ch
 	@# directory. helm-chart-test.yml is the one this chart is tested by.
 	rm -f .github/workflows/test-chart.yml
 	@# manager.replicas: the plugin writes 1 whatever the Deployment sets.
-	sed -i "s|^  replicas: [0-9]*$$|  replicas: $$(awk '/^  replicas:/ {print $$2; exit}' config/manager/manager.yaml)|" charts/chart/values.yaml
+	$(GNU_SED) -i "s|^  replicas: [0-9]*$$|  replicas: $$(awk '/^  replicas:/ {print $$2; exit}' config/manager/manager.yaml)|" charts/chart/values.yaml
 	@# manager.image: the plugin's "controller" cannot be pulled. A release
 	@# packages the chart at its own version and tags the images
 	@# v<version>; the chart in the repository is 0.0.0-dev and takes latest.
-	sed -i 's|^    repository: controller$$|    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator|' charts/chart/values.yaml
-	sed -i 's@## Image tag (defaults to Chart.appVersion if not set)@## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)@' charts/chart/values.yaml
-	sed -i 's@^        image: "{{ .Values.manager.image.repository }}.*$$@        image: {{ include "kubernetes-upgrade-operator.managerImage" . | quote }}@' charts/chart/templates/manager/manager.yaml
+	$(GNU_SED) -i 's|^    repository: controller$$|    repository: ghcr.io/ningendo7/kubernetes-upgrade-operator|' charts/chart/values.yaml
+	$(GNU_SED) -i 's@## Image tag (defaults to Chart.appVersion if not set)@## Image tag (defaults to v<Chart.appVersion>; latest for the chart in the repository, 0.0.0-dev)@' charts/chart/values.yaml
+	$(GNU_SED) -i 's@^        image: "{{ .Values.manager.image.repository }}.*$$@        image: {{ include "kubernetes-upgrade-operator.managerImage" . | quote }}@' charts/chart/templates/manager/manager.yaml
 	@# manager.image.digest: a release sets it to the image it built (see
 	@# templates/_images.tpl).
-	sed -i '/^    # tag: ""$$/r hack/helm/values-manager-digest.yaml' charts/chart/values.yaml
+	$(GNU_SED) -i '/^    # tag: ""$$/r hack/helm/values-manager-digest.yaml' charts/chart/values.yaml
 	@# EXECUTOR_IMAGE: from executor.image, at the manager's tag unless one
 	@# is set, so a release never pairs its manager with another release's
 	@# executor. It is always set, so env is never empty.
-	sed -i '/^    - name: EXECUTOR_IMAGE$$/,+1d' charts/chart/values.yaml
-	sed -i '/^        env:$$/r hack/helm/manager-executor-env.yaml' charts/chart/templates/manager/manager.yaml
-	sed -i '/^          \[\]$$/d' charts/chart/templates/manager/manager.yaml
+	$(GNU_SED) -i '/^    - name: EXECUTOR_IMAGE$$/,+1d' charts/chart/values.yaml
+	$(GNU_SED) -i '/^        env:$$/r hack/helm/manager-executor-env.yaml' charts/chart/templates/manager/manager.yaml
+	$(GNU_SED) -i '/^          \[\]$$/d' charts/chart/templates/manager/manager.yaml
 	cat hack/helm/values-executor.yaml >> charts/chart/values.yaml
 	@# rbac.namespaced: a Role in the release namespace cannot work, as the
 	@# operator watches nodes and two cluster-scoped kinds. The value is
 	@# dropped; templates/validate.yaml fails a release that sets it.
-	sed -i '/^  ## RBAC resource scope$$/,/^$$/d' charts/chart/values.yaml
+	$(GNU_SED) -i '/^  ## RBAC resource scope$$/,/^$$/d' charts/chart/values.yaml
 	@# Alerts and dashboard: the plugin knows the ServiceMonitor but not
 	@# these. Their templates read copies of the files in config/, so the
 	@# chart and the kustomize install ship the same ones.
 	mkdir -p charts/chart/files
 	cp config/prometheus/alerts.yaml config/grafana/dashboard.json charts/chart/files/
-	sed -i -e '/^prometheus:$$/,/^$$/{' -e '/^  enabled: false$$/r hack/helm/values-prometheus.yaml' -e '}' charts/chart/values.yaml
+	$(GNU_SED) -i -e '/^prometheus:$$/,/^$$/{' -e '/^  enabled: false$$/r hack/helm/values-prometheus.yaml' -e '}' charts/chart/values.yaml
 	cat hack/helm/values-grafana.yaml >> charts/chart/values.yaml
-	sed -i '/^    control-plane: controller-manager$$/r hack/helm/monitor-labels.yaml' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
+	$(GNU_SED) -i '/^    control-plane: controller-manager$$/r hack/helm/monitor-labels.yaml' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
 	@# certManager.enabled: the plugin only wires cert-manager when
 	@# config/default enables it, which would make it a requirement of the
 	@# kustomize install. The chart adds the Issuer and Certificate
 	@# (templates/cert-manager) and mounts the certificate here. The
 	@# ServiceMonitor needs only the CA, not the server's key.
-	sed -i -e '/^## Required for webhook certificates and metrics endpoint certificates.$$/r hack/helm/values-cert-manager.yaml' -e '//d' charts/chart/values.yaml
-	sed -i '/^        - --health-probe-bind-address=:8081$$/r hack/helm/manager-metrics-cert-arg.yaml' charts/chart/templates/manager/manager.yaml
-	sed -i '/^        volumeMounts:$$/r hack/helm/manager-metrics-cert-mount.yaml' charts/chart/templates/manager/manager.yaml
-	sed -i -e '/^        \[\]$$/d' -e '/^      volumes:$$/r hack/helm/manager-metrics-cert-volume.yaml' charts/chart/templates/manager/manager.yaml
-	sed -i '/^      cert:$$/,/^        key: tls.key$$/d' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
+	$(GNU_SED) -i -e '/^## Required for webhook certificates and metrics endpoint certificates.$$/r hack/helm/values-cert-manager.yaml' -e '//d' charts/chart/values.yaml
+	$(GNU_SED) -i '/^        - --health-probe-bind-address=:8081$$/r hack/helm/manager-metrics-cert-arg.yaml' charts/chart/templates/manager/manager.yaml
+	$(GNU_SED) -i '/^        volumeMounts:$$/r hack/helm/manager-metrics-cert-mount.yaml' charts/chart/templates/manager/manager.yaml
+	$(GNU_SED) -i -e '/^        \[\]$$/d' -e '/^      volumes:$$/r hack/helm/manager-metrics-cert-volume.yaml' charts/chart/templates/manager/manager.yaml
+	$(GNU_SED) -i '/^      cert:$$/,/^        key: tls.key$$/d' charts/chart/templates/prometheus/controller-manager-metrics-monitor.yaml
 
 # Built with go install like the other tools, so the Go checksum database
 # verifies the source of the pinned version.
