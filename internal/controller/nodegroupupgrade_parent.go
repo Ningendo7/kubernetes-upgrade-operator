@@ -247,9 +247,13 @@ func (r *NodeGroupUpgradeReconciler) whyHalt(ctx context.Context, ng *upgradev1a
 	if err != nil && !apierrors.IsNotFound(err) {
 		return "", "", fmt.Errorf("reading the upgrade lease: %w", err)
 	}
-	if holder := ptr.Deref(lease.Spec.HolderIdentity, ""); holder != parent.Name {
-		if holder == "" {
-			holder = "no KubernetesUpgrade"
+	if id := ptr.Deref(lease.Spec.HolderIdentity, ""); id != leaseHolderID(parent) {
+		holder := "no KubernetesUpgrade"
+		switch name := leaseHolderName(id); {
+		case name == parent.Name:
+			holder = "an earlier KubernetesUpgrade named " + name
+		case name != "":
+			holder = name
 		}
 		return "LeaseNotHeld", fmt.Sprintf("KubernetesUpgrade %s does not hold the upgrade lease (%s does), "+
 			"and only the upgrade holding it may change nodes", parent.Name, holder), nil

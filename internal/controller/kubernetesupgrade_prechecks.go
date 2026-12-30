@@ -471,8 +471,23 @@ func nextPhaseAfterPrechecks(groups []upgradev1alpha1.DiscoveredGroupStatus) upg
 	return upgradev1alpha1.PhaseWorkersUpgrade
 }
 
+// leaseHolderID is the identity an upgrade holds the lease under. It
+// carries the UID so that an upgrade created again under the name of one
+// deleted while holding the lease waits it out like any other upgrade,
+// rather than taking it as its own while that one's work may be under way.
+func leaseHolderID(ku *upgradev1alpha1.KubernetesUpgrade) string {
+	return ku.Name + "/" + string(ku.UID)
+}
+
+// leaseHolderName is the upgrade name in a lease holder identity, for
+// messages and metrics.
+func leaseHolderName(holder string) string {
+	name, _, _ := strings.Cut(holder, "/")
+	return name
+}
+
 // acquireLease implements mutual exclusion via a coordination.k8s.io Lease
-// in LeaseNamespace, held by the KubernetesUpgrade's name,
+// in LeaseNamespace, held under leaseHolderID,
 // enforcing only one active KubernetesUpgrade cluster-wide at a time. A
 // lease not renewed within leaseDuration is treated as abandoned (e.g. its
 // holder crashed) and can be reclaimed by another KubernetesUpgrade.
@@ -564,7 +579,7 @@ func (r *KubernetesUpgradeReconciler) holdLeaseForBatchesUnderWay(ctx context.Co
 	return false, nil
 }
 
-// leaseHolder names the upgrade holding the mutual-exclusion lease, or ""
+// leaseHolder is the identity holding the mutual-exclusion lease, or ""
 // when that cannot be read; it only feeds a status message.
 func (r *KubernetesUpgradeReconciler) leaseHolder(ctx context.Context) string {
 	var lease coordinationv1.Lease

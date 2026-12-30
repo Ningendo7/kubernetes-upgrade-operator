@@ -42,7 +42,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDelete(ctx context.Context, ku *u
 	if !controllerutil.ContainsFinalizer(ku, kubernetesUpgradeFinalizer) {
 		return nil
 	}
-	if err := r.releaseLease(ctx, ku.Name); err != nil {
+	if err := r.releaseLease(ctx, leaseHolderID(ku)); err != nil {
 		return err
 	}
 	// This is the one place we know an upgrade is genuinely done

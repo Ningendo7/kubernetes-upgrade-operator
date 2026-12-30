@@ -112,7 +112,7 @@ func recordNodeGroupPhaseCounts(ng *upgradev1alpha1.NodeGroupUpgrade) {
 // since when. It reads only the stored Lease, so a manager that starts
 // while an upgrade holds it shows the holder from its first pass.
 func publishLease(lease *coordinationv1.Lease) {
-	holder := ptr.Deref(lease.Spec.HolderIdentity, "")
+	holder := leaseHolderName(ptr.Deref(lease.Spec.HolderIdentity, ""))
 	if holder == "" || lease.Spec.AcquireTime == nil {
 		obs.ClearUpgradeLease()
 		return

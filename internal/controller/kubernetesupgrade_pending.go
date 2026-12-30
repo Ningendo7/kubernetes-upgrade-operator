@@ -74,9 +74,12 @@ func (r *KubernetesUpgradeReconciler) mustWait(
 		return true, fmt.Errorf("acquiring upgrade lease: %w", err)
 	}
 	if !acquired {
-		holder := r.leaseHolder(ctx)
-		if holder == "" {
-			holder = "another KubernetesUpgrade"
+		holder := "another KubernetesUpgrade"
+		if id := r.leaseHolder(ctx); id != "" {
+			holder = leaseHolderName(id)
+			if holder == ku.Name {
+				holder = "an earlier KubernetesUpgrade named " + holder
+			}
 		}
 		log.Info("Waiting for another KubernetesUpgrade to finish", "active", holder)
 		return wait("AnotherUpgradeActive",

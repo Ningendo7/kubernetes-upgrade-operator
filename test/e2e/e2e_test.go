@@ -770,7 +770,9 @@ spec: {targetVersion: %q}
 			holder, err := kubectl("-n", "kube-system", "get", "lease", "kubernetes-upgrade-operator-active-upgrade",
 				"-o", "jsonpath={.spec.holderIdentity}")
 			Expect(err).NotTo(HaveOccurred())
-			Expect(holder).To(Equal(upgradeName), "the upgrade lease in kube-system is not the running upgrade's")
+			uid, err := kubectl("get", "kubernetesupgrade", upgradeName, "-o", "jsonpath={.metadata.uid}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(holder).To(Equal(upgradeName+"/"+uid), "the upgrade lease in kube-system is not the running upgrade's")
 
 			// The replacement pod must have somewhere to run: during the
 			// control-plane upgrade the worker is still schedulable.

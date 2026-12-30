@@ -523,7 +523,22 @@ func TestGroup_StartsNoBatchWithoutItsUpgradesLease(t *testing.T) {
 		t.Errorf("w1 cordoned while the group waited for the lease (err %v)", err)
 	}
 
-	lease.Spec.HolderIdentity = ptr.To("upgrade-of-" + ng.Name)
+	// An earlier upgrade of the same name is not this group's upgrade.
+	lease.Spec.HolderIdentity = ptr.To("upgrade-of-" + ng.Name + "/uid-earlier")
+	if err := r.Update(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		reconcile()
+	}
+	cond = meta.FindStatusCondition(ng.Status.Conditions, haltedConditionType)
+	if len(adapter.events) != 0 || cond == nil || cond.Reason != "LeaseNotHeld" ||
+		!strings.Contains(cond.Message, "an earlier KubernetesUpgrade named upgrade-of-"+ng.Name) {
+		t.Fatalf("batches %v, halted %+v; want no batch while an earlier upgrade of the same name holds the lease",
+			adapter.events, cond)
+	}
+
+	lease.Spec.HolderIdentity = ptr.To("upgrade-of-" + ng.Name + "/uid-upgrade-of-" + ng.Name)
 	if err := r.Update(ctx, lease); err != nil {
 		t.Fatal(err)
 	}

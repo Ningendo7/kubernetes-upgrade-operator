@@ -183,7 +183,7 @@ func (r *KubernetesUpgradeReconciler) reconcile(ctx context.Context, req ctrl.Re
 func (r *KubernetesUpgradeReconciler) reconcileUpgrade(ctx context.Context,
 	ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	holderID := ku.Name
+	holderID := leaseHolderID(ku)
 
 	publishPhase(ku)
 	if added, err := r.ensureFinalizer(ctx, ku); err != nil || added {
