@@ -6,7 +6,7 @@
 # filesystem, not this image's. Keeping this image's own footprint this
 # small is itself a hardening measure: it runs with SYS_ADMIN on every
 # node it touches, so less software in here means less attack surface.
-FROM debian:12-slim
+FROM debian:13-slim
 
 # The base image lags Debian's security updates, so its packages are
 # upgraded too: a release ships the fixes available when it is built.
