@@ -62,8 +62,8 @@ func (r *KubernetesUpgradeReconciler) finishPass(ctx context.Context, ku *upgrad
 // upgradeStanding says where ku stands, with the reason and message its
 // Ready, Reconciling and Stalled conditions give. A failed upgrade, one in
 // a phase this version does not know, one halted past its deadline or by
-// a window it cannot use, and one waiting on a group whose provider was
-// only guessed or cannot be upgraded, wait for a person; a paused one, or
+// a window it cannot use, and one waiting on a group whose provider
+// cannot be upgraded, wait for a person; a paused one, or
 // one waiting on a group someone paused, goes on once they unpause it.
 func upgradeStanding(ku *upgradev1alpha1.KubernetesUpgrade) (standing, string, string) {
 	switch ku.Status.Phase {
@@ -290,9 +290,6 @@ func groupPausedReason(child *upgradev1alpha1.NodeGroupUpgrade) (string, string)
 		return "ProviderNotImplemented", child.Status.Message
 	case !child.Spec.Paused:
 		return "", ""
-	}
-	if explanation, ok := child.Annotations[pausedReasonAnnotation]; ok {
-		return pausedForHeuristic, explanation
 	}
 	return pausedByUser, fmt.Sprintf("spec.paused is set on NodeGroupUpgrade %s, by spec.groupOverrides[].pause or by hand",
 		child.Name)

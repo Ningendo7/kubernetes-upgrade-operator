@@ -29,8 +29,8 @@ import (
 )
 
 // providerLabel is the label name shared by every metric below that is
-// broken out per node-group provider (kubeadm, aws-eks-managed-nodegroup,
-// aws-autoscaling-group, linode-lke, generic).
+// broken out per node-group provider: the group's spec.provider, such as
+// Kubeadm.
 const providerLabel = "provider"
 
 // Label names used by more than one metric.

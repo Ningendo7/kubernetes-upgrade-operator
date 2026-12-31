@@ -37,10 +37,7 @@ type stubAdapter struct {
 	err      error
 }
 
-func (s *stubAdapter) Type() upgradev1alpha1.ProviderType { return upgradev1alpha1.ProviderGeneric }
-func (s *stubAdapter) SupportsStrategy(upgradev1alpha1.NodeGroupStrategy) bool {
-	return true
-}
+func (s *stubAdapter) Type() upgradev1alpha1.ProviderType { return upgradev1alpha1.ProviderKubeadm }
 func (s *stubAdapter) Precheck(context.Context, UpgradeContext) (bool, string, error) {
 	return s.ready, "", s.err
 }
@@ -54,11 +51,11 @@ func (s *stubAdapter) Verify(context.Context, UpgradeContext) (bool, string, err
 	return s.verified, "", s.err
 }
 
-// genericOperationCount reads the operation counter for the Generic
-// provider, the one the instrumentation tests register.
-func genericOperationCount(t *testing.T, operation, outcome string) float64 {
+// operationCount reads the operation counter for the Kubeadm provider,
+// the one the instrumentation tests register.
+func operationCount(t *testing.T, operation, outcome string) float64 {
 	t.Helper()
-	return testutil.ToFloat64(obs.AdapterOperationTotal.WithLabelValues("Generic", operation, outcome))
+	return testutil.ToFloat64(obs.AdapterOperationTotal.WithLabelValues("Kubeadm", operation, outcome))
 }
 
 func TestInstrumentedAdapter_OutcomeClassification(t *testing.T) {
@@ -76,33 +73,33 @@ func TestInstrumentedAdapter_OutcomeClassification(t *testing.T) {
 	_, _, _ = instrument(&stubAdapter{ready: true}).Precheck(ctx, UpgradeContext{})
 	_, _, _ = instrument(&stubAdapter{ready: false}).Precheck(ctx, UpgradeContext{})
 	_, _, _ = instrument(&stubAdapter{err: boom}).Precheck(ctx, UpgradeContext{})
-	if got := genericOperationCount(t, "Precheck", "ok"); got != 1 {
+	if got := operationCount(t, "Precheck", "ok"); got != 1 {
 		t.Errorf("Precheck ok = %v, want 1", got)
 	}
-	if got := genericOperationCount(t, "Precheck", "not_ready"); got != 1 {
+	if got := operationCount(t, "Precheck", "not_ready"); got != 1 {
 		t.Errorf("Precheck not_ready = %v, want 1", got)
 	}
-	if got := genericOperationCount(t, "Precheck", "error"); got != 1 {
+	if got := operationCount(t, "Precheck", "error"); got != 1 {
 		t.Errorf("Precheck error = %v, want 1", got)
 	}
 
 	// BeginBatch / PollBatch: only ok vs error.
 	_ = instrument(&stubAdapter{}).BeginBatch(ctx, UpgradeContext{}, nil)
 	_ = instrument(&stubAdapter{err: boom}).BeginBatch(ctx, UpgradeContext{}, nil)
-	if got := genericOperationCount(t, "BeginBatch", "ok"); got != 1 {
+	if got := operationCount(t, "BeginBatch", "ok"); got != 1 {
 		t.Errorf("BeginBatch ok = %v, want 1", got)
 	}
-	if got := genericOperationCount(t, "BeginBatch", "error"); got != 1 {
+	if got := operationCount(t, "BeginBatch", "error"); got != 1 {
 		t.Errorf("BeginBatch error = %v, want 1", got)
 	}
 
 	// Verify: verified -> ok, not verified -> not_ready.
 	_, _, _ = instrument(&stubAdapter{verified: true}).Verify(ctx, UpgradeContext{})
 	_, _, _ = instrument(&stubAdapter{verified: false}).Verify(ctx, UpgradeContext{})
-	if got := genericOperationCount(t, "Verify", "ok"); got != 1 {
+	if got := operationCount(t, "Verify", "ok"); got != 1 {
 		t.Errorf("Verify ok = %v, want 1", got)
 	}
-	if got := genericOperationCount(t, "Verify", "not_ready"); got != 1 {
+	if got := operationCount(t, "Verify", "not_ready"); got != 1 {
 		t.Errorf("Verify not_ready = %v, want 1", got)
 	}
 
@@ -125,30 +122,27 @@ func TestInstrumentedAdapter_PassesResultsThrough(t *testing.T) {
 	}
 }
 
-func TestRegistry_RegisterInstrumentsButKeepsTypeAndStrategy(t *testing.T) {
+func TestRegistry_RegisterInstrumentsButKeepsType(t *testing.T) {
 	obs.AdapterOperationTotal.Reset()
 	t.Cleanup(func() { obs.AdapterOperationTotal.Reset() })
 
 	reg := NewRegistry()
 	reg.Register(&stubAdapter{ready: true})
 
-	got, ok := reg.Get(upgradev1alpha1.ProviderGeneric)
+	got, ok := reg.Get(upgradev1alpha1.ProviderKubeadm)
 	if !ok {
 		t.Fatal("expected the adapter to be registered")
 	}
 	if _, isInstrumented := got.(*instrumentedAdapter); !isInstrumented {
 		t.Errorf("expected Get to return an *instrumentedAdapter, got %T", got)
 	}
-	if got.Type() != upgradev1alpha1.ProviderGeneric {
+	if got.Type() != upgradev1alpha1.ProviderKubeadm {
 		t.Errorf("Type() should pass through, got %v", got.Type())
-	}
-	if !got.SupportsStrategy(upgradev1alpha1.StrategyInPlace) {
-		t.Errorf("SupportsStrategy() should pass through")
 	}
 
 	// Registering an already-instrumented adapter must not double-wrap.
 	reg.Register(got)
-	again, _ := reg.Get(upgradev1alpha1.ProviderGeneric)
+	again, _ := reg.Get(upgradev1alpha1.ProviderKubeadm)
 	first, ok1 := got.(*instrumentedAdapter)
 	second, ok2 := again.(*instrumentedAdapter)
 	if !ok1 || !ok2 {
@@ -236,7 +230,7 @@ func TestInstrumentedAdapter_PassesPreflightThrough(t *testing.T) {
 	failing := &preflightStubAdapter{err: errors.New("boom")}
 	_, _, _ = Preflight(ctx, instrument(failing), UpgradeContext{})
 	for outcome, want := range map[string]float64{"ok": 1, "not_ready": 2, "error": 1} {
-		if got := genericOperationCount(t, "Preflight", outcome); got != want {
+		if got := operationCount(t, "Preflight", outcome); got != want {
 			t.Errorf("Preflight %s = %v, want %v", outcome, got, want)
 		}
 	}
@@ -246,7 +240,7 @@ func TestInstrumentedAdapter_PassesPreflightThrough(t *testing.T) {
 	if !done || failure != "" || err != nil {
 		t.Errorf("an adapter without Preflight should pass, got (%v, %q, %v)", done, failure, err)
 	}
-	if got := genericOperationCount(t, "Preflight", "ok"); got != 1 {
+	if got := operationCount(t, "Preflight", "ok"); got != 1 {
 		t.Errorf("an adapter without Preflight should record no operation, ok = %v", got)
 	}
 }
@@ -306,7 +300,7 @@ func TestInstrumentedAdapter_PassesPostcheckThrough(t *testing.T) {
 		t.Errorf("expected the inner verdict passed through, got (%v, %q, %v) after %d calls",
 			healthy, reason, err, inner.calls)
 	}
-	if got := genericOperationCount(t, "Postcheck", "not_ready"); got != 1 {
+	if got := operationCount(t, "Postcheck", "not_ready"); got != 1 {
 		t.Errorf("Postcheck not_ready = %v, want 1", got)
 	}
 
@@ -315,7 +309,7 @@ func TestInstrumentedAdapter_PassesPostcheckThrough(t *testing.T) {
 	if !healthy || reason != "" || err != nil {
 		t.Errorf("an adapter without Postcheck should pass, got (%v, %q, %v)", healthy, reason, err)
 	}
-	if got := genericOperationCount(t, "Postcheck", "ok"); got != 0 {
+	if got := operationCount(t, "Postcheck", "ok"); got != 0 {
 		t.Errorf("an adapter without Postcheck should record no operation, ok = %v", got)
 	}
 }

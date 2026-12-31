@@ -109,17 +109,9 @@ var _ = BeforeSuite(func() {
 	// create Jobs meant to run on a real node) can't do anything
 	// meaningful here. This registry stands in for provider.DefaultRegistry,
 	// completely isolated from it, with a fake adapter registered for
-	// every provider type - see fake_adapter_test.go.
+	// Kubeadm - see fake_adapter_test.go.
 	testAdapters := provider.NewRegistry()
-	for _, pt := range []upgradev1alpha1.ProviderType{
-		upgradev1alpha1.ProviderKubeadm,
-		upgradev1alpha1.ProviderGeneric,
-		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		upgradev1alpha1.ProviderLinodeLKE,
-	} {
-		testAdapters.Register(&fakeAdapter{providerType: pt})
-	}
+	testAdapters.Register(&fakeAdapter{providerType: upgradev1alpha1.ProviderKubeadm})
 
 	Expect((&KubernetesUpgradeReconciler{
 		Client:          k8sManager.GetClient(),

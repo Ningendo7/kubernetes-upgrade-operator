@@ -76,7 +76,7 @@ func (r *KubernetesUpgradeReconciler) reconcilePostchecks(ctx context.Context, k
 	// ToVersion. Don't advance past this hop until every discovered group
 	// has genuinely caught all the way up to it - loop back to Discovering
 	// instead, which will compute each lagging group's next waypoint.
-	groups, err := r.discoverGroups(ctx, ku, nodes.Items)
+	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}

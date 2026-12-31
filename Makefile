@@ -147,19 +147,16 @@ test-e2e: setup-test-e2e manifests generate fmt vet ## Run the e2e tests. Expect
 	fi
 	KUBECONFIG="$(KIND_KUBECONFIG)" KIND=$(KIND) KIND_CLUSTER=$(KIND_CLUSTER) E2E_TARGET_VERSION=$(E2E_TARGET_VERSION) \
 		E2E_LOAD_BALANCER=$(E2E_LOAD_BALANCER) E2E_HAPROXY_IMAGE=$(E2E_HAPROXY_IMAGE) \
-		E2E_PROVIDER_OVERRIDE=$(E2E_PROVIDER_OVERRIDE) \
 		go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 90m
 	$(MAKE) cleanup-test-e2e
 
 # The HA cluster's API servers are behind HAProxy set up as
-# docs/operating.md says, in place of kind's own load balancer, and its
-# nodes are upgraded by the Kubeadm provider; the single-node cluster's
-# are left to classification, which makes them Generic.
+# docs/operating.md says, in place of kind's own load balancer.
 E2E_HAPROXY_IMAGE ?= haproxy:3.2@sha256:c7c13243c8cc6793365e823506234e8d03857faa12eef4bedc1ae0cfc0da81a8
 .PHONY: test-e2e-ha
 test-e2e-ha: ## Run the e2e tests against a Kind cluster with three control-plane nodes.
 	$(MAKE) test-e2e KIND_CLUSTER=$(KIND_CLUSTER)-ha KIND_CONFIG=test/e2e/kind-config-ha.yaml \
-		KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-ha.kubeconfig E2E_LOAD_BALANCER=haproxy E2E_PROVIDER_OVERRIDE=Kubeadm
+		KIND_KUBECONFIG=$(LOCALBIN)/kind-e2e-ha.kubeconfig E2E_LOAD_BALANCER=haproxy
 
 # The oldest hop the operator supports, from the oldest version it installs
 # on. A cluster there runs the oldest etcd and package repositories the

@@ -17,17 +17,13 @@ limitations under the License.
 package upgrade
 
 import (
-	"context"
 	"fmt"
-	"hash/fnv"
 	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
@@ -35,38 +31,18 @@ import (
 
 // DiscoveredGroup is one logical node group computed from live cluster state.
 type DiscoveredGroup struct {
-	Name        string
-	Role        upgradev1alpha1.NodeGroupRole
-	Provider    upgradev1alpha1.ProviderType
-	ProviderRef *upgradev1alpha1.ProviderRef
-	Heuristic   bool
-	Nodes       []string
+	Name     string
+	Role     upgradev1alpha1.NodeGroupRole
+	Provider upgradev1alpha1.ProviderType
+	Nodes    []string
 }
 
-// IsKubeadmCluster reports whether kubeadm set the cluster up, from
-// whether its ClusterConfiguration exists. A ConfigMap the operator may not
-// read counts as missing: the cluster's kubeadm preflight refuses that
-// later, naming the Role.
-func IsKubeadmCluster(ctx context.Context, c client.Reader) (bool, error) {
-	var cm corev1.ConfigMap
-	err := c.Get(ctx, client.ObjectKey{Namespace: KubeadmConfigNamespace, Name: KubeadmConfigName}, &cm)
-	switch {
-	case apierrors.IsNotFound(err), apierrors.IsForbidden(err):
-		return false, nil
-	case err != nil:
-		return false, fmt.Errorf("getting %s/%s: %w", KubeadmConfigNamespace, KubeadmConfigName, err)
-	}
-	return true, nil
-}
-
-// DiscoverGroups classifies nodes into logical NodeGroupUpgrade groups.
-// scope, if non-nil, limits which nodes are considered. kubeadmCluster
-// says whether kubeadm set the cluster up (see IsKubeadmCluster).
-func DiscoverGroups(
-	nodes []corev1.Node,
-	scope *upgradev1alpha1.UpgradeScope,
-	kubeadmCluster bool,
-) ([]DiscoveredGroup, error) {
+// DiscoverGroups classifies nodes into logical NodeGroupUpgrade groups:
+// the control plane, and every worker. scope, if non-nil, limits which
+// nodes are considered. Every group is upgraded by the kubeadm adapter;
+// a cluster kubeadm did not set up is refused by its preflight, before
+// any node is touched.
+func DiscoverGroups(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([]DiscoveredGroup, error) {
 	selector, err := scopeSelector(scope)
 	if err != nil {
 		return nil, err
@@ -81,24 +57,16 @@ func DiscoverGroups(
 		}
 
 		role := classifyRole(node)
-		provider, ref, heuristic := classifyProvider(node, kubeadmCluster)
-		name := groupName(role, provider, node)
+		name := WorkerGroupName
+		if role == upgradev1alpha1.RoleControlPlane {
+			name = ControlPlaneGroupName
+		}
 
 		g, ok := groups[name]
 		if !ok {
-			g = &DiscoveredGroup{
-				Name:        name,
-				Role:        role,
-				Provider:    provider,
-				ProviderRef: ref,
-			}
+			g = &DiscoveredGroup{Name: name, Role: role, Provider: upgradev1alpha1.ProviderKubeadm}
 			groups[name] = g
 		}
-		if g.Provider != provider {
-			// Only Kubeadm and Generic nodes share a name (see groupName).
-			g.Provider = upgradev1alpha1.ProviderKubeadm
-		}
-		g.Heuristic = g.Heuristic || heuristic
 		g.Nodes = append(g.Nodes, node.Name)
 	}
 
@@ -121,61 +89,6 @@ func classifyRole(node *corev1.Node) upgradev1alpha1.NodeGroupRole {
 	return upgradev1alpha1.RoleWorker
 }
 
-func classifyProvider(
-	node *corev1.Node,
-	kubeadmCluster bool,
-) (upgradev1alpha1.ProviderType, *upgradev1alpha1.ProviderRef, bool) {
-	if override, ok := node.Annotations[ProviderOverrideAnnotation]; ok {
-		if p := upgradev1alpha1.ProviderType(override); isKnownProvider(p) {
-			return p, nil, false
-		}
-	}
-
-	providerID := node.Spec.ProviderID
-
-	if strings.HasPrefix(providerID, "aws:///") {
-		if ng, ok := node.Labels[EKSNodeGroupLabel]; ok {
-			return upgradev1alpha1.ProviderAWSEKSManagedNodeGroup, &upgradev1alpha1.ProviderRef{
-				AWSEKS: &upgradev1alpha1.AWSEKSNodeGroupRef{
-					NodeGroupName: ng,
-					ClusterName:   node.Labels[EKSClusterNameLabel],
-					Region:        regionFromAWSProviderID(providerID),
-				},
-			}, false
-		}
-		// The AWS cloud provider sets this providerID on every node of a
-		// kubeadm cluster, control plane included, so there the node is
-		// kubeadm's. Elsewhere it could be a self-managed Auto Scaling
-		// Group's or a plain EC2 instance's, which Node metadata alone
-		// cannot tell apart.
-		if kubeadmCluster {
-			return upgradev1alpha1.ProviderGeneric, nil, false
-		}
-		return upgradev1alpha1.ProviderAWSAutoScalingGroup, &upgradev1alpha1.ProviderRef{
-			AWSASG: &upgradev1alpha1.AWSAutoScalingGroupRef{
-				Region: regionFromAWSProviderID(providerID),
-			},
-		}, true
-	}
-
-	if strings.HasPrefix(providerID, "linode://") {
-		if pool, ok := node.Labels[LinodeLKEPoolLabel]; ok {
-			return upgradev1alpha1.ProviderLinodeLKE, &upgradev1alpha1.ProviderRef{
-				LinodeLKE: &upgradev1alpha1.LinodeLKEPoolRef{
-					PoolID:    pool,
-					ClusterID: node.Labels[LinodeLKEClusterIDLabel],
-				},
-			}, false
-		}
-	}
-
-	if providerID == "" {
-		return upgradev1alpha1.ProviderKubeadm, nil, false
-	}
-
-	return upgradev1alpha1.ProviderGeneric, nil, false
-}
-
 // scopeSelector is the selector of the nodes an upgrade covers.
 func scopeSelector(scope *upgradev1alpha1.UpgradeScope) (labels.Selector, error) {
 	if scope == nil || scope.NodeSelector == nil {
@@ -190,10 +103,9 @@ func scopeSelector(scope *upgradev1alpha1.UpgradeScope) (labels.Selector, error)
 
 // Exclusion says why the operator cannot upgrade node, or "" when it can.
 // The executor's Jobs run a Linux image in the host's namespaces, so they
-// cannot run on a node that does not run Linux; a virtual kubelet has no
-// host to run them on; and AWS replaces an EKS Fargate node rather than
-// upgrading it. The kubelet sets the kubernetes.io/os label; a node
-// without it is taken at the operating system its kubelet reports.
+// cannot run on a node that does not run Linux, and a virtual kubelet has
+// no host to run them on. The kubelet sets the kubernetes.io/os label; a
+// node without it is taken at the operating system its kubelet reports.
 func Exclusion(node *corev1.Node) upgradev1alpha1.ExclusionReason {
 	os := node.Labels[corev1.LabelOSStable]
 	if os == "" {
@@ -209,9 +121,6 @@ func Exclusion(node *corev1.Node) upgradev1alpha1.ExclusionReason {
 		if strings.HasPrefix(taint.Key, VirtualKubeletTaintPrefix) {
 			return upgradev1alpha1.ExclusionVirtualKubelet
 		}
-	}
-	if node.Labels[EKSComputeTypeLabel] == "fargate" {
-		return upgradev1alpha1.ExclusionFargate
 	}
 	return ""
 }
@@ -240,7 +149,7 @@ func ExcludedNodes(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([]
 	}
 	var excluded []upgradev1alpha1.ExcludedNodes
 	for _, reason := range []upgradev1alpha1.ExclusionReason{
-		upgradev1alpha1.ExclusionNotLinux, upgradev1alpha1.ExclusionVirtualKubelet, upgradev1alpha1.ExclusionFargate,
+		upgradev1alpha1.ExclusionNotLinux, upgradev1alpha1.ExclusionVirtualKubelet,
 	} {
 		list := names[reason]
 		if len(list) == 0 {
@@ -254,82 +163,6 @@ func ExcludedNodes(nodes []corev1.Node, scope *upgradev1alpha1.UpgradeScope) ([]
 		})
 	}
 	return excluded, nil
-}
-
-func isKnownProvider(p upgradev1alpha1.ProviderType) bool {
-	switch p {
-	case upgradev1alpha1.ProviderKubeadm,
-		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		upgradev1alpha1.ProviderLinodeLKE,
-		upgradev1alpha1.ProviderGeneric:
-		return true
-	default:
-		return false
-
-	}
-}
-
-// groupNamePrefixes start the group names of every provider but Kubeadm
-// and Generic.
-var groupNamePrefixes = map[upgradev1alpha1.ProviderType]string{
-	upgradev1alpha1.ProviderAWSEKSManagedNodeGroup: "eks-",
-	upgradev1alpha1.ProviderLinodeLKE:              "lke-",
-	upgradev1alpha1.ProviderAWSAutoScalingGroup:    "asg-",
-}
-
-// groupName names the group node belongs to. Kubeadm and Generic nodes are
-// upgraded the same way, by the kubeadm executor, so they share the
-// built-in names. Every other provider's names start with its own prefix,
-// so neither a pool named like a built-in group nor a node of a provider
-// the operator cannot upgrade joins another provider's group, where it
-// would be upgraded, or refused, as that provider's. The name depends on
-// the node alone, so a group keeps it as nodes come and go.
-func groupName(role upgradev1alpha1.NodeGroupRole, provider upgradev1alpha1.ProviderType, node *corev1.Node) string {
-	name := defaultWorkerGroupName
-	switch {
-	case role == upgradev1alpha1.RoleControlPlane:
-		name = ControlPlaneGroupName
-	case provider == upgradev1alpha1.ProviderAWSEKSManagedNodeGroup:
-		name = sanitizeGroupName(node.Labels[EKSNodeGroupLabel])
-	case provider == upgradev1alpha1.ProviderLinodeLKE:
-		name = sanitizeGroupName(node.Labels[LinodeLKEPoolLabel])
-	}
-	return fitLabelValue(groupNamePrefixes[provider] + name)
-}
-
-// fitLabelValue keeps a group name within the 63 characters of a label
-// value, as its children carry it in one. A longer name keeps its first
-// 54 characters and ends in a hash of the whole, so two names that share
-// those characters stay apart. A pool name comes from a node label, so it
-// is a valid label value, and so is a prefix and it.
-func fitLabelValue(name string) string {
-	const limit = 63
-	if len(name) <= limit {
-		return name
-	}
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(name))
-	suffix := fmt.Sprintf("-%08x", h.Sum32())
-	return name[:limit-len(suffix)] + suffix
-}
-
-func sanitizeGroupName(s string) string {
-	if s == "" {
-		return defaultWorkerGroupName
-	}
-	return s
-}
-
-// regionFromAWSProviderID extracts the AWS region from a providerID of the
-// form "aws:///us-east-1a/i-0123456789abcdef0".
-func regionFromAWSProviderID(providerID string) string {
-	parts := strings.Split(strings.TrimPrefix(providerID, "aws:///"), "/")
-	if len(parts) == 0 || len(parts[0]) < 2 {
-		return ""
-	}
-	az := parts[0]
-	return az[:len(az)-1] // drop the trailing zone letter, e.g. "us-east-1a" -> "us-east-1"
 }
 
 // GroupCurrentVersion returns the oldest kubelet version reported among

@@ -427,10 +427,10 @@ type ControlPlaneHealth struct {
 // CheckControlPlaneHealth reports whether a majority of control-plane nodes
 // are Ready. This is a proxy for etcd quorum health: reaching etcd directly
 // requires privileged access this controller doesn't have in MVP, so a
-// Ready-majority of CP nodes stands in for it. Clusters with no visible
-// control-plane Nodes (e.g. EKS/LKE, where the control plane is managed and
-// not represented as schedulable Nodes) report Healthy=true trivially, since
-// there's nothing for this controller to gate on.
+// Ready-majority of CP nodes stands in for it. A cluster with no visible
+// control-plane Nodes (a control plane run outside the cluster) reports
+// Healthy=true trivially, since there's nothing for this controller to
+// gate on.
 func CheckControlPlaneHealth(ctx context.Context, c client.Client) (ControlPlaneHealth, error) {
 	nodes, err := ListControlPlaneNodes(ctx, c)
 	if err != nil {

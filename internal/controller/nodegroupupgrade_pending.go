@@ -38,10 +38,9 @@ func (r *NodeGroupUpgradeReconciler) reconcilePending(ctx context.Context, ng *u
 			return ctrl.Result{}, r.updateStatus(ctx, ng)
 		}
 	}
-	// Staging upgrades components and kubelets on the same nodes in turn;
-	// a Replace group swaps whole nodes and has no such split.
+	// Staging upgrades components and kubelets on the same nodes in turn.
 	var stage upgradev1alpha1.UpgradeStage
-	if ng.Spec.Role == upgradev1alpha1.RoleControlPlane && ng.Spec.Strategy == upgradev1alpha1.StrategyInPlace {
+	if ng.Spec.Role == upgradev1alpha1.RoleControlPlane {
 		if adapter, ok := r.Adapters.Get(ng.Spec.Provider); ok && provider.StagesControlPlane(adapter) {
 			stage = upgradev1alpha1.StageControlPlaneComponents
 		}

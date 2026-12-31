@@ -59,7 +59,6 @@ import (
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/kubeadm"
-	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
 // The stress tests run a whole upgrade against an API server of their own,
@@ -92,8 +91,8 @@ func TestUpgradeAtScale(t *testing.T) {
 	// Names as long as a cloud's, as each is stored in its group once in
 	// spec and again in status.
 	nodes := env.createNodes(t, 3, "ip-10-0-0-%d.eu-west-1.compute.internal",
-		map[string]string{k8sutil.ControlPlaneLabelKey: ""}, "")
-	nodes = append(nodes, env.createNodes(t, workers, "ip-10-0-%04d.eu-west-1.compute.internal", nil, "")...)
+		map[string]string{k8sutil.ControlPlaneLabelKey: ""})
+	nodes = append(nodes, env.createNodes(t, workers, "ip-10-0-%04d.eu-west-1.compute.internal", nil)...)
 	adapter := newStressAdapter(env.direct, nil)
 	stop, err := env.startManager(t, cfg, adapter, nil)
 	if err != nil {
@@ -102,7 +101,7 @@ func TestUpgradeAtScale(t *testing.T) {
 	defer stop()
 
 	started := time.Now()
-	ku := env.createUpgrade(t, "scale", nil, 50)
+	ku := env.createUpgrade(t, "scale", 50)
 	sampler := env.sampleOutOfService(t, adapter)
 	env.waitForComplete(t, ku, 30*time.Minute)
 	elapsed := time.Since(started)
@@ -177,11 +176,10 @@ type budget struct {
 	limit float64
 }
 
-// TestUpgradeUnderFaults upgrades a control plane and three worker groups
-// at once while the API fails a share of the operator's requests, some of
-// its writes are stored but answered with an error, and its manager is
-// stopped and a new one started every few seconds, as a leader failover
-// does. The upgrade must still complete, and at no point may a group have
+// TestUpgradeUnderFaults upgrades a control plane and 36 workers while
+// the API fails a share of the operator's requests, some of its writes
+// are stored but answered with an error, and its manager is stopped and a
+// new one started every few seconds, as a leader failover does. The upgrade must still complete, and at no point may a group have
 // more nodes out of service than its batch allows, more than one
 // control-plane node be out at once, or a node be uncordoned while its
 // upgrade runs. STRESS_SEED replays a run; each run logs its seed.
@@ -199,19 +197,9 @@ func TestUpgradeUnderFaults(t *testing.T) {
 	faults := &faultInjector{rng: rng, failRate: 0.05, lostReplyRate: 0.02}
 
 	env := startStressEnv(t)
-	nodes := env.createNodes(t, 3, "cp-%d", map[string]string{k8sutil.ControlPlaneLabelKey: ""}, "")
-	pools := []string{"pool-a", "pool-b", "pool-c"}
-	for _, pool := range pools {
-		nodes = append(nodes, env.createNodes(t, 12, pool+"-%d",
-			map[string]string{upgrade.LinodeLKEPoolLabel: pool, upgrade.LinodeLKEClusterIDLabel: "1"}, "linode://")...)
-	}
+	nodes := env.createNodes(t, 3, "cp-%d", map[string]string{k8sutil.ControlPlaneLabelKey: ""})
+	nodes = append(nodes, env.createNodes(t, 36, "w-%d", nil)...)
 	adapter := newStressAdapter(env.direct, rng)
-	overrides := make([]upgradev1alpha1.NodeGroupOverride, 0, len(pools))
-	for _, pool := range pools {
-		overrides = append(overrides, upgradev1alpha1.NodeGroupOverride{
-			GroupName: pool, Strategy: ptr.To(upgradev1alpha1.StrategyInPlace),
-		})
-	}
 
 	// Each manager runs for a few seconds; the next one takes the lease
 	// the last gave up when it stopped, as a replica does in a rollout.
@@ -237,7 +225,7 @@ func TestUpgradeUnderFaults(t *testing.T) {
 		}
 	}()
 
-	ku := env.createUpgrade(t, "chaos", overrides, 4)
+	ku := env.createUpgrade(t, "chaos", 4)
 	sampler := env.sampleOutOfService(t, adapter)
 	env.waitForComplete(t, ku, 20*time.Minute)
 	close(stopRestarts)
@@ -315,16 +303,12 @@ func startStressEnv(t *testing.T) *stressEnv {
 }
 
 // createNodes creates n Ready nodes at the API server's version, named by
-// nameFormat with the node's index, with the labels given and, when
-// idPrefix is set, a providerID of idPrefix and the name.
-func (e *stressEnv) createNodes(t *testing.T, n int, nameFormat string, labels map[string]string, idPrefix string) []string {
+// nameFormat with the node's index, with the labels given.
+func (e *stressEnv) createNodes(t *testing.T, n int, nameFormat string, labels map[string]string) []string {
 	t.Helper()
 	names := make([]string, 0, n)
 	for i := range n {
 		node := &corev1.Node{Name: fmt.Sprintf(nameFormat, i), Labels: labels}
-		if idPrefix != "" {
-			node.Spec.ProviderID = idPrefix + node.Name
-		}
 		if err := e.direct.Create(t.Context(), node); err != nil {
 			t.Fatal(err)
 		}
@@ -374,9 +358,7 @@ func (e *stressEnv) startManager(t *testing.T, cfg *rest.Config, adapter *stress
 		return nil, err
 	}
 	registry := provider.NewRegistry()
-	for _, pt := range []upgradev1alpha1.ProviderType{upgradev1alpha1.ProviderKubeadm, upgradev1alpha1.ProviderLinodeLKE} {
-		registry.Register(&stressProvider{stressAdapter: adapter, providerType: pt})
-	}
+	registry.Register(&stressProvider{stressAdapter: adapter})
 	c := mgr.GetClient()
 	reader := mgr.GetAPIReader()
 	if faults != nil {
@@ -410,8 +392,7 @@ func (e *stressEnv) startManager(t *testing.T, cfg *rest.Config, adapter *stress
 
 // createUpgrade upgrades every node to the next minor, batch nodes at a
 // time in each worker group.
-func (e *stressEnv) createUpgrade(t *testing.T, name string, overrides []upgradev1alpha1.NodeGroupOverride,
-	batch int32) *upgradev1alpha1.KubernetesUpgrade {
+func (e *stressEnv) createUpgrade(t *testing.T, name string, batch int32) *upgradev1alpha1.KubernetesUpgrade {
 	t.Helper()
 	ku := &upgradev1alpha1.KubernetesUpgrade{
 		Name: name,
@@ -421,7 +402,6 @@ func (e *stressEnv) createUpgrade(t *testing.T, name string, overrides []upgrade
 				BatchSize:      ptr.To(batch),
 				MaxUnavailable: ptr.To(intstr.FromInt32(batch)),
 			},
-			GroupOverrides: overrides,
 		},
 	}
 	if err := e.direct.Create(t.Context(), ku); err != nil {
@@ -687,16 +667,12 @@ func (a *stressAdapter) pollBatch(ctx context.Context, uc provider.UpgradeContex
 	return results, nil
 }
 
-// stressProvider is the stress adapter registered under one provider.
+// stressProvider is the stress adapter registered as the Kubeadm provider.
 type stressProvider struct {
 	*stressAdapter
-	providerType upgradev1alpha1.ProviderType
 }
 
-func (p *stressProvider) Type() upgradev1alpha1.ProviderType { return p.providerType }
-func (p *stressProvider) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
-	return s == upgradev1alpha1.StrategyInPlace
-}
+func (p *stressProvider) Type() upgradev1alpha1.ProviderType { return upgradev1alpha1.ProviderKubeadm }
 func (p *stressProvider) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
 	return true, "", nil
 }

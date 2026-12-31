@@ -233,8 +233,8 @@ func TestCheckEtcdHealthzEndpoints_UnreachableCountsAsUnhealthy(t *testing.T) {
 
 func TestCheckEtcdHealthzEndpoints_NoEndpointsIsTriviallyHealthy(t *testing.T) {
 	// Mirrors CheckControlPlaneHealth's "no control-plane nodes found"
-	// case: a managed control plane (EKS/LKE) has nothing for this check
-	// to gate on, so it must not block anything.
+	// case: a control plane run outside the cluster has nothing for this
+	// check to gate on, so it must not block anything.
 	status := checkEtcdHealthzEndpoints(context.Background(), http.DefaultClient, nil)
 
 	if !status.Healthy {

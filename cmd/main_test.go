@@ -199,26 +199,12 @@ func TestSetMemoryLimit(t *testing.T) {
 	}
 }
 
-// TestManagerRegistersOnlyProvidersItCanUpgrade: discovery refuses a group
-// whose provider has no adapter, before any node is touched. A placeholder
-// adapter registered here would instead let such a group be drained and
-// then wait forever.
-func TestManagerRegistersOnlyProvidersItCanUpgrade(t *testing.T) {
-	for _, p := range []upgradev1alpha1.ProviderType{
-		upgradev1alpha1.ProviderKubeadm, upgradev1alpha1.ProviderGeneric,
-	} {
-		if _, ok := provider.DefaultRegistry.Get(p); !ok {
-			t.Errorf("%s is not registered", p)
-		}
-	}
-	for _, p := range []upgradev1alpha1.ProviderType{
-		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		upgradev1alpha1.ProviderLinodeLKE,
-	} {
-		if _, ok := provider.DefaultRegistry.Get(p); ok {
-			t.Errorf("%s is registered, but its adapter is a placeholder", p)
-		}
+// TestManagerRegistersTheKubeadmAdapter: discovery puts every group on the
+// kubeadm adapter, and refuses a group whose provider has no adapter, so
+// without it the manager would refuse every upgrade.
+func TestManagerRegistersTheKubeadmAdapter(t *testing.T) {
+	if _, ok := provider.DefaultRegistry.Get(upgradev1alpha1.ProviderKubeadm); !ok {
+		t.Errorf("%s is not registered", upgradev1alpha1.ProviderKubeadm)
 	}
 }
 

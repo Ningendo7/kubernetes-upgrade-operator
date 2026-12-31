@@ -32,8 +32,7 @@ const (
 	MaxGroupNodes = 1000
 	// MaxGroupNodesDuringUpgrade is the most nodes a group may grow to
 	// while its upgrade runs, as the cluster autoscaler adds nodes for the
-	// pods a drain evicts, or a replacement brings new nodes up before the
-	// old ones go. The upgrade fails past it.
+	// pods a drain evicts. The upgrade fails past it.
 	MaxGroupNodesDuringUpgrade = 1500
 
 	// DefaultNodeReadyTimeoutSeconds and
@@ -54,26 +53,14 @@ const (
 	RoleWorker       NodeGroupRole = "Worker"
 )
 
-// ProviderType identifies which provider adapter manages this group's nodes.
-// +kubebuilder:validation:Enum=Kubeadm;AWSEKSManagedNodeGroup;AWSAutoScalingGroup;LinodeLKE;Generic
+// ProviderType identifies which provider adapter upgrades this group's
+// nodes. Kubeadm upgrades each node in place: kubeadm, then the kubelet,
+// on the host itself.
+// +kubebuilder:validation:Enum=Kubeadm
 type ProviderType string
 
 const (
-	ProviderKubeadm                ProviderType = "Kubeadm"
-	ProviderAWSEKSManagedNodeGroup ProviderType = "AWSEKSManagedNodeGroup"
-	ProviderAWSAutoScalingGroup    ProviderType = "AWSAutoScalingGroup"
-	ProviderLinodeLKE              ProviderType = "LinodeLKE"
-	ProviderGeneric                ProviderType = "Generic"
-)
-
-// NodeGroupStrategy is how nodes in this group get upgraded.
-// +kubebuilder:validation:Enum=InPlace;Replace
-// +kubebuilder:validation:MaxLength=16
-type NodeGroupStrategy string
-
-const (
-	StrategyInPlace NodeGroupStrategy = "InPlace"
-	StrategyReplace NodeGroupStrategy = "Replace"
+	ProviderKubeadm ProviderType = "Kubeadm"
 )
 
 // NodeGroupUpgradeSpec defines the desired state of NodeGroupUpgrade
@@ -90,10 +77,6 @@ type NodeGroupUpgradeSpec struct {
 	// provider selects the adapter that upgrades the group's nodes.
 	// +required
 	Provider ProviderType `json:"provider,omitempty"`
-	// strategy is how the group's nodes are upgraded: in place, or by
-	// replacing each node with a new one.
-	// +required
-	Strategy NodeGroupStrategy `json:"strategy,omitempty"`
 
 	// nodeSelector is how group membership is computed live, each reconcile.
 	// +optional
@@ -107,11 +90,6 @@ type NodeGroupUpgradeSpec struct {
 	// +listType=atomic
 	// +optional
 	Nodes []string `json:"nodes,omitempty"`
-
-	// providerRef carries provider-specific identifiers. Exactly one variant
-	// should be set, matching Provider.
-	// +optional
-	ProviderRef *ProviderRef `json:"providerRef,omitempty"`
 
 	// batchSize is how many nodes are upgraded at once. Takes precedence
 	// over maxUnavailable. Always 1 for a control-plane group.
@@ -153,59 +131,9 @@ type NodeGroupUpgradeSpec struct {
 	Hold bool `json:"hold,omitempty"`
 
 	// paused halts this group when true. The parent KubernetesUpgrade sets
-	// it from groupOverrides[].pause, and for a group whose provider was
-	// only guessed until someone confirms it.
+	// it from groupOverrides[].pause.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
-}
-
-// ProviderRef identifies the group in its provider's own API. Discovery
-// fills in what the nodes' labels and providerIDs reveal, so any field may
-// be empty.
-// +kubebuilder:validation:XValidation:rule="(has(self.awsEKS)?1:0)+(has(self.awsASG)?1:0)+(has(self.linodeLKE)?1:0)<=1",message="only one providerRef variant may be set"
-type ProviderRef struct {
-	// awsEKS identifies an EKS managed node group.
-	// +optional
-	AWSEKS *AWSEKSNodeGroupRef `json:"awsEKS,omitempty"`
-	// awsASG identifies a self-managed AWS Auto Scaling group.
-	// +optional
-	AWSASG *AWSAutoScalingGroupRef `json:"awsASG,omitempty"`
-	// linodeLKE identifies a Linode LKE node pool.
-	// +optional
-	LinodeLKE *LinodeLKEPoolRef `json:"linodeLKE,omitempty"`
-}
-
-// AWSEKSNodeGroupRef identifies an EKS managed node group.
-type AWSEKSNodeGroupRef struct {
-	// clusterName is the EKS cluster's name.
-	// +optional
-	ClusterName string `json:"clusterName,omitempty"`
-	// nodeGroupName is the managed node group's name.
-	// +optional
-	NodeGroupName string `json:"nodeGroupName,omitempty"`
-	// region is the AWS region the cluster runs in.
-	// +optional
-	Region string `json:"region,omitempty"`
-}
-
-// AWSAutoScalingGroupRef identifies a self-managed AWS Auto Scaling group.
-type AWSAutoScalingGroupRef struct {
-	// asgName is the Auto Scaling group's name.
-	// +optional
-	ASGName string `json:"asgName,omitempty"`
-	// region is the AWS region the group runs in.
-	// +optional
-	Region string `json:"region,omitempty"`
-}
-
-// LinodeLKEPoolRef identifies a Linode LKE node pool.
-type LinodeLKEPoolRef struct {
-	// clusterID is the LKE cluster's ID.
-	// +optional
-	ClusterID string `json:"clusterID,omitempty"`
-	// poolID is the node pool's ID.
-	// +optional
-	PoolID string `json:"poolID,omitempty"`
 }
 
 // DrainPolicy controls how nodes in this group are cordoned/drained.
@@ -371,7 +299,6 @@ type NodeProgress struct {
 // +kubebuilder:printcolumn:name="Upgraded",type=integer,JSONPath=`.status.upgradedNodes`
 // +kubebuilder:printcolumn:name="Nodes",type=integer,JSONPath=`.status.totalNodes`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
-// +kubebuilder:printcolumn:name="Provider",type=string,JSONPath=`.spec.provider`,priority=1
 // +kubebuilder:printcolumn:name="Stage",type=string,JSONPath=`.status.stage`,priority=1
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 

@@ -151,9 +151,7 @@ func tracksMembership(ng *upgradev1alpha1.NodeGroupUpgrade) bool {
 //     uncordoned (if it still exists) so it is not left unschedulable.
 //     Once its adapter has it, though, its upgrade may be running on the
 //     host, so the entry is kept until the batch ends and the node is
-//     verified and uncordoned as usual. Under Replace, deleting the node
-//     is how the upgrade happens, so an in-flight entry is kept for
-//     PollBatch to see the deletion.
+//     verified and uncordoned as usual.
 //   - An unfinished node that no longer exists is dropped too, even before
 //     spec.nodes catches up, so its batch does not error on it forever.
 //   - A control-plane node that joins once the components stage is over
@@ -167,16 +165,11 @@ func (r *NodeGroupUpgradeReconciler) syncMembership(ctx context.Context, ng *upg
 	for _, n := range ng.Spec.Nodes {
 		inSpec[n] = true
 	}
-	replace := ng.Spec.Strategy == upgradev1alpha1.StrategyReplace
 
 	changed := false
 	kept := make([]upgradev1alpha1.NodeProgress, 0, len(ng.Status.NodeProgress))
 	for _, np := range ng.Status.NodeProgress {
 		inFlight := np.StartedAt != nil && np.CompletedAt == nil
-		if inFlight && replace {
-			kept = append(kept, np)
-			continue
-		}
 
 		exists := true
 		if np.CompletedAt == nil || !inSpec[np.Name] {

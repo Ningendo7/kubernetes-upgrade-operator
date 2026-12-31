@@ -64,7 +64,7 @@ func newUpgradingTestReconciler(t *testing.T, ng *upgradev1alpha1.NodeGroupUpgra
 func TestHandleAdapterError_NotImplemented_PausesAndEmitsEvent(t *testing.T) {
 	ng := &upgradev1alpha1.NodeGroupUpgrade{
 		Name: "ng-1",
-		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: upgradev1alpha1.ProviderAWSEKSManagedNodeGroup},
+		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{Provider: upgradev1alpha1.ProviderKubeadm},
 	}
 	recorder := events.NewFakeRecorder(10)
 	r := newUpgradingTestReconciler(t, ng, recorder)
@@ -131,9 +131,6 @@ type recordingAdapter struct {
 }
 
 func (f *recordingAdapter) Type() upgradev1alpha1.ProviderType { return f.providerType }
-func (f *recordingAdapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
-	return true
-}
 func (f *recordingAdapter) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
 	return true, "", nil
 }
@@ -976,7 +973,6 @@ func (f *inProgressAdapter) PollBatch(_ context.Context, _ provider.UpgradeConte
 func TestUpgrading_NodeDownMidUpgradeTimesOut(t *testing.T) {
 	ctx := context.Background()
 	ng := pendingBatchGroup("w2")
-	ng.Spec.Strategy = upgradev1alpha1.StrategyInPlace
 	ng.Status.NodeProgress[0].Phase = "Upgrading"
 	node := readyNode("w2", "v1.30.14")
 	node.Status.Conditions[0].Status = corev1.ConditionFalse
@@ -1034,7 +1030,6 @@ func TestUpgrading_NodeDownMidUpgradeTimesOut(t *testing.T) {
 func TestUpgrading_NodeDeletedMidUpgradeIsDropped(t *testing.T) {
 	ctx := context.Background()
 	ng := pendingBatchGroup("w2")
-	ng.Spec.Strategy = upgradev1alpha1.StrategyInPlace
 	ng.Spec.Nodes = []string{"w1", "w2"}
 	ng.Status.NodeProgress[0].Phase = progressUpgrading
 	done := metav1.Now()

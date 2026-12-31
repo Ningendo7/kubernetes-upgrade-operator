@@ -87,8 +87,8 @@ type KubernetesUpgradeSpec struct {
 	// groupOverrides lets you tweak a specific *discovered* node group
 	// (matched by groupName) without hand-authoring the whole child object.
 	// At most one override per group. batchSize, maxUnavailable and pause
-	// take effect on a running group as defaults do; strategy and skip
-	// cannot change once the upgrade has started.
+	// take effect on a running group as defaults do; skip cannot change
+	// once the upgrade has started.
 	// +kubebuilder:validation:MaxItems=64
 	// +listType=map
 	// +listMapKey=groupName
@@ -160,12 +160,6 @@ type NodeGroupOverride struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +required
 	GroupName string `json:"groupName,omitempty"`
-	// strategy overrides how the group's nodes are upgraded. Setting it also
-	// confirms a group whose provider was only guessed (heuristic=true).
-	// A strategy the group's provider cannot carry out, or Replace for the
-	// control plane, fails the upgrade before any node is touched.
-	// +optional
-	Strategy *NodeGroupStrategy `json:"strategy,omitempty"`
 	// maxUnavailable overrides spec.defaults.maxUnavailable for this group.
 	// +optional
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
@@ -297,12 +291,11 @@ type KubernetesUpgradeStatus struct {
 
 	// excludedNodes counts, by reason, the nodes in scope that no group
 	// holds because the operator cannot upgrade them: a node that does not
-	// run Linux, where the executor's Jobs cannot run, a virtual kubelet,
-	// which has no host, and an EKS Fargate node, which AWS replaces. They
-	// keep their version. The upgrade fails at discovery when its target
+	// run Linux, where the executor's Jobs cannot run, and a virtual
+	// kubelet, which has no host. They keep their version. The upgrade fails at discovery when its target
 	// would leave one, or any other worker it leaves out, further behind
 	// the control plane than a kubelet may be.
-	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:MaxItems=2
 	// +listType=map
 	// +listMapKey=reason
 	// +optional
@@ -363,12 +356,9 @@ type DiscoveredGroupStatus struct {
 	// +kubebuilder:validation:MaxLength=253
 	// +required
 	Name string `json:"name,omitempty"`
-	// provider is the provider the group's nodes were classified as.
+	// provider is the adapter that upgrades the group's nodes.
 	// +required
 	Provider ProviderType `json:"provider,omitempty"`
-	// strategy is how the group's nodes are upgraded.
-	// +required
-	Strategy NodeGroupStrategy `json:"strategy,omitempty"`
 	// role says whether the group holds control-plane or worker nodes.
 	// +required
 	Role NodeGroupRole `json:"role,omitempty"`
@@ -381,15 +371,6 @@ type DiscoveredGroupStatus struct {
 	// childRefName is the name of the group's NodeGroupUpgrade.
 	// +optional
 	ChildRefName string `json:"childRefName,omitempty"`
-	// heuristic is true when this group's provider classification is a
-	// best-effort guess rather than a confident signal (e.g. a node with an
-	// AWS providerID but no EKS node-group label could be a self-managed
-	// ASG or a manually kubeadm-joined instance on AWS hardware). Review
-	// groups with heuristic=true and consider the
-	// upgrade.ningendo7.github.io/provider-override annotation if the
-	// guessed provider is wrong for your environment.
-	// +optional
-	Heuristic bool `json:"heuristic,omitempty"`
 }
 
 // MaintenanceWindow is when an upgrade may start batches of nodes.
@@ -438,7 +419,7 @@ type TimeWindow struct {
 }
 
 // ExclusionReason says why discovery leaves a node out of every group.
-// +kubebuilder:validation:Enum=NotLinux;VirtualKubelet;Fargate
+// +kubebuilder:validation:Enum=NotLinux;VirtualKubelet
 type ExclusionReason string
 
 const (
@@ -448,9 +429,6 @@ const (
 	// ExclusionVirtualKubelet is a virtual kubelet, labelled
 	// type=virtual-kubelet or tainted virtual-kubelet.io/provider.
 	ExclusionVirtualKubelet ExclusionReason = "VirtualKubelet"
-	// ExclusionFargate is an EKS Fargate node, labelled
-	// eks.amazonaws.com/compute-type=fargate.
-	ExclusionFargate ExclusionReason = "Fargate"
 )
 
 // ExcludedNodes counts the nodes discovery left out for one reason.
@@ -477,7 +455,6 @@ type ExcludedNodes struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be no more than 63 characters: it is the value of a label on the upgrade's NodeGroupUpgrades"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName) : []) && (has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy) : []))",message="groupOverrides[].strategy cannot change once the upgrade has started: it would change how groups already part way through are upgraded"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o, has(o.skip) && o.skip).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides) ? oldSelf.spec.groupOverrides.filter(o, has(o.skip) && o.skip).map(o, o.groupName) : []))",message="groupOverrides[].skip cannot change once the upgrade has started: delete the upgrade and create it again with the group skipped"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase == 'Pending' || ((has(self.spec.safety) && has(self.spec.safety.skipEtcdSnapshot) && self.spec.safety.skipEtcdSnapshot) == (has(oldSelf.spec.safety) && has(oldSelf.spec.safety.skipEtcdSnapshot) && oldSelf.spec.safety.skipEtcdSnapshot))",message="safety.skipEtcdSnapshot cannot change once the upgrade has started"
 

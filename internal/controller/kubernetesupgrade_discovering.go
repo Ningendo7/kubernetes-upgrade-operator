@@ -44,10 +44,9 @@ import (
 )
 
 const (
-	fieldOwner             = "kubernetesupgrade-controller"
-	parentLabelKey         = "upgrade.ningendo7.github.io/kubernetesupgrade"
-	groupLabelKey          = "upgrade.ningendo7.github.io/node-group"
-	pausedReasonAnnotation = "upgrade.ningendo7.github.io/paused-reason"
+	fieldOwner     = "kubernetesupgrade-controller"
+	parentLabelKey = "upgrade.ningendo7.github.io/kubernetesupgrade"
+	groupLabelKey  = "upgrade.ningendo7.github.io/node-group"
 )
 
 func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, ku *upgradev1alpha1.KubernetesUpgrade) (ctrl.Result, error) {
@@ -58,7 +57,7 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 		return ctrl.Result{}, err
 	}
 
-	groups, err := r.discoverGroups(ctx, ku, nodes.Items)
+	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("discovering node groups: %w", err)
 	}
@@ -175,8 +174,8 @@ func (r *KubernetesUpgradeReconciler) reconcileDiscovering(ctx context.Context, 
 
 // cannotStart returns why ku cannot be acted on at all, or "": a spec its
 // schema could not refuse when it was written (see invalidSpec), nothing
-// to upgrade (see nothingToUpgrade), or a strategy override a group's
-// provider cannot carry out (see unsupportedStrategy).
+// to upgrade (see nothingToUpgrade), a group too large to hold (see
+// oversized), or a group no registered adapter upgrades (see noAdapter).
 func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.KubernetesUpgrade, groups []upgrade.DiscoveredGroup) string {
 	if msg := invalidSpec(ku); msg != "" {
 		return msg
@@ -196,10 +195,6 @@ func (r *KubernetesUpgradeReconciler) cannotStart(ku *upgradev1alpha1.Kubernetes
 			continue
 		}
 		if msg := r.noAdapter(group); msg != "" {
-			return msg
-		}
-		override := findOverride(ku.Spec.GroupOverrides, group.Name)
-		if msg := r.unsupportedStrategy(group, override); msg != "" {
 			return msg
 		}
 	}
@@ -244,40 +239,8 @@ func (r *KubernetesUpgradeReconciler) noAdapter(group upgrade.DiscoveredGroup) s
 	if _, ok := r.Adapters.Get(group.Provider); ok {
 		return ""
 	}
-	msg := fmt.Sprintf("node group %q is %s, which this operator cannot upgrade yet. Leave it out with "+
+	return fmt.Sprintf("node group %q is %s, which this operator cannot upgrade yet. Leave it out with "+
 		"spec.groupOverrides (skip: true) or spec.scope.nodeSelector", group.Name, group.Provider)
-	if group.Provider == upgradev1alpha1.ProviderAWSAutoScalingGroup {
-		msg += fmt.Sprintf(". If kubeadm set up its nodes, annotate each with %s=%s",
-			upgrade.ProviderOverrideAnnotation, upgradev1alpha1.ProviderKubeadm)
-	}
-	return msg
-}
-
-// unsupportedStrategy returns why group cannot be upgraded with the
-// strategy its override asks for, or "". Falling back to another strategy
-// instead would upgrade the group in a way nobody chose.
-func (r *KubernetesUpgradeReconciler) unsupportedStrategy(group upgrade.DiscoveredGroup,
-	override *upgradev1alpha1.NodeGroupOverride) string {
-	if override == nil || override.Strategy == nil {
-		return ""
-	}
-	requested := *override.Strategy
-	if group.Role == upgradev1alpha1.RoleControlPlane {
-		if requested != upgradev1alpha1.StrategyInPlace {
-			return fmt.Sprintf("spec.groupOverrides[%s]: strategy %s is not allowed for the control plane, "+
-				"which is always upgraded InPlace", override.GroupName, requested)
-		}
-		return ""
-	}
-	if r.Adapters == nil {
-		return ""
-	}
-	adapter, ok := r.Adapters.Get(group.Provider)
-	if !ok || adapter.SupportsStrategy(requested) {
-		return ""
-	}
-	return fmt.Sprintf("spec.groupOverrides[%s]: strategy %s is not supported for %s groups",
-		override.GroupName, requested, group.Provider)
 }
 
 // nothingToUpgrade returns why ku has no node group to upgrade, or "".
@@ -476,12 +439,10 @@ func discoveredStatus(group upgrade.DiscoveredGroup, child *upgradev1alpha1.Node
 	return upgradev1alpha1.DiscoveredGroupStatus{
 		Name:         group.Name,
 		Provider:     group.Provider,
-		Strategy:     child.Spec.Strategy,
 		Role:         group.Role,
 		Phase:        string(child.Status.Phase),
 		NodeCount:    int32(len(group.Nodes)),
 		ChildRefName: child.Name,
-		Heuristic:    group.Heuristic,
 	}
 }
 
@@ -505,7 +466,7 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 	if err != nil {
 		return false, "", err
 	}
-	groups, err := r.discoverGroups(ctx, ku, nodes.Items)
+	groups, err := upgrade.DiscoverGroups(nodes.Items, ku.Spec.Scope)
 	if err != nil {
 		return false, "", fmt.Errorf("discovering node groups: %w", err)
 	}
@@ -582,10 +543,6 @@ func (r *KubernetesUpgradeReconciler) refreshMembership(ctx context.Context, ku 
 		targetVersion, err := groupTarget(nodes.Items, group, hopTarget)
 		if err != nil {
 			return changed, "", err
-		}
-		// A group that appears mid-upgrade was not there for cannotStart.
-		if msg := r.unsupportedStrategy(group, override); msg != "" {
-			return changed, msg, nil
 		}
 		child := buildDesiredChild(ku, group, targetVersion, override, ku.Spec.Defaults)
 		checking, failure, err := r.preflightJoined(ctx, child, group.Nodes)
@@ -725,8 +682,7 @@ func (r *KubernetesUpgradeReconciler) applyChild(ctx context.Context, child *upg
 // node-ready and control-plane health timeouts (from the next check, so a
 // shorter one already passed fails the group). The rest of a running child
 // is left alone: its nodes are kept in step separately, its hold is the
-// phase's to clear, and its strategy cannot change once the upgrade has
-// started.
+// phase's to clear.
 func copyTunables(child, desired *upgradev1alpha1.NodeGroupUpgrade) bool {
 	before := child.Spec.DeepCopy()
 	child.Spec.BatchSize = desired.Spec.BatchSize
@@ -750,8 +706,6 @@ func buildDesiredChild(
 		TargetVersion: targetVersion,
 		Role:          group.Role,
 		Provider:      group.Provider,
-		Strategy:      upgrade.ResolveStrategy(group, override),
-		ProviderRef:   group.ProviderRef,
 		Nodes:         group.Nodes,
 		Hold:          true,
 	}
@@ -794,24 +748,7 @@ func buildDesiredChild(
 		spec.ControlPlaneHealthTimeoutSeconds = ptr.To(int32(upgradev1alpha1.DefaultControlPlaneHealthTimeoutSeconds))
 	}
 
-	// A heuristically-classified group (see pkg/upgrade.DiscoverGroups) got
-	// its provider guessed with low confidence - e.g. a bare AWS
-	// providerID could be a real self-managed ASG, or just a plain EC2
-	// instance manually kubeadm-joined. Since the resolved Strategy could
-	// be wrong AND destructive (Replace), such a group fails closed:
-	// paused by default until a human either fixes the classification
-	// (the provider-override annotation) or explicitly confirms intent by
-	// setting groupOverrides[].strategy for this specific group. Any other
-	// override field (batchSize, pause, etc.) does NOT count as
-	// confirmation - it doesn't mean anyone actually looked at the
-	// provider guess.
-	explicitlyConfirmed := override != nil && override.Strategy != nil
-	forcePause := group.Heuristic && !explicitlyConfirmed
-
-	switch {
-	case forcePause:
-		spec.Paused = true
-	case override != nil && override.Pause != nil:
+	if override != nil && override.Pause != nil {
 		spec.Paused = *override.Pause
 	}
 
@@ -825,14 +762,6 @@ func buildDesiredChild(
 		Spec: spec,
 	}
 
-	if forcePause {
-		child.Annotations = map[string]string{
-			pausedReasonAnnotation: "heuristic classification: this group's provider was guessed with low confidence " +
-				"(see status.discoveredGroups[].heuristic on the parent KubernetesUpgrade). Confirm intent via " +
-				"spec.groupOverrides[].strategy for this group, or resolve the ambiguity directly with the " +
-				"upgrade.ningendo7.github.io/provider-override annotation on the affected nodes.",
-		}
-	}
 	child.TypeMeta = metav1.TypeMeta{
 		APIVersion: upgradev1alpha1.GroupVersion.String(),
 		Kind:       "NodeGroupUpgrade",
@@ -877,10 +806,8 @@ func (r *KubernetesUpgradeReconciler) pruneOrphanedChildren(
 	return nil
 }
 
-// childName names a group's NodeGroupUpgrade. Group names come from node
-// labels, which allow characters an object name does not (an EKS node group
-// may be named "batch_pool"). A name that lowercasing alone makes valid is
-// kept as it always was, so an upgrade in progress still finds its
+// childName names a group's NodeGroupUpgrade, always as a valid object
+// name. A name that lowercasing alone makes valid is kept as it is, so an upgrade in progress still finds its
 // children; any other has those characters replaced and ends in a hash of
 // the original, so two groups that differ only in them stay apart.
 func childName(parentName, groupName string) string {
@@ -920,26 +847,6 @@ func truncateLabelValue(s string) string {
 // one of its children, and copying every Node each time allocates in
 // proportion to the cluster (about 3 MB per 1,000 Nodes). Callers must not
 // modify what it returns: the Nodes are the cache's own.
-// discoverGroups classifies the nodes into groups. Whether kubeadm set the
-// cluster up is read from the API server on each call, never from the
-// cache: the operator may read that one ConfigMap and no other, so it
-// cannot watch ConfigMaps.
-func (r *KubernetesUpgradeReconciler) discoverGroups(
-	ctx context.Context,
-	ku *upgradev1alpha1.KubernetesUpgrade,
-	nodes []corev1.Node,
-) ([]upgrade.DiscoveredGroup, error) {
-	reader := r.APIReader
-	if reader == nil {
-		reader = r.Client
-	}
-	kubeadmCluster, err := upgrade.IsKubeadmCluster(ctx, reader)
-	if err != nil {
-		return nil, err
-	}
-	return upgrade.DiscoverGroups(nodes, ku.Spec.Scope, kubeadmCluster)
-}
-
 func (r *KubernetesUpgradeReconciler) listNodesReadOnly(ctx context.Context) (corev1.NodeList, error) {
 	var nodes corev1.NodeList
 	if err := r.List(ctx, &nodes, client.UnsafeDisableDeepCopy); err != nil {

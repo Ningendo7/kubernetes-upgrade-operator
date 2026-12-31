@@ -92,18 +92,13 @@ type Adapter interface {
 	// Type identifies which ProviderType this adapter handles.
 	Type() upgradev1alpha1.ProviderType
 
-	// SupportsStrategy reports whether this adapter can execute the given
-	// strategy at all (e.g. a managed-node-group adapter only supports
-	// Replace, never InPlace).
-	SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool
-
 	// Precheck reports whether the group is in a state where a batch can
-	// safely begin (e.g. control-plane health, cloud API reachability).
+	// safely begin (e.g. control-plane health, etcd quorum).
 	Precheck(ctx context.Context, uc UpgradeContext) (ready bool, reason string, err error)
 
 	// BeginBatch starts upgrading the given batch of already-drained
-	// nodes. It should return quickly (e.g. after creating a Job or
-	// calling a cloud API) rather than blocking until the batch finishes.
+	// nodes. It should return quickly (e.g. after creating a Job) rather
+	// than blocking until the batch finishes.
 	BeginBatch(ctx context.Context, uc UpgradeContext, batch []corev1.Node) error
 
 	// PollBatch reports current progress for a batch previously started
@@ -119,7 +114,7 @@ type Adapter interface {
 	Verify(ctx context.Context, uc UpgradeContext) (verified bool, reason string, err error)
 }
 
-// StagedControlPlane is implemented by adapters that upgrade an InPlace
+// StagedControlPlane is implemented by adapters that upgrade a
 // control-plane group in two passes (see upgradev1alpha1.UpgradeStage):
 // first the control-plane components on every node, then each node's
 // kubelet. Their BeginBatch, PollBatch and Verify act on the stage in

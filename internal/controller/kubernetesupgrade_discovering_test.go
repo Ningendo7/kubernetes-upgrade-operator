@@ -41,64 +41,6 @@ import (
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 )
 
-// TestUnsupportedStrategy_RefusesWhatTheProviderCannotDo: an override
-// that the group's adapter cannot carry out, or Replace for the control
-// plane, must stop the upgrade rather than fall back to another strategy
-// nobody chose.
-func TestUnsupportedStrategy_RefusesWhatTheProviderCannotDo(t *testing.T) {
-	registry := provider.NewRegistry()
-	for _, pt := range []upgradev1alpha1.ProviderType{
-		upgradev1alpha1.ProviderKubeadm,
-		upgradev1alpha1.ProviderGeneric,
-		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup,
-	} {
-		registry.Register(&fakeAdapter{providerType: pt})
-	}
-	override := func(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupOverride {
-		return &upgradev1alpha1.NodeGroupOverride{GroupName: "pool", Strategy: &s}
-	}
-	worker := func(p upgradev1alpha1.ProviderType) upgrade.DiscoveredGroup {
-		return upgrade.DiscoveredGroup{Name: "pool", Role: upgradev1alpha1.RoleWorker, Provider: p}
-	}
-	for _, tc := range []struct {
-		name     string
-		group    upgrade.DiscoveredGroup
-		override *upgradev1alpha1.NodeGroupOverride
-		want     string
-	}{
-		{
-			name:     "control plane replaced",
-			group:    upgrade.DiscoveredGroup{Name: "pool", Role: upgradev1alpha1.RoleControlPlane, Provider: upgradev1alpha1.ProviderKubeadm},
-			override: override(upgradev1alpha1.StrategyReplace),
-			want:     "spec.groupOverrides[pool]: strategy Replace is not allowed for the control plane, which is always upgraded InPlace",
-		},
-		{
-			name:     "kubeadm replaced",
-			group:    worker(upgradev1alpha1.ProviderKubeadm),
-			override: override(upgradev1alpha1.StrategyReplace),
-			want:     "spec.groupOverrides[pool]: strategy Replace is not supported for Kubeadm groups",
-		},
-		{
-			name:     "EKS managed node group in place",
-			group:    worker(upgradev1alpha1.ProviderAWSEKSManagedNodeGroup),
-			override: override(upgradev1alpha1.StrategyInPlace),
-			want:     "spec.groupOverrides[pool]: strategy InPlace is not supported for AWSEKSManagedNodeGroup groups",
-		},
-		{name: "ASG in place", group: worker(upgradev1alpha1.ProviderAWSAutoScalingGroup), override: override(upgradev1alpha1.StrategyInPlace)},
-		{name: "generic in place", group: worker(upgradev1alpha1.ProviderGeneric), override: override(upgradev1alpha1.StrategyInPlace)},
-		{name: "no strategy override", group: worker(upgradev1alpha1.ProviderGeneric), override: &upgradev1alpha1.NodeGroupOverride{GroupName: "pool"}},
-		{name: "no override", group: worker(upgradev1alpha1.ProviderKubeadm)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &KubernetesUpgradeReconciler{Adapters: registry}
-			if got := r.unsupportedStrategy(tc.group, tc.override); got != tc.want {
-				t.Errorf("got %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 // TestNoAdapter_RefusesProvidersTheManagerCannotUpgrade: the manager
 // registers only the providers it can upgrade. A group of any other must
 // stop the upgrade before any node is touched, saying how to leave it out,
@@ -107,20 +49,12 @@ func TestNoAdapter_RefusesProvidersTheManagerCannotUpgrade(t *testing.T) {
 	registry := provider.NewRegistry()
 	registry.Register(&fakeAdapter{providerType: upgradev1alpha1.ProviderKubeadm})
 	r := &KubernetesUpgradeReconciler{Adapters: registry}
-	for _, p := range []upgradev1alpha1.ProviderType{
-		upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		upgradev1alpha1.ProviderLinodeLKE,
-	} {
+	for _, p := range []upgradev1alpha1.ProviderType{"Other", ""} {
 		group := upgrade.DiscoveredGroup{Name: "pool", Role: upgradev1alpha1.RoleWorker, Provider: p}
 		got := r.noAdapter(group)
 		if !strings.Contains(got, string(p)+", which this operator cannot upgrade yet") ||
 			!strings.Contains(got, "skip: true") {
 			t.Errorf("%s: got %q, want a refusal saying how to leave the group out", p, got)
-		}
-		if wantHint := p == upgradev1alpha1.ProviderAWSAutoScalingGroup; strings.Contains(got,
-			upgrade.ProviderOverrideAnnotation) != wantHint {
-			t.Errorf("%s: %q, want the provider-override hint only for Auto Scaling Groups", p, got)
 		}
 	}
 	if got := r.noAdapter(upgrade.DiscoveredGroup{Name: "workers", Provider: upgradev1alpha1.ProviderKubeadm}); got != "" {
@@ -128,57 +62,9 @@ func TestNoAdapter_RefusesProvidersTheManagerCannotUpgrade(t *testing.T) {
 	}
 }
 
-// TestChildName_AlwaysAValidName: group names come from node labels, which
-// allow characters an object name does not (an EKS node group may be named
-// "batch_pool"), and the API server refuses to create a child named after
-// one.
-// TestDiscoverGroups_KubeadmOnAWS: the AWS cloud provider gives every node
-// of a kubeadm cluster an aws:/// providerID. Where kubeadm-config exists,
-// read past the cache, such nodes are upgraded as kubeadm's; elsewhere they
-// stay an ambiguous Auto Scaling Group that a human has to confirm.
-func TestDiscoverGroups_KubeadmOnAWS(t *testing.T) {
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
-	nodes := []corev1.Node{
-		{Name: "cp-1", Labels: map[string]string{k8sutil.ControlPlaneLabelKey: ""},
-			Spec: corev1.NodeSpec{ProviderID: "aws:///eu-west-1a/i-0123456789abcdef0"}},
-		{Name: "w-1", Spec: corev1.NodeSpec{ProviderID: "aws:///eu-west-1a/i-0fedcba9876543210"}},
-	}
-	kubeadmConfig := &corev1.ConfigMap{Name: upgrade.KubeadmConfigName, Namespace: upgrade.KubeadmConfigNamespace}
-	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "upgrade"}
-
-	for _, tc := range []struct {
-		name          string
-		apiObjects    []client.Object
-		wantProvider  upgradev1alpha1.ProviderType
-		wantHeuristic bool
-	}{
-		{"kubeadm cluster", []client.Object{kubeadmConfig}, upgradev1alpha1.ProviderGeneric, false},
-		{"no kubeadm-config", nil, upgradev1alpha1.ProviderAWSAutoScalingGroup, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &KubernetesUpgradeReconciler{
-				// The cache holds no ConfigMaps: the operator cannot watch them.
-				Client:    fake.NewClientBuilder().WithScheme(scheme).Build(),
-				APIReader: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.apiObjects...).Build(),
-			}
-			groups, err := r.discoverGroups(context.Background(), ku, nodes)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(groups) != 2 {
-				t.Fatalf("got %d groups, want 2: %+v", len(groups), groups)
-			}
-			for _, g := range groups {
-				if g.Provider != tc.wantProvider || g.Heuristic != tc.wantHeuristic {
-					t.Errorf("group %s: provider %s, heuristic %v; want %s, %v",
-						g.Name, g.Provider, g.Heuristic, tc.wantProvider, tc.wantHeuristic)
-				}
-			}
-		})
-	}
-}
-
+// TestChildName_AlwaysAValidName: a child's name is always one the API
+// server accepts, whatever the group is called, even one with characters
+// an object name does not allow.
 func TestChildName_AlwaysAValidName(t *testing.T) {
 	for _, tc := range []struct{ parent, group string }{
 		{"ku", "batch_pool"},
@@ -205,94 +91,30 @@ func TestChildName_AlwaysAValidName(t *testing.T) {
 	}
 }
 
-func TestBuildDesiredChild_HeuristicGroupFailsClosed(t *testing.T) {
-	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1",
-	}
+// TestBuildDesiredChild_PausedOnlyByItsOverride: a group is paused when
+// its override says so, and an override that sets something else leaves
+// it running.
+func TestBuildDesiredChild_PausedOnlyByItsOverride(t *testing.T) {
+	ku := &upgradev1alpha1.KubernetesUpgrade{Name: "ku-1"}
 	group := upgrade.DiscoveredGroup{
-		Name:      "ng-1",
-		Role:      upgradev1alpha1.RoleWorker,
-		Provider:  upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		Heuristic: true,
-		Nodes:     []string{"node-1"},
-	}
-
-	child := buildDesiredChild(ku, group, "v1.30.0", nil, nil)
-
-	if !child.Spec.Paused {
-		t.Errorf("expected a heuristically-classified group with no override to be paused by default")
-	}
-	if reason := child.Annotations[pausedReasonAnnotation]; reason == "" {
-		t.Errorf("expected a paused-reason annotation explaining why")
-	}
-}
-
-func TestBuildDesiredChild_HeuristicGroupUnpausedByExplicitStrategyOverride(t *testing.T) {
-	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1",
-	}
-	group := upgrade.DiscoveredGroup{
-		Name:      "ng-1",
-		Role:      upgradev1alpha1.RoleWorker,
-		Provider:  upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		Heuristic: true,
-		Nodes:     []string{"node-1"},
-	}
-	strategy := upgradev1alpha1.StrategyReplace
-	override := &upgradev1alpha1.NodeGroupOverride{
-		GroupName: "ng-1",
-		Strategy:  &strategy,
-	}
-
-	child := buildDesiredChild(ku, group, "v1.30.0", override, nil)
-
-	if child.Spec.Paused {
-		t.Errorf("expected an explicit groupOverrides[].strategy to count as confirmation, not stay paused")
-	}
-	if _, ok := child.Annotations[pausedReasonAnnotation]; ok {
-		t.Errorf("expected no paused-reason annotation once explicitly confirmed")
-	}
-}
-
-func TestBuildDesiredChild_UnrelatedOverrideDoesNotConfirmHeuristic(t *testing.T) {
-	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1",
-	}
-	group := upgrade.DiscoveredGroup{
-		Name:      "ng-1",
-		Role:      upgradev1alpha1.RoleWorker,
-		Provider:  upgradev1alpha1.ProviderAWSAutoScalingGroup,
-		Heuristic: true,
-		Nodes:     []string{"node-1"},
-	}
-	batchSize := int32(2)
-	override := &upgradev1alpha1.NodeGroupOverride{
-		GroupName: "ng-1",
-		BatchSize: &batchSize, // unrelated to the provider/strategy guess
-	}
-
-	child := buildDesiredChild(ku, group, "v1.30.0", override, nil)
-
-	if !child.Spec.Paused {
-		t.Errorf("expected an unrelated override field to NOT count as confirming the heuristic classification")
-	}
-}
-
-func TestBuildDesiredChild_NonHeuristicGroupNotPaused(t *testing.T) {
-	ku := &upgradev1alpha1.KubernetesUpgrade{
-		Name: "ku-1",
-	}
-	group := upgrade.DiscoveredGroup{
-		Name:     "control-plane",
-		Role:     upgradev1alpha1.RoleControlPlane,
+		Name:     "workers",
+		Role:     upgradev1alpha1.RoleWorker,
 		Provider: upgradev1alpha1.ProviderKubeadm,
-		Nodes:    []string{"cp-1"},
+		Nodes:    []string{"w-1"},
 	}
-
-	child := buildDesiredChild(ku, group, "v1.30.0", nil, nil)
-
-	if child.Spec.Paused {
-		t.Errorf("expected a confidently-classified group to not be paused")
+	for _, tc := range []struct {
+		name     string
+		override *upgradev1alpha1.NodeGroupOverride
+		want     bool
+	}{
+		{"no override", nil, false},
+		{"another setting", &upgradev1alpha1.NodeGroupOverride{GroupName: "workers", BatchSize: ptr.To(int32(2))}, false},
+		{"pause", &upgradev1alpha1.NodeGroupOverride{GroupName: "workers", Pause: ptr.To(true)}, true},
+		{"unpause", &upgradev1alpha1.NodeGroupOverride{GroupName: "workers", Pause: ptr.To(false)}, false},
+	} {
+		if got := buildDesiredChild(ku, group, "v1.30.0", tc.override, nil).Spec.Paused; got != tc.want {
+			t.Errorf("%s: paused %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -325,12 +147,12 @@ func TestBuildDesiredChild_PassesTheDrainDefaultsOn(t *testing.T) {
 // for the next hop, and nothing else of the running group changes.
 func TestCopyTunables(t *testing.T) {
 	child := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
-		TargetVersion: "v1.31.14", Strategy: upgradev1alpha1.StrategyInPlace, Nodes: []string{"w-1"}, Hold: false,
+		TargetVersion: "v1.31.14", Nodes: []string{"w-1"}, Hold: false,
 		BatchSize: ptr.To(int32(1)),
 		Drain:     upgradev1alpha1.DrainPolicy{GracePeriodSeconds: ptr.To(int32(30))},
 	}}
 	desired := &upgradev1alpha1.NodeGroupUpgrade{Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
-		TargetVersion: "v1.32.0", Strategy: upgradev1alpha1.StrategyReplace, Nodes: []string{"w-1", "w-2"}, Hold: true,
+		TargetVersion: "v1.32.0", Nodes: []string{"w-1", "w-2"}, Hold: true,
 		MaxUnavailable:                   ptr.To(intstr.FromString("50%")),
 		NodeReadyTimeoutSeconds:          ptr.To(int32(60)),
 		ControlPlaneHealthTimeoutSeconds: ptr.To(int32(120)),
@@ -343,7 +165,7 @@ func TestCopyTunables(t *testing.T) {
 		t.Fatal("expected a change to be reported")
 	}
 	want := upgradev1alpha1.NodeGroupUpgradeSpec{
-		TargetVersion: "v1.31.14", Strategy: upgradev1alpha1.StrategyInPlace, Nodes: []string{"w-1"}, Hold: false,
+		TargetVersion: "v1.31.14", Nodes: []string{"w-1"}, Hold: false,
 		MaxUnavailable:                   ptr.To(intstr.FromString("50%")),
 		NodeReadyTimeoutSeconds:          ptr.To(int32(60)),
 		ControlPlaneHealthTimeoutSeconds: ptr.To(int32(120)),

@@ -460,8 +460,8 @@ func (r *KubernetesUpgradeReconciler) failEtcdSnapshot(ctx context.Context, ku *
 }
 
 // nextPhaseAfterPrechecks skips ControlPlaneUpgrade entirely when this
-// step has no control-plane group - e.g. a pure EKS/LKE cluster, where
-// control-plane nodes aren't visible Node objects at all.
+// step has no control-plane group - e.g. a spec.scope.nodeSelector that
+// leaves the control plane out.
 func nextPhaseAfterPrechecks(groups []upgradev1alpha1.DiscoveredGroupStatus) upgradev1alpha1.KubernetesUpgradePhase {
 	for _, g := range groups {
 		if g.Role == upgradev1alpha1.RoleControlPlane {

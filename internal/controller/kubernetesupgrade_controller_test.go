@@ -212,10 +212,9 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 					Name: "discovery-worker-1",
 				},
 				{
-					// AWS providerID + EKS nodegroup label -> AWSEKSManagedNodeGroup, group "eks-ng-1".
-					Name:   "discovery-eks-1",
-					Labels: map[string]string{upgrade.EKSNodeGroupLabel: "ng-1"},
-					Spec:   corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-0123456789abcdef0"},
+					// A cloud providerID changes nothing -> Kubeadm, Worker, group "workers".
+					Name: "discovery-worker-2",
+					Spec: corev1.NodeSpec{ProviderID: "aws:///us-east-1a/i-0123456789abcdef0"},
 				},
 				// Nodes the operator cannot upgrade, which no group holds.
 				{
@@ -225,12 +224,6 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				{
 					Name:   "discovery-virtual-1",
 					Labels: map[string]string{"type": "virtual-kubelet"},
-				},
-				{
-					Name: "discovery-fargate-1",
-					Labels: map[string]string{upgrade.EKSComputeTypeLabel: "fargate",
-						upgrade.EKSNodeGroupLabel: "ng-1"},
-					Spec: corev1.NodeSpec{ProviderID: "aws:///us-east-1a/fargate-ip-10-0-0-1"},
 				},
 			}
 
@@ -263,7 +256,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 					return 0
 				}
 				return len(got.Status.DiscoveredGroups)
-			}, 30*time.Second, 250*time.Millisecond).Should(Equal(3))
+			}, 30*time.Second, 250*time.Millisecond).Should(Equal(2))
 
 			var final upgradev1alpha1.KubernetesUpgrade
 			Expect(k8sClient.Get(ctx, key, &final)).To(Succeed())
@@ -277,34 +270,29 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			Expect(ok).To(BeTrue(), "expected a control-plane group")
 			Expect(cp.Provider).To(Equal(upgradev1alpha1.ProviderKubeadm))
 			Expect(cp.Role).To(Equal(upgradev1alpha1.RoleControlPlane))
-			Expect(cp.Strategy).To(Equal(upgradev1alpha1.StrategyInPlace))
+			Expect(cp.NodeCount).To(Equal(int32(1)))
 
 			workers, ok := byName["workers"]
 			Expect(ok).To(BeTrue(), "expected a workers group")
 			Expect(workers.Provider).To(Equal(upgradev1alpha1.ProviderKubeadm))
-			Expect(workers.Strategy).To(Equal(upgradev1alpha1.StrategyInPlace))
-
-			eks, ok := byName["eks-ng-1"]
-			Expect(ok).To(BeTrue(), "expected an eks-ng-1 group")
-			Expect(eks.Provider).To(Equal(upgradev1alpha1.ProviderAWSEKSManagedNodeGroup))
-			Expect(eks.Strategy).To(Equal(upgradev1alpha1.StrategyReplace))
+			Expect(workers.Role).To(Equal(upgradev1alpha1.RoleWorker))
+			Expect(workers.NodeCount).To(Equal(int32(2)))
 
 			By("confirming a matching NodeGroupUpgrade child exists for each group")
 			var children upgradev1alpha1.NodeGroupUpgradeList
 			Expect(k8sClient.List(ctx, &children,
 				client.MatchingLabels{parentLabelKey: ku.Name},
 			)).To(Succeed())
-			Expect(children.Items).To(HaveLen(3))
+			Expect(children.Items).To(HaveLen(2))
 			for _, child := range children.Items {
-				Expect(child.Spec.Nodes).NotTo(ContainElements("discovery-windows-1", "discovery-virtual-1",
-					"discovery-fargate-1"), "group %s", child.Name)
+				Expect(child.Spec.Nodes).NotTo(ContainElements("discovery-windows-1", "discovery-virtual-1"),
+					"group %s", child.Name)
 			}
 
 			By("confirming status counts the nodes the operator cannot upgrade")
 			Expect(final.Status.ExcludedNodes).To(Equal([]upgradev1alpha1.ExcludedNodes{
 				{Reason: upgradev1alpha1.ExclusionNotLinux, NodeCount: 1, Nodes: []string{"discovery-windows-1"}},
 				{Reason: upgradev1alpha1.ExclusionVirtualKubelet, NodeCount: 1, Nodes: []string{"discovery-virtual-1"}},
-				{Reason: upgradev1alpha1.ExclusionFargate, NodeCount: 1, Nodes: []string{"discovery-fargate-1"}},
 			}))
 		})
 	})
@@ -1214,7 +1202,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 		// Settings that decide what is upgraded or how cannot change under
 		// groups already part way through; the tunables can. Before the
 		// upgrade starts, while it is queued, everything can.
-		It("rejects changing strategy, skip or skipEtcdSnapshot, and accepts the tunables", func() {
+		It("rejects changing skip or skipEtcdSnapshot, and accepts the tunables", func() {
 			major, minor, _ := serverMinor()
 			ku := &upgradev1alpha1.KubernetesUpgrade{
 				Name: "locked-once-started-test",
@@ -1222,7 +1210,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 					TargetVersion: fmt.Sprintf("v%d.%d.0", major, minor+1),
 					Paused:        true,
 					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
-						{GroupName: "pool-a", Strategy: ptr.To(upgradev1alpha1.StrategyInPlace)},
+						{GroupName: "pool-a"},
 						{GroupName: "pool-b", BatchSize: ptr.To(int32(1))},
 					},
 				},
@@ -1248,13 +1236,13 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			editEventually := func(change func(*upgradev1alpha1.KubernetesUpgrade)) {
 				Eventually(func() error { return edit(change) }, 10*time.Second, 250*time.Millisecond).Should(Succeed())
 			}
-			setStrategy := func(s upgradev1alpha1.NodeGroupStrategy) func(*upgradev1alpha1.KubernetesUpgrade) {
-				return func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides[0].Strategy = &s }
+			skip := func(i int, v bool) func(*upgradev1alpha1.KubernetesUpgrade) {
+				return func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides[i].Skip = &v }
 			}
 
 			// Queued: not started yet.
-			editEventually(setStrategy(upgradev1alpha1.StrategyReplace))
-			editEventually(setStrategy(upgradev1alpha1.StrategyInPlace))
+			editEventually(skip(0, false))
+			editEventually(skip(0, true))
 
 			Eventually(func() error {
 				var got upgradev1alpha1.KubernetesUpgrade
@@ -1269,11 +1257,10 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 				name, want string
 				change     func(*upgradev1alpha1.KubernetesUpgrade)
 			}{
-				{"change a strategy", "groupOverrides[].strategy cannot change", setStrategy(upgradev1alpha1.StrategyReplace)},
-				{"drop an override with a strategy", "groupOverrides[].strategy cannot change",
+				{"skip a group", "groupOverrides[].skip cannot change", skip(1, true)},
+				{"stop skipping a group", "groupOverrides[].skip cannot change", skip(0, false)},
+				{"drop an override that skips", "groupOverrides[].skip cannot change",
 					func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides = k.Spec.GroupOverrides[1:] }},
-				{"skip a group", "groupOverrides[].skip cannot change",
-					func(k *upgradev1alpha1.KubernetesUpgrade) { k.Spec.GroupOverrides[1].Skip = ptr.To(true) }},
 				{"skip the etcd snapshot", "safety.skipEtcdSnapshot cannot change",
 					func(k *upgradev1alpha1.KubernetesUpgrade) {
 						k.Spec.Safety = &upgradev1alpha1.SafetyPolicy{SkipEtcdSnapshot: true}
@@ -1427,84 +1414,7 @@ var _ = Describe("KubernetesUpgrade Controller", func() {
 			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
 		})
 	})
-
-	Context("When a Generic-provider group requests strategy=Replace", func() {
-
-		ctx := context.Background()
-
-		currentServerVersion := func() string {
-			discoveryClient, err := discovery.NewDiscoveryClientForConfig(cfg)
-			Expect(err).NotTo(HaveOccurred())
-			serverVersion, err := discoveryClient.ServerVersion()
-			Expect(err).NotTo(HaveOccurred())
-			return serverVersion.GitVersion
-		}
-
-		computeTargetVersion := func() string {
-			current, err := k8sutil.ParseVersion(currentServerVersion())
-			Expect(err).NotTo(HaveOccurred())
-			return fmt.Sprintf("v%d.%d.0", int64(current.Major()), int64(current.Minor())+1)
-		}
-
-		createGenericNode := func(name string) {
-			node := &corev1.Node{
-				Name: name,
-				Spec: corev1.NodeSpec{ProviderID: "unknown-cloud://" + name},
-			}
-			Expect(k8sClient.Create(ctx, node)).To(Succeed())
-			node.Status = corev1.NodeStatus{
-				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
-				// This group's own current version drives how far
-				// upgrade.NextGroupTarget lets it move in one pass - match
-				// the apiserver's version, same baseline computeTargetVersion
-				// bumps one minor above, so this stays the single-hop case
-				// these tests are actually exercising.
-				NodeInfo: corev1.NodeSystemInfo{KubeletVersion: currentServerVersion()},
-			}
-			Expect(k8sClient.Status().Update(ctx, node)).To(Succeed())
-			DeferCleanup(func() {
-				Expect(k8sClient.Delete(ctx, node)).To(Succeed())
-			})
-		}
-
-		// Deleting a Node object does nothing to the machine behind it, so a
-		// generic group cannot be replaced. Falling back to InPlace instead
-		// would upgrade the group in a way nobody chose.
-		It("fails the upgrade before creating any group, naming the override", func() {
-			createGenericNode("generic-replace-1")
-
-			ku := &upgradev1alpha1.KubernetesUpgrade{
-				Name: "generic-replace-test",
-				Spec: upgradev1alpha1.KubernetesUpgradeSpec{
-					TargetVersion: computeTargetVersion(),
-					GroupOverrides: []upgradev1alpha1.NodeGroupOverride{
-						{GroupName: "workers", Strategy: strategyPtr(upgradev1alpha1.StrategyReplace)},
-					},
-				},
-			}
-			Expect(k8sClient.Create(ctx, ku)).To(Succeed())
-			DeferCleanup(func() {
-				Expect(k8sClient.Delete(ctx, ku)).To(Succeed())
-			})
-
-			Eventually(func(g Gomega) {
-				var got upgradev1alpha1.KubernetesUpgrade
-				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ku), &got)).To(Succeed())
-				g.Expect(got.Status.Phase).To(Equal(upgradev1alpha1.PhaseFailed))
-				g.Expect(got.Status.Message).To(Equal(
-					"spec.groupOverrides[workers]: strategy Replace is not supported for Generic groups"))
-			}, 30*time.Second, 250*time.Millisecond).Should(Succeed())
-
-			var children upgradev1alpha1.NodeGroupUpgradeList
-			Expect(k8sClient.List(ctx, &children,
-				client.MatchingLabels{parentLabelKey: ku.Name},
-			)).To(Succeed())
-			Expect(children.Items).To(BeEmpty())
-		})
-	})
 })
-
-func strategyPtr(s upgradev1alpha1.NodeGroupStrategy) *upgradev1alpha1.NodeGroupStrategy { return &s }
 
 var _ = Describe("A reconcile pass that never returns", func() {
 	// hangingClient answers a Get only once its context ends, as a request
@@ -1945,21 +1855,20 @@ var _ = Describe("Node membership changes during an upgrade", func() {
 			})
 		})
 
-		It("in a new node group, which is discovered and upgraded", func() {
+		It("with a cloud providerID, and is upgraded with the other workers", func() {
 			runMembershipScenario(membershipScenario{
 				name: "join-w-newgroup", cps: []string{"jwg-cp1"}, ws: []string{"jwg-w1", "jwg-w2"},
 				trigger: func(g Gomega, sim *upgradeSim, v versions) bool {
 					if !sim.awaitingUpgrade(g, "jwg-w1") {
 						return false
 					}
-					// An unrecognized providerID classifies as Generic,
-					// a different group from the existing kubeadm workers.
+					// A providerID does not change the node's group.
 					createTestNode("jwg-g1", false, v.old, "custom://jwg-g1")
 					sim.frozenUntil = time.Now().Add(3 * time.Second)
 					return true
 				},
 				verify: func(sim *upgradeSim, _ versions) {
-					Expect(sim.started["jwg-g1"]).To(BeTrue(), "node in the new group was never upgraded")
+					Expect(sim.started["jwg-g1"]).To(BeTrue(), "node with a providerID was never upgraded")
 				},
 			})
 		})
@@ -2180,9 +2089,9 @@ func TestCRDs_ListWithTheirState(t *testing.T) {
 			},
 			want: map[string]string{
 				"Role": "ControlPlane", "Phase": "Upgrading", "Target": "v1.37.4", "Upgraded": "2", "Nodes": "3",
-				"Age": "2026-12-01T09:00:00Z", "Provider": "Kubeadm", "Stage": "Kubelet", "Message": "Upgrading cp-3",
+				"Age": "2026-12-01T09:00:00Z", "Stage": "Kubelet", "Message": "Upgrading cp-3",
 			},
-			wide: []string{"Provider", "Stage", "Message"},
+			wide: []string{"Stage", "Message"},
 		},
 	}
 	for _, tc := range cases {

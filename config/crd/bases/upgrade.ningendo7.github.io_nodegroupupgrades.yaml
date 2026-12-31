@@ -35,10 +35,6 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
-    - jsonPath: .spec.provider
-      name: Provider
-      priority: 1
-      type: string
     - jsonPath: .status.stage
       name: Stage
       priority: 1
@@ -237,77 +233,20 @@ spec:
               paused:
                 description: |-
                   paused halts this group when true. The parent KubernetesUpgrade sets
-                  it from groupOverrides[].pause, and for a group whose provider was
-                  only guessed until someone confirms it.
+                  it from groupOverrides[].pause.
                 type: boolean
               provider:
                 description: provider selects the adapter that upgrades the group's
                   nodes.
                 enum:
                 - Kubeadm
-                - AWSEKSManagedNodeGroup
-                - AWSAutoScalingGroup
-                - LinodeLKE
-                - Generic
                 type: string
-              providerRef:
-                description: |-
-                  providerRef carries provider-specific identifiers. Exactly one variant
-                  should be set, matching Provider.
-                properties:
-                  awsASG:
-                    description: awsASG identifies a self-managed AWS Auto Scaling
-                      group.
-                    properties:
-                      asgName:
-                        description: asgName is the Auto Scaling group's name.
-                        type: string
-                      region:
-                        description: region is the AWS region the group runs in.
-                        type: string
-                    type: object
-                  awsEKS:
-                    description: awsEKS identifies an EKS managed node group.
-                    properties:
-                      clusterName:
-                        description: clusterName is the EKS cluster's name.
-                        type: string
-                      nodeGroupName:
-                        description: nodeGroupName is the managed node group's name.
-                        type: string
-                      region:
-                        description: region is the AWS region the cluster runs in.
-                        type: string
-                    type: object
-                  linodeLKE:
-                    description: linodeLKE identifies a Linode LKE node pool.
-                    properties:
-                      clusterID:
-                        description: clusterID is the LKE cluster's ID.
-                        type: string
-                      poolID:
-                        description: poolID is the node pool's ID.
-                        type: string
-                    type: object
-                type: object
-                x-kubernetes-validations:
-                - message: only one providerRef variant may be set
-                  rule: (has(self.awsEKS)?1:0)+(has(self.awsASG)?1:0)+(has(self.linodeLKE)?1:0)<=1
               role:
                 description: role says whether the group holds control-plane or worker
                   nodes.
                 enum:
                 - ControlPlane
                 - Worker
-                type: string
-              strategy:
-                description: |-
-                  strategy is how the group's nodes are upgraded: in place, or by
-                  replacing each node with a new one.
-                enum:
-                - InPlace
-                - Replace
-                maxLength: 16
                 type: string
               targetVersion:
                 description: targetVersion is always a single-minor-version hop, set
@@ -318,7 +257,6 @@ spec:
             required:
             - provider
             - role
-            - strategy
             - targetVersion
             type: object
           status:

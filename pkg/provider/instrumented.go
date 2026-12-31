@@ -36,8 +36,7 @@ const (
 // instrumentedAdapter wraps an Adapter and records kuo_adapter_operation_*
 // metrics around its operation methods (Precheck, BeginBatch, PollBatch,
 // Verify, and Preflight, SnapshotEtcd and Postcheck when the adapter has
-// them). Type and SupportsStrategy are pure lookups and pass
-// straight through. Every Adapter goes through here automatically - see
+// them). Type is a pure lookup and passes straight through. Every Adapter goes through here automatically - see
 // Registry.Register - so a new provider is instrumented the moment it
 // registers, with no per-adapter code.
 type instrumentedAdapter struct {
@@ -54,10 +53,6 @@ func instrument(a Adapter) Adapter {
 }
 
 func (i *instrumentedAdapter) Type() upgradev1alpha1.ProviderType { return i.inner.Type() }
-
-func (i *instrumentedAdapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
-	return i.inner.SupportsStrategy(s)
-}
 
 // StagesControlPlane passes the optional StagedControlPlane capability
 // through, since the wrapper would otherwise hide it from a type assertion.

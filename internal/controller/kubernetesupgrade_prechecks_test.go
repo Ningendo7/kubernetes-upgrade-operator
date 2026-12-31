@@ -441,9 +441,9 @@ func newPreflightTestReconciler(t *testing.T, adapter *preflightingAdapter) (*Ku
 			Phase: upgradev1alpha1.PhasePrechecks,
 			DiscoveredGroups: []upgradev1alpha1.DiscoveredGroupStatus{
 				{Name: "control-plane", Provider: upgradev1alpha1.ProviderKubeadm, Role: upgradev1alpha1.RoleControlPlane,
-					Strategy: upgradev1alpha1.StrategyInPlace, ChildRefName: "up-control-plane"},
+					ChildRefName: "up-control-plane"},
 				{Name: "workers", Provider: upgradev1alpha1.ProviderKubeadm, Role: upgradev1alpha1.RoleWorker,
-					Strategy: upgradev1alpha1.StrategyInPlace, ChildRefName: "up-workers"},
+					ChildRefName: "up-workers"},
 			},
 		},
 	}
@@ -1413,19 +1413,10 @@ func TestGroupPaused_ShownOnTheUpgradeAndClearedOnResume(t *testing.T) {
 			wantWhy:    "spec.groupOverrides[].pause",
 		},
 		{
-			name: "provider guessed",
-			pause: func(ng *upgradev1alpha1.NodeGroupUpgrade) {
-				ng.Spec.Paused = true
-				ng.Annotations = map[string]string{pausedReasonAnnotation: "heuristic classification: confirm it"}
-			},
-			wantReason: "HeuristicClassification",
-			wantWhy:    "heuristic classification: confirm it",
-		},
-		{
 			name: "adapter cannot run it",
 			pause: func(ng *upgradev1alpha1.NodeGroupUpgrade) {
 				ng.Status.Phase = upgradev1alpha1.NGPaused
-				ng.Status.Message = `Precheck: provider "LinodeLKE" is not yet implemented`
+				ng.Status.Message = `Precheck: provider "Other" is not yet implemented`
 			},
 			wantReason: "ProviderNotImplemented",
 			wantWhy:    "is not yet implemented",

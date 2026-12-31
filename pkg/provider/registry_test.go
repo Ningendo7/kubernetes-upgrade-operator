@@ -30,8 +30,7 @@ type fakeAdapter struct {
 	providerType upgradev1alpha1.ProviderType
 }
 
-func (f fakeAdapter) Type() upgradev1alpha1.ProviderType                        { return f.providerType }
-func (f fakeAdapter) SupportsStrategy(_ upgradev1alpha1.NodeGroupStrategy) bool { return true }
+func (f fakeAdapter) Type() upgradev1alpha1.ProviderType { return f.providerType }
 func (f fakeAdapter) Precheck(_ context.Context, _ UpgradeContext) (bool, string, error) {
 	return true, "", nil
 }
@@ -69,10 +68,9 @@ func TestRegistry_RegisterAndGet(t *testing.T) {
 // fails if Register or Get touches the map unlocked.
 func TestRegistry_ConcurrentRegisterAndGet(t *testing.T) {
 	r := NewRegistry()
-	types := []upgradev1alpha1.ProviderType{
-		upgradev1alpha1.ProviderKubeadm, upgradev1alpha1.ProviderGeneric,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup, upgradev1alpha1.ProviderLinodeLKE,
-	}
+	// The registry is keyed by any ProviderType, so the test is not limited
+	// to the one the API accepts.
+	types := []upgradev1alpha1.ProviderType{upgradev1alpha1.ProviderKubeadm, "A", "B", "C"}
 	var wg sync.WaitGroup
 	for _, pt := range types {
 		wg.Go(func() {
@@ -96,7 +94,7 @@ func TestRegistry_ConcurrentRegisterAndGet(t *testing.T) {
 
 func TestRegistry_IsolatedFromOtherRegistries(t *testing.T) {
 	r := NewRegistry()
-	if _, ok := r.Get(upgradev1alpha1.ProviderGeneric); ok {
+	if _, ok := r.Get(upgradev1alpha1.ProviderKubeadm); ok {
 		t.Fatalf("expected a fresh registry to start empty")
 	}
 }

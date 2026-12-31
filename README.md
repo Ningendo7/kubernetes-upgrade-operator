@@ -1,12 +1,12 @@
 # kubernetes-upgrade-operator
 
-A Kubernetes operator that upgrades clusters set up with kubeadm, safely and resumably. You create one resource with `spec.targetVersion`, and the operator discovers the nodes from live cluster state, upgrades the control plane one node at a time behind etcd health checks, then drains and upgrades the workers in batches, one minor version at a time. Adapters for managed node pools (AWS EKS, AWS Auto Scaling Groups, Linode LKE) are planned but not implemented.
+A Kubernetes operator that upgrades clusters set up with kubeadm, safely and resumably. You create one resource with `spec.targetVersion`, and the operator discovers the nodes from live cluster state, upgrades the control plane one node at a time behind etcd health checks, then drains and upgrades the workers in batches, one minor version at a time. Each node is upgraded in place, on its own host, so bare-metal machines, VMs and lab clusters are upgraded where they stand.
 
 ## Goals
 
 - **Safety first.** Control-plane nodes are upgraded one at a time with a health gate before proceeding; worker drains are PDB-aware and pause (rather than force-evict) when blocked; a stuck or failed upgrade halts and waits for a human, it never auto-rolls-back.
-- **Small, declarative CRs.** You shouldn't have to hand-enumerate every node pool. The operator inspects `Node` objects (`providerID`, well-known labels) to classify nodes into logical groups, infer their provider, and pick a sensible default upgrade strategy — with explicit overrides available when the defaults are wrong for your environment.
-- **One operator, two upgrade mechanisms.** `InPlace` (run `kubeadm upgrade` / restart kubelet directly on the host — for bare-metal nodes that can't just be replaced) and `Replace` (cordon/drain/delete, let cloud infrastructure recreate — for managed node pools and immutable instances), dispatched per node group.
+- **Small, declarative CRs.** You never list nodes. The operator reads the `Node` objects and puts them in two groups, the control plane and the workers, with overrides to pause or skip a group or change its batch size.
+- **In place, on the host.** A short-lived Job on each node runs `kubeadm upgrade` and replaces the kubelet the way it was installed, so nodes that cannot simply be replaced keep their disks, addresses and everything else on them.
 - **Idempotent and resumable.** Progress lives in `status`, not in memory — a controller restart or a requeued reconcile picks up exactly where it left off.
 - **No hidden multi-minor jumps.** Kubernetes only supports upgrading one minor version at a time. A request to go from, say, `v1.27` to `v1.30` is automatically decomposed into three sequential single-minor hops, applied to the whole fleet one hop at a time (never some nodes on `v1.30` while others sit on `v1.27`).
 
@@ -15,10 +15,11 @@ A Kubernetes operator that upgrades clusters set up with kubeadm, safely and res
 - Fully automated rollback of a failed or partial upgrade.
 - Replacing your cluster's broader lifecycle tooling (backups, cert rotation, etc.).
 - "Best-effort" upgrades that race ahead without health checks — this operator is deliberately conservative.
+- Managed node pools and immutable instances (EKS, GKE, AKS, Karpenter, Cluster API). Those upgrade by replacing nodes, which their own tools already do.
 
 ## Architecture
 
-Two CRDs, two controllers, one provider-adapter interface: a top-level `KubernetesUpgrade` state machine discovers and drives per-group `NodeGroupUpgrade` children, each dispatched to a `pkg/provider.Adapter` implementation based on its discovered provider.
+Two CRDs, two controllers, one provider-adapter interface: a top-level `KubernetesUpgrade` state machine discovers and drives per-group `NodeGroupUpgrade` children, each upgraded through the kubeadm implementation of `pkg/provider.Adapter`.
 
 See **[docs/architecture.md](docs/architecture.md)** for the full state machines, the discovery mechanism that keeps the CR small, and the safety mechanics (control-plane sequencing, the etcd health check, drain policy, mutual exclusion). See **[SECURITY.md](SECURITY.md)** for the reasoning behind the executor Job — this operator's single highest-risk operation — including alternatives considered and why they weren't chosen.
 
@@ -53,26 +54,16 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 | Control plane | One node, or several behind a load balancer. Each node is upgraded in turn, so the load balancer must check each API server's `/readyz` ([docs/operating.md](docs/operating.md)). | One node, and three behind HAProxy |
 | etcd | Stacked: checked for health and quorum before each control-plane node, with a snapshot on each node first. External: the upgrade waits for the API servers to report etcd healthy, and takes no snapshot. | Stacked, on etcd 3.5 and 3.6 |
 | API server address | IPv4 or IPv6, on any port, as kubeadm records on each API server's static pod. | IPv4, port 6443 |
-| Node OS | Linux on amd64 or arm64, with the kubelet run by systemd. A kubelet or kubeadm in a directory that cannot be written, as on hosts whose `/usr` is read-only, is refused before the upgrade starts. Windows nodes, virtual kubelets and EKS Fargate nodes are left out of every upgrade. | Kind's Debian-based nodes |
+| Node OS | Linux on amd64 or arm64, with the kubelet run by systemd. A kubelet or kubeadm in a directory that cannot be written, as on hosts whose `/usr` is read-only, is refused before the upgrade starts. Windows nodes and virtual kubelets are left out of every upgrade. | Kind's Debian-based nodes |
 | How the kubelet, kubeadm and kubectl were installed | The release binary, or the Debian package from pkgs.k8s.io, each replaced the way it was installed; a held package stays held. A node without kubectl is left without. A package dependency the node lacks comes from the Ubuntu or Debian archive, or from another one set with `OS_PACKAGE_ARCHIVE_BASE_URL` and `OS_PACKAGE_ARCHIVE_KEYRING`. A kubelet installed from an RPM is refused before any node changes, and a kubectl installed from one is left as it is. | Both on Kind. Dependency installs on Ubuntu 24.04 and Debian 12. The RPM refusal on Rocky Linux 9 |
 | Downloads | Each node fetches kubeadm, the kubelet and packages from dl.k8s.io and pkgs.k8s.io, or from mirrors ([SECURITY.md](SECURITY.md)). | The public sources |
-| Size | Groups of up to 1,000 nodes when an upgrade starts, and up to 256 groups ([docs/operating.md](docs/operating.md#scale)). | 1,003 nodes in envtest, after each change to the code |
-
-## Provider support
-
-| Provider | Strategy default | Status |
-|---|---|---|
-| Kubeadm (on-prem / bare-metal) | `InPlace` | Implemented |
-| Generic (unrecognized infrastructure) | `InPlace` | Implemented, for clusters set up with kubeadm |
-| AWS EKS-managed node group | `Replace` (not overridable) | Not yet implemented |
-| AWS self-managed Auto Scaling Group | `Replace` (overridable to `InPlace`) | Not yet implemented |
-| Linode LKE node pool | `Replace` (not overridable) | Not yet implemented |
+| Size | Up to 1,000 workers, and 1,000 control-plane nodes, when an upgrade starts ([docs/operating.md](docs/operating.md#scale)). | 1,003 nodes in envtest, after each change to the code |
 
 ## What does not work yet
 
-- AWS EKS, AWS Auto Scaling Groups and Linode LKE. An upgrade that finds a node group of one fails before touching any node, unless that group is skipped or outside `spec.scope`.
+- Clusters not set up with kubeadm: preflight refuses an upgrade on a cluster without `kube-system/kubeadm-config` before any node changes.
 - Kubelets installed from RPM packages: preflight refuses such a node before any node changes.
-- Windows nodes, virtual kubelets and EKS Fargate nodes. Every upgrade leaves them out, and they keep their version; `status.excludedNodes` lists them. An upgrade whose target would leave one more minor versions behind the control plane than a kubelet may be fails before touching any node.
+- Windows nodes and virtual kubelets. Every upgrade leaves them out, and they keep their version; `status.excludedNodes` lists them. An upgrade whose target would leave one more minor versions behind the control plane than a kubelet may be fails before touching any node.
 - Rolling back: a failed upgrade stops and waits for a human, and is retried by deleting it and creating it again. Restoring etcd from the snapshots the operator takes is a manual procedure. [docs/recovery.md](docs/recovery.md) covers both.
 - The API is `v1alpha1` and may change between releases without a migration.
 

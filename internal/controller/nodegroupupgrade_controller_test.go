@@ -72,7 +72,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					TargetVersion: toVersion,
 					Role:          upgradev1alpha1.RoleWorker,
 					Provider:      upgradev1alpha1.ProviderKubeadm,
-					Strategy:      upgradev1alpha1.StrategyInPlace,
 					Nodes:         []string{nodeName},
 				},
 			}
@@ -130,7 +129,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 						TargetVersion: "v1.30.0",
 						Role:          upgradev1alpha1.RoleWorker,
 						Provider:      upgradev1alpha1.ProviderKubeadm,
-						Strategy:      upgradev1alpha1.StrategyInPlace,
 						Nodes:         []string{node.Name},
 					},
 				}
@@ -166,7 +164,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					TargetVersion:  "v1.30.0",
 					Role:           upgradev1alpha1.RoleWorker,
 					Provider:       upgradev1alpha1.ProviderKubeadm,
-					Strategy:       upgradev1alpha1.StrategyInPlace,
 					Nodes:          []string{"envtest-bad-max-unavailable"},
 					MaxUnavailable: &bad,
 				},
@@ -192,7 +189,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 						TargetVersion: "v1.30.0",
 						Role:          upgradev1alpha1.RoleWorker,
 						Provider:      upgradev1alpha1.ProviderKubeadm,
-						Strategy:      upgradev1alpha1.StrategyInPlace,
 						Nodes:         []string{"envtest-" + name},
 						BatchSize:     batchSize,
 						Drain:         drain,
@@ -257,7 +253,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					TargetVersion: toVersion,
 					Role:          upgradev1alpha1.RoleWorker,
 					Provider:      upgradev1alpha1.ProviderKubeadm,
-					Strategy:      upgradev1alpha1.StrategyInPlace,
 					Nodes:         []string{node.Name},
 				},
 			}
@@ -318,7 +313,6 @@ var _ = Describe("NodeGroupUpgrade Controller", func() {
 					TargetVersion: "v1.30.0",
 					Role:          upgradev1alpha1.RoleWorker,
 					Provider:      upgradev1alpha1.ProviderKubeadm,
-					Strategy:      upgradev1alpha1.StrategyInPlace,
 					Nodes:         []string{node.Name},
 				},
 			}

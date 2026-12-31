@@ -86,14 +86,9 @@ func (r *KubernetesUpgradeReconciler) now() time.Time {
 	return time.Now()
 }
 
-// Reasons a Paused or GroupPaused condition gives for a pause.
-const (
-	// pausedByUser: someone set spec.paused.
-	pausedByUser = "UserRequested"
-	// pausedForHeuristic: the group's provider was only guessed, and the
-	// group waits for a human to confirm it (see pausedReasonAnnotation).
-	pausedForHeuristic = "HeuristicClassification"
-)
+// pausedByUser is the reason a Paused or GroupPaused condition gives when
+// someone set spec.paused.
+const pausedByUser = "UserRequested"
 
 const (
 	pausedConditionType = "Paused"

@@ -53,7 +53,7 @@ func (r *NodeGroupUpgradeReconciler) reconcileUpgrading(ctx context.Context, ng 
 
 	uc := r.upgradeContext(ctx, ng)
 
-	batch, err := r.activeBatchNodes(ctx, ng, active)
+	batch, err := r.activeBatchNodes(ctx, active)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -385,12 +385,9 @@ func (r *NodeGroupUpgradeReconciler) handleAdapterError(ctx context.Context, ng 
 	return ctrl.Result{}, r.updateStatus(ctx, ng)
 }
 
-// notReadyNodes names the batch nodes still being upgraded in place that
-// are not Ready. Replace deletes nodes by design, so it is not checked.
+// notReadyNodes names the batch nodes still being upgraded that are not
+// Ready.
 func notReadyNodes(ng *upgradev1alpha1.NodeGroupUpgrade, batch []corev1.Node) []string {
-	if ng.Spec.Strategy != upgradev1alpha1.StrategyInPlace {
-		return nil
-	}
 	var names []string
 	for i := range batch {
 		idx := findNodeProgress(ng.Status.NodeProgress, batch[i].Name)
@@ -414,22 +411,14 @@ func needsBegin(progress []upgradev1alpha1.NodeProgress, active []string) bool {
 	return false
 }
 
-// activeBatchNodes reads the batch's nodes. Under Replace, deleting the node
-// is the upgrade, so a node that is gone is passed on by name alone for
-// PollBatch to report as replaced; otherwise syncMembership drops a deleted
-// node before this runs, and NotFound here is a race that the next pass
+// activeBatchNodes reads the batch's nodes. syncMembership drops a deleted
+// node before this runs, so NotFound here is a race that the next pass
 // resolves.
-func (r *NodeGroupUpgradeReconciler) activeBatchNodes(ctx context.Context, ng *upgradev1alpha1.NodeGroupUpgrade,
-	names []string) ([]corev1.Node, error) {
-	replace := ng.Spec.Strategy == upgradev1alpha1.StrategyReplace
+func (r *NodeGroupUpgradeReconciler) activeBatchNodes(ctx context.Context, names []string) ([]corev1.Node, error) {
 	nodes := make([]corev1.Node, 0, len(names))
 	for _, name := range names {
 		var node corev1.Node
 		if err := r.Get(ctx, client.ObjectKey{Name: name}, &node); err != nil {
-			if replace && apierrors.IsNotFound(err) {
-				nodes = append(nodes, corev1.Node{Name: name})
-				continue
-			}
 			return nil, fmt.Errorf("getting node %q: %w", name, err)
 		}
 		nodes = append(nodes, node)

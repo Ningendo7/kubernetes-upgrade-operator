@@ -64,9 +64,9 @@ A time zone the operator does not know fails an upgrade before it plans anything
 
 ## Scale
 
-An upgrade starts only with node groups of up to 1,000 nodes, and covers up to 256 groups. While it runs, a group may grow to 1,500 nodes, as the cluster autoscaler adds nodes for the pods a drain evicts or a replacement brings new nodes up before the old ones go; past that the upgrade fails. Each group's `NodeGroupUpgrade` holds an entry for every node, and each status write sends the whole object: about 230 KB at 1,000 nodes and 350 KB at 1,500.
+An upgrade starts only with node groups of up to 1,000 nodes. While it runs, a group may grow to 1,500 nodes, as the cluster autoscaler adds nodes for the pods a drain evicts; past that the upgrade fails. Each group's `NodeGroupUpgrade` holds an entry for every node, and each status write sends the whole object: about 230 KB at 1,000 nodes and 350 KB at 1,500.
 
-Every kubeadm worker is in one group, `workers`. Upgrade a larger pool in parts: label its nodes, for example `upgrade-part=a` and `upgrade-part=b`, and run one upgrade per label, one after the other, each with a `spec.scope.nodeSelector` that matches its label. Label the control-plane nodes for the first part. An upgrade refuses a target that would leave the nodes outside its scope further behind the control plane than a kubelet may be (three minor versions from Kubernetes 1.28), so the parts never get further apart than that.
+Every worker is in one group, `workers`. Upgrade a larger pool in parts: label its nodes, for example `upgrade-part=a` and `upgrade-part=b`, and run one upgrade per label, one after the other, each with a `spec.scope.nodeSelector` that matches its label. Label the control-plane nodes for the first part. An upgrade refuses a target that would leave the nodes outside its scope further behind the control plane than a kubelet may be (three minor versions from Kubernetes 1.28), so the parts never get further apart than that.
 
 **The manager's memory.** The leader caches every Node in the cluster, and during an upgrade the executor Jobs and the upgrade's own objects. With 5,000 Nodes it uses about 40 MiB idle and up to about 140 MiB during a 1,000-node upgrade. The objects it keeps are about 40 MiB of that; the rest is garbage the Go runtime has not collected yet, which it collects sooner as the container's limit nears (`MEMORY_LIMIT`). The standby caches nothing until it leads, and uses about 20 MiB. The manager requests 128Mi and is limited to 256Mi. For a larger cluster, or one whose Nodes carry many labels and annotations, raise both: `manager.resources` in the chart.
 
@@ -78,7 +78,7 @@ Each `KubernetesUpgrade` and `NodeGroupUpgrade` has three conditions that say wh
 |---|---|
 | `Ready` | The upgrade is `Complete`. While it is not, `Ready` is `False` and its reason says why: the phase, `Paused`, or what it waits for. |
 | `Reconciling` | It is under way and goes on by itself, including while it waits for its maintenance window or for another upgrade to finish. |
-| `Stalled` | It cannot go on without a person: it `Failed`, its deadline passed, its maintenance window cannot be used, or one of its groups waits on a provider that was only guessed or that the operator cannot upgrade. Also, with reason `UnknownPhase`, when its phase is one this version of the operator does not know, as after rolling the operator back past the release that added the phase. It is then left alone until a version that knows the phase runs again. |
+| `Stalled` | It cannot go on without a person: it `Failed`, its deadline passed, its maintenance window cannot be used, or one of its groups waits on a provider the operator cannot upgrade. Also, with reason `UnknownPhase`, when its phase is one this version of the operator does not know, as after rolling the operator back past the release that added the phase. It is then left alone until a version that knows the phase runs again. |
 
 A paused upgrade has neither `Reconciling` nor `Stalled`. `status.observedGeneration` follows each edit once the controller has taken it in, as these tools expect.
 

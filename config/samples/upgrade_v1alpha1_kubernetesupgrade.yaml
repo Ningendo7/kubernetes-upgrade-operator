@@ -6,11 +6,10 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: kubernetesupgrade-sample
 spec:
-  # targetVersion is usually the only field you need to set - node groups,
-  # their provider, and their upgrade strategy are discovered automatically.
-  # See docs/architecture.md for the discovery mechanism and the escape hatches
-  # (spec.groupOverrides, the upgrade.ningendo7.github.io/provider-override
-  # annotation) for when the defaults don't fit your environment.
+  # targetVersion is usually the only field you need to set - the
+  # control-plane and workers groups are discovered automatically. See
+  # docs/architecture.md for the discovery mechanism, and spec.groupOverrides
+  # to pause or skip a group or change its batch size.
   targetVersion: "v1.36.8"
   # To change nodes only at set times, add a maintenance window and, if
   # wanted, a deadline after which no further batch starts (see

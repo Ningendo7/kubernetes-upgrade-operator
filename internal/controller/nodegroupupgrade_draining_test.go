@@ -269,9 +269,6 @@ type stagedSimAdapter struct {
 func (s *stagedSimAdapter) Type() upgradev1alpha1.ProviderType {
 	return upgradev1alpha1.ProviderKubeadm
 }
-func (s *stagedSimAdapter) SupportsStrategy(upgradev1alpha1.NodeGroupStrategy) bool {
-	return true
-}
 func (s *stagedSimAdapter) StagesControlPlane() bool { return s.staged }
 func (s *stagedSimAdapter) Precheck(context.Context, provider.UpgradeContext) (bool, string, error) {
 	return true, "", nil
@@ -372,7 +369,6 @@ func newGroupHarness(t *testing.T, adapter provider.Adapter, role upgradev1alpha
 			TargetVersion: "v1.31.0",
 			Role:          role,
 			Provider:      upgradev1alpha1.ProviderKubeadm,
-			Strategy:      upgradev1alpha1.StrategyInPlace,
 			BatchSize:     &batchSize,
 		},
 	}
@@ -751,26 +747,20 @@ func TestStagedControlPlane_NodeJoiningDuringKubeletStage(t *testing.T) {
 }
 
 // TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass: only
-// InPlace control-plane groups of a staging adapter take two passes.
+// control-plane groups of a staging adapter take two passes.
 func TestStagedControlPlane_WorkersAndUnstagedAdaptersStaySinglePass(t *testing.T) {
 	cases := []struct {
-		name     string
-		staged   bool
-		role     upgradev1alpha1.NodeGroupRole
-		strategy upgradev1alpha1.NodeGroupStrategy
+		name   string
+		staged bool
+		role   upgradev1alpha1.NodeGroupRole
 	}{
-		{"worker group of a staging adapter", true, upgradev1alpha1.RoleWorker, upgradev1alpha1.StrategyInPlace},
-		{"control-plane group of a single-pass adapter", false, upgradev1alpha1.RoleControlPlane, upgradev1alpha1.StrategyInPlace},
-		{"Replace control-plane group of a staging adapter", true, upgradev1alpha1.RoleControlPlane, upgradev1alpha1.StrategyReplace},
+		{"worker group of a staging adapter", true, upgradev1alpha1.RoleWorker},
+		{"control-plane group of a single-pass adapter", false, upgradev1alpha1.RoleControlPlane},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			adapter := &stagedSimAdapter{target: "v1.31.0", staged: tc.staged, components: map[string]bool{}}
 			r, ng := newGroupHarness(t, adapter, tc.role, readyNode("n1", "v1.30.14"), readyNode("n2", "v1.30.14"))
-			ng.Spec.Strategy = tc.strategy
-			if err := r.Update(context.Background(), ng); err != nil {
-				t.Fatal(err)
-			}
 			ng = reconcileUntilDone(t, r, ng)
 			if ng.Status.Phase != upgradev1alpha1.NGComplete {
 				t.Fatalf("expected Complete, got %q: %s", ng.Status.Phase, ng.Status.Message)

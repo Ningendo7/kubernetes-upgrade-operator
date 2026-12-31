@@ -142,8 +142,8 @@ spec:
                   groupOverrides lets you tweak a specific *discovered* node group
                   (matched by groupName) without hand-authoring the whole child object.
                   At most one override per group. batchSize, maxUnavailable and pause
-                  take effect on a running group as defaults do; strategy and skip
-                  cannot change once the upgrade has started.
+                  take effect on a running group as defaults do; skip cannot change
+                  once the upgrade has started.
                 items:
                   description: NodeGroupOverride overrides discovery-computed settings
                     for one named node group.
@@ -174,17 +174,6 @@ spec:
                       description: skip excludes this group from the current upgrade
                         run entirely.
                       type: boolean
-                    strategy:
-                      description: |-
-                        strategy overrides how the group's nodes are upgraded. Setting it also
-                        confirms a group whose provider was only guessed (heuristic=true).
-                        A strategy the group's provider cannot carry out, or Replace for the
-                        control plane, fails the upgrade before any node is touched.
-                      enum:
-                      - InPlace
-                      - Replace
-                      maxLength: 16
-                      type: string
                   required:
                   - groupName
                   type: object
@@ -470,16 +459,6 @@ spec:
                     childRefName:
                       description: childRefName is the name of the group's NodeGroupUpgrade.
                       type: string
-                    heuristic:
-                      description: |-
-                        heuristic is true when this group's provider classification is a
-                        best-effort guess rather than a confident signal (e.g. a node with an
-                        AWS providerID but no EKS node-group label could be a self-managed
-                        ASG or a manually kubeadm-joined instance on AWS hardware). Review
-                        groups with heuristic=true and consider the
-                        upgrade.ningendo7.github.io/provider-override annotation if the
-                        guessed provider is wrong for your environment.
-                      type: boolean
                     name:
                       description: name is the group name discovery produced; groupOverrides
                         match on it.
@@ -494,14 +473,10 @@ spec:
                       description: phase mirrors the child NodeGroupUpgrade's status.phase.
                       type: string
                     provider:
-                      description: provider is the provider the group's nodes were
-                        classified as.
+                      description: provider is the adapter that upgrades the group's
+                        nodes.
                       enum:
                       - Kubeadm
-                      - AWSEKSManagedNodeGroup
-                      - AWSAutoScalingGroup
-                      - LinodeLKE
-                      - Generic
                       type: string
                     role:
                       description: role says whether the group holds control-plane
@@ -510,18 +485,10 @@ spec:
                       - ControlPlane
                       - Worker
                       type: string
-                    strategy:
-                      description: strategy is how the group's nodes are upgraded.
-                      enum:
-                      - InPlace
-                      - Replace
-                      maxLength: 16
-                      type: string
                   required:
                   - name
                   - provider
                   - role
-                  - strategy
                   type: object
                 maxItems: 256
                 type: array
@@ -582,9 +549,8 @@ spec:
                 description: |-
                   excludedNodes counts, by reason, the nodes in scope that no group
                   holds because the operator cannot upgrade them: a node that does not
-                  run Linux, where the executor's Jobs cannot run, a virtual kubelet,
-                  which has no host, and an EKS Fargate node, which AWS replaces. They
-                  keep their version. The upgrade fails at discovery when its target
+                  run Linux, where the executor's Jobs cannot run, and a virtual
+                  kubelet, which has no host. They keep their version. The upgrade fails at discovery when its target
                   would leave one, or any other worker it leaves out, further behind
                   the control plane than a kubelet may be.
                 items:
@@ -608,12 +574,11 @@ spec:
                       enum:
                       - NotLinux
                       - VirtualKubelet
-                      - Fargate
                       type: string
                   required:
                   - reason
                   type: object
-                maxItems: 3
+                maxItems: 2
                 type: array
                 x-kubernetes-list-map-keys:
                 - reason
@@ -690,16 +655,6 @@ spec:
         - message: 'name must be no more than 63 characters: it is the value of a
             label on the upgrade''s NodeGroupUpgrades'
           rule: size(self.metadata.name) <= 63
-        - message: 'groupOverrides[].strategy cannot change once the upgrade has started:
-            it would change how groups already part way through are upgraded'
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase
-            == ''Pending'' || ((has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o,
-            has(o.strategy)).map(o, o.groupName) : []) == (has(oldSelf.spec.groupOverrides)
-            ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.groupName)
-            : []) && (has(self.spec.groupOverrides) ? self.spec.groupOverrides.filter(o,
-            has(o.strategy)).map(o, o.strategy) : []) == (has(oldSelf.spec.groupOverrides)
-            ? oldSelf.spec.groupOverrides.filter(o, has(o.strategy)).map(o, o.strategy)
-            : []))'
         - message: 'groupOverrides[].skip cannot change once the upgrade has started:
             delete the upgrade and create it again with the group skipped'
           rule: '!has(oldSelf.status) || !has(oldSelf.status.phase) || oldSelf.status.phase

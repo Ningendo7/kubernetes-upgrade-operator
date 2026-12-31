@@ -35,7 +35,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
-	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/upgrade"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/test/utils"
 )
 
@@ -394,14 +393,15 @@ var _ = Describe("Manager", Ordered, func() {
 			targetVersion := fmt.Sprintf("v%d.%d.%d", current.Major(), current.Minor(), current.Patch()+1)
 
 			By("creating synthetic Nodes scoped out of the real kind node")
-			eksNodeManifest := fmt.Sprintf(`
+			// A worker a cloud controller manager gave a providerID, which
+			// is in the workers group all the same.
+			cloudNodeManifest := fmt.Sprintf(`
 apiVersion: v1
 kind: Node
 metadata:
-  name: e2e-fake-eks-worker
+  name: e2e-fake-cloud-worker
   labels:
     %s: "true"
-    eks.amazonaws.com/nodegroup: ng-1
 spec:
   providerID: aws:///us-east-1a/i-0e2efakeinstance01
 `, scopeLabelKey)
@@ -426,7 +426,7 @@ metadata:
     kubernetes.io/os: windows
 `, scopeLabelKey)
 
-			for _, manifest := range []string{eksNodeManifest, kubeadmNodeManifest, windowsNodeManifest} {
+			for _, manifest := range []string{cloudNodeManifest, kubeadmNodeManifest, windowsNodeManifest} {
 				cmd := exec.Command("kubectl", "apply", "-f", "-")
 				cmd.Stdin = strings.NewReader(manifest)
 				_, err := utils.Run(cmd)
@@ -437,7 +437,7 @@ metadata:
 			// version, but no Ready condition, so the gate described above
 			// still holds.
 			kubeletStatus := fmt.Sprintf(`{"status":{"nodeInfo":{"kubeletVersion":%q}}}`, versionInfo.GitVersion)
-			for _, name := range []string{"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker", "e2e-fake-windows-worker"} {
+			for _, name := range []string{"e2e-fake-cloud-worker", "e2e-fake-kubeadm-worker", "e2e-fake-windows-worker"} {
 				cmd := exec.Command("kubectl", "patch", "node", name, "--subresource=status",
 					"--type=merge", "-p", kubeletStatus)
 				_, err := utils.Run(cmd)
@@ -445,11 +445,11 @@ metadata:
 			}
 			DeferCleanup(func() {
 				_, _ = utils.Run(exec.Command("kubectl", "delete", "node",
-					"e2e-fake-eks-worker", "e2e-fake-kubeadm-worker", "e2e-fake-windows-worker", "--ignore-not-found"))
+					"e2e-fake-cloud-worker", "e2e-fake-kubeadm-worker", "e2e-fake-windows-worker", "--ignore-not-found"))
 			})
 
-			upgradeManifest := func(name, overrides string) string {
-				return fmt.Sprintf(`
+			By("discovering one workers group")
+			Expect(kubectlApply(fmt.Sprintf(`
 apiVersion: upgrade.ningendo7.github.io/v1alpha1
 kind: KubernetesUpgrade
 metadata:
@@ -460,74 +460,44 @@ spec:
     nodeSelector:
       matchLabels:
         %s: "true"
-%s`, name, targetVersion, scopeLabelKey, overrides)
-			}
-			children := func(name string) []string {
-				out, err := kubectl("get", "nodegroupupgrade",
-					"-l", "upgrade.ningendo7.github.io/kubernetesupgrade="+name,
-					"-o", "jsonpath={.items[*].metadata.name}")
-				Expect(err).NotTo(HaveOccurred())
-				return strings.Fields(out)
-			}
-
-			// The operator has no adapter for EKS managed node groups yet,
-			// so an upgrade that includes one fails at discovery, naming the
-			// group and the provider it was classified as, before it plans
-			// anything.
-			By("refusing an upgrade that includes a node group no adapter can upgrade")
-			Expect(kubectlApply(upgradeManifest(testName, ""))).To(Succeed())
+`, testName, targetVersion, scopeLabelKey))).To(Succeed())
 			DeferCleanup(func() {
 				_, _ = kubectl("delete", "kubernetesupgrade", testName, "--ignore-not-found")
-			})
-			Eventually(func(g Gomega) {
-				g.Expect(upgradeField(g, testName, "{.status.phase}")).To(Equal("Failed"))
-				msg := upgradeField(g, testName, "{.status.message}")
-				g.Expect(msg).To(ContainSubstring(`node group "eks-ng-1" is AWSEKSManagedNodeGroup`))
-				g.Expect(msg).To(ContainSubstring("cannot upgrade yet"))
-			}, 2*time.Minute, 2*time.Second).Should(Succeed())
-			Expect(children(testName)).To(BeEmpty())
-			// A failed upgrade holds the lease until it is deleted.
-			_, err = kubectl("delete", "kubernetesupgrade", testName, "--timeout=2m")
-			Expect(err).NotTo(HaveOccurred())
-
-			By("discovering the rest once that group is skipped")
-			skipName := testName + "-skip"
-			Expect(kubectlApply(upgradeManifest(skipName,
-				"  groupOverrides:\n    - {groupName: eks-ng-1, skip: true}\n"))).To(Succeed())
-			DeferCleanup(func() {
-				_, _ = kubectl("delete", "kubernetesupgrade", skipName, "--ignore-not-found")
 			})
 			type discoveredGroup struct {
 				Name      string `json:"name"`
 				Provider  string `json:"provider"`
 				Role      string `json:"role"`
-				Strategy  string `json:"strategy"`
 				NodeCount int    `json:"nodeCount"`
 			}
 			var groups []discoveredGroup
 			Eventually(func(g Gomega) {
-				output := upgradeField(g, skipName, "{.status.discoveredGroups}")
+				output := upgradeField(g, testName, "{.status.discoveredGroups}")
 				g.Expect(output).NotTo(BeEmpty())
 				g.Expect(json.Unmarshal([]byte(output), &groups)).To(Succeed())
 				g.Expect(groups).To(HaveLen(1))
 			}, 2*time.Minute, 2*time.Second).Should(Succeed())
 			Expect(groups[0].Name).To(Equal("workers"))
 			Expect(groups[0].Provider).To(Equal("Kubeadm"))
-			Expect(groups[0].Strategy).To(Equal("InPlace"))
-			Expect(groups[0].NodeCount).To(Equal(1), "the Windows worker is in the workers group")
-			Expect(upgradeField(Default, skipName, "{.status.excludedNodes}")).To(MatchJSON(
+			Expect(groups[0].Role).To(Equal("Worker"))
+			Expect(groups[0].NodeCount).To(Equal(2), "the Windows worker is not in the workers group")
+			Expect(upgradeField(Default, testName, "{.status.excludedNodes}")).To(MatchJSON(
 				`[{"reason":"NotLinux","nodeCount":1,"nodes":["e2e-fake-windows-worker"]}]`))
-			Expect(children(skipName)).To(HaveLen(1))
+			out, err := kubectl("get", "nodegroupupgrade",
+				"-l", "upgrade.ningendo7.github.io/kubernetesupgrade="+testName,
+				"-o", "jsonpath={.items[*].metadata.name}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.Fields(out)).To(HaveLen(1))
 
 			By("confirming the upgrade never leaves Prechecks, since the synthetic nodes never report Ready")
 			Consistently(func(g Gomega) {
-				g.Expect(upgradeField(g, skipName, "{.status.phase}")).To(BeElementOf("Discovering", "Prechecks"))
+				g.Expect(upgradeField(g, testName, "{.status.phase}")).To(BeElementOf("Discovering", "Prechecks"))
 			}, 15*time.Second, 3*time.Second).Should(Succeed())
 
 			By("confirming the upgrade says which node it waits for")
 			Eventually(func(g Gomega) {
-				g.Expect(upgradeField(g, skipName, `{.status.conditions[?(@.type=="Waiting")].message}`)).
-					To(ContainSubstring("e2e-fake-kubeadm-worker"))
+				g.Expect(upgradeField(g, testName, `{.status.conditions[?(@.type=="Waiting")].message}`)).
+					To(MatchRegexp(`waiting for node e2e-fake-(cloud|kubeadm)-worker to become Ready`))
 			}, time.Minute, 3*time.Second).Should(Succeed())
 		})
 
@@ -677,16 +647,6 @@ spec:
 				Expect(strings.TrimSpace(string(out))).To(Equal(os.Getenv("E2E_HAPROXY_IMAGE")))
 			}
 
-			wantProvider := "Generic"
-			if override := os.Getenv("E2E_PROVIDER_OVERRIDE"); override != "" {
-				By("annotating every node to be upgraded by the " + override + " provider")
-				_, err = kubectl("annotate", "nodes", "--all", "--overwrite",
-					upgrade.ProviderOverrideAnnotation+"="+override)
-				Expect(err).NotTo(HaveOccurred())
-				DeferCleanup(func() { _, _ = kubectl("annotate", "nodes", "--all", upgrade.ProviderOverrideAnnotation+"-") })
-				wantProvider = override
-			}
-
 			By("running a workload on the worker whose PodDisruptionBudget allows no eviction")
 			_, err = kubectl("create", "namespace", workloadNS)
 			Expect(err).NotTo(HaveOccurred())
@@ -753,7 +713,7 @@ spec:
 			}, 5*time.Minute, 2*time.Second).Should(Succeed())
 			providers := strings.Fields(upgradeField(Default, upgradeName, "{.status.discoveredGroups[*].provider}"))
 			Expect(providers).NotTo(BeEmpty())
-			Expect(providers).To(HaveEach(wantProvider))
+			Expect(providers).To(HaveEach("Kubeadm"))
 
 			By("creating a second upgrade, which waits for the first")
 			Expect(kubectlApply(fmt.Sprintf(`
@@ -842,7 +802,6 @@ spec: {targetVersion: %q}
 
 			By("refusing edits that would change how the started upgrade upgrades its groups")
 			for _, patch := range []string{
-				fmt.Sprintf(`{"spec":{"groupOverrides":[{"groupName":%q,"strategy":"InPlace"}]}}`, workers),
 				fmt.Sprintf(`{"spec":{"groupOverrides":[{"groupName":%q,"skip":true}]}}`, workers),
 				`{"spec":{"safety":{"skipEtcdSnapshot":true}}}`,
 			} {

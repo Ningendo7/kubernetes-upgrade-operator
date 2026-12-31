@@ -74,10 +74,6 @@ func init() {
 	provider.DefaultRegistry.Register(&Adapter{})
 }
 
-func (a *Adapter) SupportsStrategy(s upgradev1alpha1.NodeGroupStrategy) bool {
-	return s == upgradev1alpha1.StrategyInPlace
-}
-
 // StagesControlPlane: a kubeadm control-plane kubelet reaches the API
 // servers through the control-plane endpoint (usually a load balancer), so
 // it can talk to any of them. Upgrading one node completely (components
@@ -261,9 +257,8 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			}
 			// Read for every group, not only the control plane's: a cluster
 			// without it was not set up with kubeadm, and kubeadm cannot
-			// upgrade its nodes. Nodes whose providerID the operator does
-			// not recognise land here as Generic, so this is what stops an
-			// upgrade of such a cluster before any node is touched.
+			// upgrade its nodes. This is what stops an upgrade of such a
+			// cluster before any node is touched.
 			if !configRead {
 				cfg, refusal, cfgErr := clusterConfiguration(ctx, uc)
 				if cfgErr != nil || refusal != "" {
@@ -374,9 +369,8 @@ func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (conf
 	switch {
 	case apierrors.IsNotFound(err):
 		return "", fmt.Sprintf("%s/%s does not exist, so this cluster was not set up with kubeadm, and its "+
-			"%s nodes cannot be upgraded in place: kubeadm upgrade reads the cluster configuration from it. "+
-			"If these nodes are not what the provider says, set their provider-override annotation",
-			kubeadmConfigNamespace, kubeadmConfigName, groupProvider(uc)), nil
+			"nodes cannot be upgraded: kubeadm upgrade reads the cluster configuration from it",
+			kubeadmConfigNamespace, kubeadmConfigName), nil
 	case apierrors.IsForbidden(err):
 		return "", fmt.Sprintf("cannot read %s/%s, which kubeadm upgrade reads the cluster configuration from; "+
 			"its Role and RoleBinding are installed by the Helm chart, or with config/executor: %v",
@@ -389,14 +383,6 @@ func clusterConfiguration(ctx context.Context, uc provider.UpgradeContext) (conf
 		return "", fmt.Sprintf("%s/%s has no ClusterConfiguration", kubeadmConfigNamespace, kubeadmConfigName), nil
 	}
 	return config, "", nil
-}
-
-// groupProvider names the provider the group's nodes were classified as.
-func groupProvider(uc provider.UpgradeContext) string {
-	if uc.Group == nil || uc.Group.Spec.Provider == "" {
-		return string(upgradev1alpha1.ProviderKubeadm)
-	}
-	return string(uc.Group.Spec.Provider)
 }
 
 // nodesBelowTarget returns the named nodes, in order, whose kubelet is

@@ -10,7 +10,7 @@ kubectl get kubernetesupgrade <name> -o yaml
 kubectl get ngu -o wide -l upgrade.ningendo7.github.io/kubernetesupgrade=<name>
 ```
 
-`ku` and `ngu` are the short names of `kubernetesupgrades` and `nodegroupupgrades`. A list shows each upgrade's phase and the versions it goes from and to, and each group's role, phase and how many of its nodes are upgraded; `-o wide` adds the message, and for a group its provider and stage.
+`ku` and `ngu` are the short names of `kubernetesupgrades` and `nodegroupupgrades`. A list shows each upgrade's phase and the versions it goes from and to, and each group's role, phase and how many of its nodes are upgraded; `-o wide` adds the message, and for a group its stage.
 
 `status.message` says what failed. A failure before any node changed is also in a condition: `Preflight` names the node and kubeadm's `[ERROR ...]` line, `EtcdSnapshot` each node that could not save etcd. A failure after every node of a hop was upgraded is in `Postchecks`, with the check that did not pass. A failed `NodeGroupUpgrade` names the node in its `status.message`, and `status.nodeProgress[].error` holds each node's reason.
 
@@ -168,7 +168,7 @@ An upgrade that waits has not failed, and its conditions say why. Check them on 
 |---|---|---|
 | `Waiting` | Another upgrade holds the lease that lets one run at a time. | Nothing: it starts when that one ends. |
 | `Paused` | `spec.paused` is set. | Set it to `false`. |
-| `GroupPaused` | A group is paused, by `spec.groupOverrides[].pause`, or because its provider was only guessed (`HeuristicClassification`). | Unpause it, or confirm the guess with a `strategy` override for the group or the node's `upgrade.ningendo7.github.io/provider-override` annotation. |
+| `GroupPaused` | A group is paused, by `spec.groupOverrides[].pause` or by hand. | Unpause it: drop the override's `pause`, or clear `spec.paused` on the `NodeGroupUpgrade`. |
 | `DrainStuck` | Draining a node has been blocked past the drain timeout, usually by a PodDisruptionBudget or a Pod no controller manages. | See [operating.md](operating.md#keeping-the-api-and-workloads-available-during-an-upgrade). To force it through, set `spec.defaults.forceDrainAfterTimeout: true` on the running upgrade; it applies to the stuck drain at once. |
 | `WaitingForControlPlane` | A worker group's next batch waits for a control-plane node to catch up. | Nothing, unless the control plane is stuck too. |
 | `Postchecks` (`Unknown`) | After a hop, a check of the upgraded cluster has not passed (`Reason=Unhealthy`, with the check's reason), or has passed and must keep passing for a minute (`Holding`). | Act on the reason. The upgrade fails if the checks have not passed and held within 30 minutes. |

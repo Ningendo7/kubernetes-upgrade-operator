@@ -55,8 +55,7 @@ func (r *Registry) Get(t upgradev1alpha1.ProviderType) (Adapter, bool) {
 }
 
 // DefaultRegistry is populated by each provider adapter package's init()
-// function (see pkg/provider/kubeadm, pkg/provider/generic, etc.) once
-// cmd/main.go blank-imports them. Production wiring passes DefaultRegistry
+// function (see pkg/provider/kubeadm) once cmd/main.go blank-imports it. Production wiring passes DefaultRegistry
 // into the NodeGroupUpgradeReconciler; tests construct their own Registry
 // with NewRegistry() and register fakes instead, fully isolated from this.
 var DefaultRegistry = NewRegistry()

@@ -87,8 +87,8 @@ func trueCondition(condType, reason string) metav1.Condition {
 
 // TestUpgradeStanding: an upgrade is done once Complete. It waits for a
 // person once Failed, halted past its deadline or by a window it cannot
-// use, or waiting on a group whose provider was guessed or cannot be
-// upgraded, or in a phase this version does not know; a pause by a
+// use, or waiting on a group whose provider cannot be upgraded, or in a
+// phase this version does not know; a pause by a
 // person holds it. Anything else is under way, its phase the reason.
 func TestUpgradeStanding(t *testing.T) {
 	for _, tc := range []struct {
@@ -119,9 +119,6 @@ func TestUpgradeStanding(t *testing.T) {
 		{"group paused by a person", upgradev1alpha1.PhaseWorkersUpgrade, false,
 			[]metav1.Condition{trueCondition(groupPausedConditionType, pausedByUser)},
 			standingHeld, groupPausedConditionType},
-		{"group with a guessed provider", upgradev1alpha1.PhaseWorkersUpgrade, false,
-			[]metav1.Condition{trueCondition(groupPausedConditionType, pausedForHeuristic)},
-			standingStalled, pausedForHeuristic},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ku := &upgradev1alpha1.KubernetesUpgrade{
@@ -141,8 +138,8 @@ func TestUpgradeStanding(t *testing.T) {
 }
 
 // TestGroupStanding: a group is done once Complete. It waits for a person
-// once Failed, paused because its provider cannot be upgraded or was only
-// guessed, owned by no upgrade, halted past its deadline, or in a phase
+// once Failed, paused because its provider cannot be upgraded, owned by no
+// upgrade, halted past its deadline, or in a phase
 // this version does not know; a pause by a person, or with its upgrade,
 // holds it. Anything else is under way, its phase the reason.
 func TestGroupStanding(t *testing.T) {
@@ -169,9 +166,6 @@ func TestGroupStanding(t *testing.T) {
 			[]metav1.Condition{trueCondition(pausedConditionType, pausedByUser)}, standingHeld, "Paused"},
 		{"paused with its upgrade", upgradev1alpha1.NGDraining,
 			[]metav1.Condition{trueCondition(pausedConditionType, "UpgradePaused")}, standingHeld, "Paused"},
-		{"paused for a guessed provider", "",
-			[]metav1.Condition{trueCondition(pausedConditionType, pausedForHeuristic)},
-			standingStalled, pausedForHeuristic},
 		{"outside its window", upgradev1alpha1.NGVerifying,
 			[]metav1.Condition{trueCondition(haltedConditionType, upgrade.OutsideMaintenanceWindowReason)},
 			standingWorking, "Verifying"},
@@ -247,7 +241,7 @@ func TestReconcile_UnknownPhaseStallsAndChangesNothing(t *testing.T) {
 		Name: "workers", Finalizers: []string{nodeGroupUpgradeFinalizer},
 		Spec: upgradev1alpha1.NodeGroupUpgradeSpec{
 			TargetVersion: "v1.31.14", Role: upgradev1alpha1.RoleWorker, Provider: upgradev1alpha1.ProviderKubeadm,
-			Strategy: upgradev1alpha1.StrategyInPlace, Nodes: []string{node.Name},
+			Nodes: []string{node.Name},
 		},
 		// As the version that wrote the phase left it, with the conditions
 		// a pass sets before it looks at the phase already in place.

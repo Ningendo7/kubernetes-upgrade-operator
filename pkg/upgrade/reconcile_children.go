@@ -20,36 +20,6 @@ import (
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 )
 
-// ResolveStrategy returns the strategy for a discovered group: the
-// provider's default, or the group's override. Control-plane nodes are
-// always upgraded InPlace, since replacing one risks etcd membership and
-// quorum in ways this operator does not manage. Whether the group's
-// provider can carry out the strategy is checked against its adapter
-// before the upgrade starts (see provider.Adapter.SupportsStrategy).
-func ResolveStrategy(
-	group DiscoveredGroup,
-	override *upgradev1alpha1.NodeGroupOverride,
-) upgradev1alpha1.NodeGroupStrategy {
-	if group.Role == upgradev1alpha1.RoleControlPlane {
-		return upgradev1alpha1.StrategyInPlace
-	}
-	if override != nil && override.Strategy != nil {
-		return *override.Strategy
-	}
-	return defaultStrategyForProvider(group.Provider)
-}
-
-func defaultStrategyForProvider(p upgradev1alpha1.ProviderType) upgradev1alpha1.NodeGroupStrategy {
-	switch p {
-	case upgradev1alpha1.ProviderAWSEKSManagedNodeGroup,
-		upgradev1alpha1.ProviderLinodeLKE,
-		upgradev1alpha1.ProviderAWSAutoScalingGroup:
-		return upgradev1alpha1.StrategyReplace
-	default: // Kubeadm, Generic
-		return upgradev1alpha1.StrategyInPlace
-	}
-}
-
 // ExistingChild is the minimal view of an existing NodeGroupUpgrade needed
 // to decide whether it's safe to prune.
 type ExistingChild struct {

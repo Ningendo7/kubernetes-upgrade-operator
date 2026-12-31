@@ -51,11 +51,11 @@ func (r *NodeGroupUpgradeReconciler) updateStatus(ctx context.Context, ng *upgra
 
 // groupStanding says where ng stands, with the reason and message its
 // Ready, Reconciling and Stalled conditions give. A failed group, one no
-// upgrade owns, one whose provider was only guessed or cannot be upgraded,
-// and one halted past its deadline or by a window it cannot use, wait for
-// a person; one paused, by hand or with its upgrade, goes on once it is
-// unpaused. It reads only status, so every write that changes what it
-// says also sets the conditions.
+// upgrade owns, one whose provider cannot be upgraded, and one halted
+// past its deadline or by a window it cannot use, wait for a person; one
+// paused, by hand or with its upgrade, goes on once it is unpaused. It
+// reads only status, so every write that changes what it says also sets
+// the conditions.
 func groupStanding(ng *upgradev1alpha1.NodeGroupUpgrade) (standing, string, string) {
 	switch ng.Status.Phase {
 	case upgradev1alpha1.NGComplete:
@@ -75,9 +75,6 @@ func groupStanding(ng *upgradev1alpha1.NodeGroupUpgrade) (standing, string, stri
 	}
 	if c := meta.FindStatusCondition(ng.Status.Conditions, pausedConditionType); c != nil &&
 		c.Status == metav1.ConditionTrue {
-		if c.Reason == pausedForHeuristic {
-			return standingStalled, c.Reason, c.Message
-		}
 		return standingHeld, pausedConditionType, c.Message
 	}
 	if c, stalled := haltedForAPerson(ng.Status.Conditions); stalled {
