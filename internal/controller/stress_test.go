@@ -65,7 +65,7 @@ import (
 // The stress tests run a whole upgrade against an API server of their own,
 // with the manager wired as cmd/main.go wires it and a fake adapter that
 // plays each node's kubelet. They take minutes, so make test skips them:
-// make test-scale and make test-chaos run one each, as the Weekly workflow
+// make test-scale and make test-chaos run one each, as the Stress workflow
 // does. STRESS_TEST names the one to run; STRESS_TEST_LOG names a file for
 // the manager's log, which is otherwise discarded.
 func stressTest(t *testing.T, name string) {

@@ -71,7 +71,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 
 # The stress tests each run a whole upgrade against an API server of their
 # own (internal/controller/stress_test.go). They take minutes, so make test
-# skips them; the Weekly workflow runs both.
+# skips them; the Stress workflow runs both after each change to the code.
 .PHONY: test-scale
 test-scale: setup-envtest ## Upgrade 1,003 nodes in envtest and check API requests, object sizes and time against budgets
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" STRESS_TEST=scale \
@@ -83,7 +83,7 @@ test-chaos: setup-envtest ## Upgrade in envtest while API requests fail and the 
 		go test -race ./internal/controller/ -run '^TestUpgradeUnderFaults$$' -v -count=1 -timeout 30m
 
 # make test runs each fuzz test on its seed inputs only. This runs every
-# one for FUZZ_TIME on inputs the fuzzer generates as well; the Weekly
+# one for FUZZ_TIME on inputs the fuzzer generates as well; the Stress
 # workflow runs it. An input that fails is written under its package's
 # testdata/fuzz, from where go test runs it again.
 FUZZ_TIME ?= 2m

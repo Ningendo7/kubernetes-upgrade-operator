@@ -1,0 +1,120 @@
+name: Stress
+
+# The stress and fuzz tests, after each change to the code on main. They
+# take 10 to 30 minutes, too long to wait for on every pull request; run
+# one by hand from the Actions tab, or locally with make test-scale,
+# make test-chaos or make test-fuzz.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'Makefile'
+      - 'config/crd/**'
+      - 'pkg/provider/kubeadm/*.sh'
+      - '.github/workflows/stress.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+# A newer push to main replaces a run still going on an older one.
+concurrency:
+  group: stress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # A whole upgrade of the largest group an upgrade starts with, against
+  # budgets for API requests, object sizes and time.
+  stress-scale:
+    permissions:
+      contents: read
+    name: An upgrade at scale stays within its budgets
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Upgrade 1,003 nodes
+        run: STRESS_TEST_LOG="$RUNNER_TEMP/manager.log" make test-scale
+
+      - name: Keep the manager's log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-scale-manager-log
+          path: ${{ runner.temp }}/manager.log
+          retention-days: 14
+
+  # An upgrade that must still finish, with every node at the target and no
+  # group past its batch, while API requests fail and the manager restarts.
+  # The run's seed is in its log: STRESS_SEED=<seed> make test-chaos
+  # replays the same faults.
+  stress-chaos:
+    permissions:
+      contents: read
+    name: An upgrade finishes through API errors and manager restarts
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Upgrade under faults
+        run: STRESS_TEST_LOG="$RUNNER_TEMP/manager.log" make test-chaos
+
+      - name: Keep the manager's log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-chaos-manager-log
+          path: ${{ runner.temp }}/manager.log
+          retention-days: 14
+
+  # Each fuzz test on generated inputs, beyond the seeds make test runs.
+  # An input that fails is kept with the run; copied into the package's
+  # testdata/fuzz, go test runs it again.
+  fuzz:
+    permissions:
+      contents: read
+    name: Fuzz tests find no failing input
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Fuzz
+        run: make test-fuzz FUZZ_TIME=5m
+
+      - name: Keep the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failing-inputs
+          path: "**/testdata/fuzz/"
+          retention-days: 14

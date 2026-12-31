@@ -56,7 +56,7 @@ The chart installs the two CRDs, the manager and its RBAC. It also creates the `
 | Node OS | Linux on amd64 or arm64, with the kubelet run by systemd. A kubelet or kubeadm in a directory that cannot be written, as on hosts whose `/usr` is read-only, is refused before the upgrade starts. Windows nodes, virtual kubelets and EKS Fargate nodes are left out of every upgrade. | Kind's Debian-based nodes |
 | How the kubelet, kubeadm and kubectl were installed | The release binary, or the Debian package from pkgs.k8s.io, each replaced the way it was installed; a held package stays held. A node without kubectl is left without. A package dependency the node lacks comes from the Ubuntu or Debian archive, or from another one set with `OS_PACKAGE_ARCHIVE_BASE_URL` and `OS_PACKAGE_ARCHIVE_KEYRING`. A kubelet installed from an RPM is refused before any node changes, and a kubectl installed from one is left as it is. | Both on Kind. Dependency installs on Ubuntu 24.04 and Debian 12. The RPM refusal on Rocky Linux 9 |
 | Downloads | Each node fetches kubeadm, the kubelet and packages from dl.k8s.io and pkgs.k8s.io, or from mirrors ([SECURITY.md](SECURITY.md)). | The public sources |
-| Size | Groups of up to 1,000 nodes when an upgrade starts, and up to 256 groups ([docs/operating.md](docs/operating.md#scale)). | 1,003 nodes in envtest, weekly |
+| Size | Groups of up to 1,000 nodes when an upgrade starts, and up to 256 groups ([docs/operating.md](docs/operating.md#scale)). | 1,003 nodes in envtest, after each change to the code |
 
 ## Provider support
 
