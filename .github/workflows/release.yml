@@ -48,7 +48,10 @@ jobs:
             exit 1
           fi
 
-      # The e2e upgrades real Kind clusters and takes the longest.
+      # The e2e upgrades real Kind clusters and takes the longest. Dependabot
+      # attaches its update attempts to the newest commit on main as checks
+      # named Dependabot; one that fails to resolve an update says nothing
+      # about this commit.
       - name: Wait for every other check on this commit to pass
         uses: lewagon/wait-on-check-action@369769072fe522a3a8a85c03c96af1e5242a1994 # v1.9.1
         with:
@@ -56,6 +59,7 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
           wait-interval: 30
           allowed-conclusions: success
+          ignore-checks: Dependabot
           running-workflow-name: Check the tag, then wait for CI on this commit
 
   build-and-push-manager:

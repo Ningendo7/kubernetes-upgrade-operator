@@ -18,7 +18,7 @@ The chart in `charts/chart` is generated from `config/` by `make helm-generate`,
 
 ## Releasing
 
-Pushing a `vX.Y.Z` tag on `main` runs `.github/workflows/release.yml`. It waits for every other check on that commit to pass. It then builds both images for amd64 and arm64, signs and scans them, and publishes the chart as an OCI artifact. `smoke-release.yml` installs the published chart anonymously and upgrades a Kind cluster with it. Only after that does the workflow move `:latest` and create the GitHub Release.
+Pushing a `vX.Y.Z` tag on `main` runs `.github/workflows/release.yml`. It waits for every other check on that commit to pass, the Stress workflow's included and Dependabot's update attempts left out. It then builds both images for amd64 and arm64, signs and scans them, and publishes the chart as an OCI artifact. `smoke-release.yml` installs the published chart anonymously and upgrades a Kind cluster with it. Only after that does the workflow move `:latest` and create the GitHub Release.
 
 GHCR makes a new package private. After a fork's first release push, make `kubernetes-upgrade-operator`, `kubernetes-upgrade-operator-executor` and `charts/kubernetes-upgrade-operator` public in the packages' settings, then re-run the failed jobs.
 
