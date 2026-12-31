@@ -23,6 +23,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/provider/kubeadm"
 )
 
 // CacheOptions keeps the manager's cache small enough that its memory does
@@ -39,13 +41,17 @@ import (
 // all, is most of a Node's size, and a cache holds every Node in the
 // cluster. Writes are unaffected: Node writes are patches, computed
 // between two cached copies and sending only what changed, and none
-// writes a Node's status.
+// writes a Node's status. A cached executor Job keeps of its pod template
+// only its node and its containers' names (see kubeadm.SlimJob).
 func CacheOptions(executorNamespace string) cache.Options {
 	return cache.Options{
 		DefaultTransform: cache.TransformStripManagedFields(),
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.Node{}: {Transform: slimNode},
-			&batchv1.Job{}: {Namespaces: map[string]cache.Config{executorNamespace: {}}},
+			&batchv1.Job{}: {
+				Namespaces: map[string]cache.Config{executorNamespace: {}},
+				Transform:  kubeadm.SlimJob,
+			},
 		},
 	}
 }

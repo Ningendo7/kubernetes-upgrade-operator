@@ -231,15 +231,24 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 	isControlPlane := uc.Group.Spec.Role == upgradev1alpha1.RoleControlPlane
 	clusterConfig, configRead := "", false
 
+	// One read of the cache per pass, not a request per node: at the
+	// client's default 20 requests a second, a 1,000-node group would
+	// spend 50 seconds of each pass on them and hold up every other
+	// request the manager makes. A cached copy may lag a moment behind,
+	// which each case below allows for: a Job created last pass and not
+	// seen yet is created again and refused as already there, one deleted
+	// last pass and still seen is deleted again and found gone, and one
+	// that has finished counts as running for one more pass.
+	jobs, err := jobsByName(ctx, uc.Client)
+	if err != nil {
+		return false, "", fmt.Errorf("listing preflight jobs: %w", err)
+	}
 	pending := 0
-	var finished []batchv1.Job
+	var finished []*batchv1.Job
 	for i := range nodes {
 		node := &nodes[i]
-		var job batchv1.Job
-		key := client.ObjectKey{Namespace: ExecutorNamespace, Name: preflightJobName(node.Name, uc.TargetVersion)}
-		getErr := uc.Reader().Get(ctx, key, &job)
-		switch {
-		case apierrors.IsNotFound(getErr):
+		job, found := jobs[preflightJobName(node.Name, uc.TargetVersion)]
+		if !found {
 			sums, sumErr := pinnedSumsFor(uc.TargetVersion, *node)
 			if sumErr != nil {
 				// The upgrade itself would refuse this node for the same
@@ -276,10 +285,8 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 			}
 			pending++
 			continue
-		case getErr != nil:
-			return false, "", fmt.Errorf("getting preflight job for node %q: %w", node.Name, getErr)
 		}
-		if err := checkJobNode(&job, node.Name); err != nil {
+		if err := checkJobNode(job, node.Name); err != nil {
 			return true, err.Error(), nil //nolint:nilerr // a refusal is the verdict, not a retryable error
 		}
 
@@ -287,15 +294,13 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 		// made for another group can be deleted even while it runs, and this
 		// group's created next pass.
 		if owner != "" && job.Labels[groupUIDLabel] != owner {
-			uid := job.UID
-			if delErr := uc.Client.Delete(ctx, &job, client.Preconditions{UID: &uid},
-				client.PropagationPolicy(metav1.DeletePropagationBackground)); delErr != nil && !apierrors.IsNotFound(delErr) {
-				return false, "", fmt.Errorf("deleting preflight job %s left by another upgrade: %w", job.Name, delErr)
+			if err := deleteForeignPreflightJob(ctx, uc, job); err != nil {
+				return false, "", err
 			}
 			pending++
 			continue
 		}
-		if jobConditionState(&job) == jobRunning {
+		if jobConditionState(job) == jobRunning {
 			pending++
 			continue
 		}
@@ -306,12 +311,11 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 	}
 
 	var failures []string
-	for i := range finished {
-		job := &finished[i]
+	for _, job := range finished {
 		if jobConditionState(job) == jobComplete {
 			continue
 		}
-		keepFailedJob(ctx, uc, job)
+		keepFailedJob(ctx, uc, job.DeepCopy())
 		detail := jobFailureDetail(ctx, uc.Client, job)
 		if detail == "" {
 			detail = fmt.Sprintf("preflight job %s failed", job.Name)
@@ -319,6 +323,36 @@ func (a *Adapter) Preflight(ctx context.Context, uc provider.UpgradeContext) (bo
 		failures = append(failures, fmt.Sprintf("node %s: %s", jobNode(job), detail))
 	}
 	return true, strings.Join(failures, "; "), nil
+}
+
+// deleteForeignPreflightJob deletes job, a preflight Job another group
+// made, if the Job of its name is still that one. One created since, as
+// the cache's copy may be a moment old, is left for the next pass to look
+// at.
+func deleteForeignPreflightJob(ctx context.Context, uc provider.UpgradeContext, job *batchv1.Job) error {
+	uid := job.UID
+	err := uc.Client.Delete(ctx, job.DeepCopy(), client.Preconditions{UID: &uid},
+		client.PropagationPolicy(metav1.DeletePropagationBackground))
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return fmt.Errorf("deleting preflight job %s left by another upgrade: %w", job.Name, err)
+	}
+	return nil
+}
+
+// jobsByName returns the executor Jobs, by name, as the cache holds them
+// (see SlimJob). They are the cache's own objects rather than copies, so
+// that a pass over a 1,000-node group copies none of them: they are only
+// read, and copied before anything that writes to one.
+func jobsByName(ctx context.Context, c client.Reader) (map[string]*batchv1.Job, error) {
+	var jobs batchv1.JobList
+	if err := c.List(ctx, &jobs, client.InNamespace(ExecutorNamespace), client.UnsafeDisableDeepCopy); err != nil {
+		return nil, err
+	}
+	byName := make(map[string]*batchv1.Job, len(jobs.Items))
+	for i := range jobs.Items {
+		byName[jobs.Items[i].Name] = &jobs.Items[i]
+	}
+	return byName, nil
 }
 
 // kubeadm keeps the cluster's ClusterConfiguration in this ConfigMap, and

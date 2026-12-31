@@ -1416,7 +1416,8 @@ func TestDrainStuck_ShownOnTheUpgrade(t *testing.T) {
 // DaemonSets and Deployments are never cached (see ClientOptions), so the
 // operator's memory does not grow with the number of pods or nodes in the
 // cluster, and it needs only get access to the one Deployment it reads.
-// Only Jobs in the executor namespace are cached.
+// Only Jobs in the executor namespace are cached, without most of their
+// pod template.
 func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
 	live := map[string]bool{}
 	for _, obj := range ClientOptions().Cache.DisableFor {
@@ -1435,6 +1436,25 @@ func TestClientOptions_LargeOrChurningTypesAreReadLive(t *testing.T) {
 		if _, ok := obj.(*batchv1.Job); ok {
 			if _, scoped := by.Namespaces["executor-ns"]; !scoped || len(by.Namespaces) != 1 {
 				t.Errorf("Jobs cached in %v, want only executor-ns", by.Namespaces)
+			}
+			if by.Transform == nil {
+				t.Fatalf("Jobs cached whole, want their pod template dropped")
+			}
+			job := &batchv1.Job{Name: "j"}
+			job.Spec.Template.Spec = corev1.PodSpec{NodeName: "n", Containers: []corev1.Container{{
+				Name: "c", Env: []corev1.EnvVar{{Name: "KUBEADM_SHA256", Value: "abc"}},
+			}}}
+			out, err := by.Transform(job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			slimJob, ok := out.(*batchv1.Job)
+			if !ok {
+				t.Fatalf("transform returned %T", out)
+			}
+			if pod := slimJob.Spec.Template.Spec; pod.NodeName != "n" || len(pod.Containers) != 1 ||
+				pod.Containers[0].Env != nil {
+				t.Errorf("cached Job's pod %+v, want only its node and container names", pod)
 			}
 		}
 		if _, ok := obj.(*corev1.Node); ok {

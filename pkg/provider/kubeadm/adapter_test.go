@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -538,6 +539,79 @@ func TestExecutorJobNames_StayTheSameAcrossReleases(t *testing.T) {
 		if got != want {
 			t.Errorf("job name %s, want %s", got, want)
 		}
+	}
+}
+
+// TestSlimJob_KeepsWhatIsReadFromTheCache: every reader of a cached
+// executor Job answers the same on the cache's slim copy as on the whole
+// Job, for each kind of Job, and of the pod template, with its
+// environment, ClusterConfiguration and volumes, the copy keeps nothing
+// else.
+func TestSlimJob_KeepsWhatIsReadFromTheCache(t *testing.T) {
+	etcdPod := testEtcdPod("cp-1", "3.6.5-0")
+	sums, err := pinnedSumsFor(preflightTarget, testNode("cp-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusterConfig := strings.Repeat("apiServer:\n  extraArgs:\n    audit-log-maxage: \"30\"\n", 40)
+	created := time.Now().Add(-time.Minute)
+	for kind, job := range map[string]*batchv1.Job{
+		"upgrade": buildUpgradeJob("cp-1", preflightTarget, "", upgradeSteps{kubelet: true}, sums),
+		"control-plane components": buildUpgradeJob("cp-1", preflightTarget, upgradev1alpha1.StageControlPlaneComponents,
+			upgradeSteps{}, sums),
+		"preflight": buildPreflightJob("cp-1", preflightTarget, "apply", sums, clusterConfig),
+		"etcdctl":   buildEtcdctlHealthCheckJob("cp-1", etcdPod),
+		"snapshot":  buildEtcdSnapshotJob("cp-1", "up-1234abcd-v1.31.14.db", "up-1234abcd-", etcdPod),
+	} {
+		job.UID = "uid-1"
+		job.Labels[groupUIDLabel] = "group-uid"
+		job.Annotations = map[string]string{createdAtAnnotation: created.UTC().Format(time.RFC3339)}
+		job.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "kube-controller-manager"}}
+		completedAt := metav1.Now()
+		job.Status = batchv1.JobStatus{
+			Conditions:     []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}},
+			CompletionTime: &completedAt,
+		}
+		out, err := SlimJob(job.DeepCopy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		slim, ok := out.(*batchv1.Job)
+		if !ok {
+			t.Fatalf("%s: SlimJob returned %T", kind, out)
+		}
+
+		if jobNode(slim) != jobNode(job) || checkJobNode(slim, "cp-1") != nil {
+			t.Errorf("%s: cached copy runs on %q, want %q", kind, jobNode(slim), jobNode(job))
+		}
+		if readOnlyJob(slim) != readOnlyJob(job) {
+			t.Errorf("%s: cached copy read-only %v, want %v", kind, readOnlyJob(slim), readOnlyJob(job))
+		}
+		cutoff := created.Add(time.Hour)
+		if jobConditionState(slim) != jobConditionState(job) || createdBefore(slim, cutoff) != createdBefore(job, cutoff) {
+			t.Errorf("%s: cached copy's state or age differs from the Job's", kind)
+		}
+		if !reflect.DeepEqual(slim.Status, job.Status) || !reflect.DeepEqual(slim.Labels, job.Labels) ||
+			!reflect.DeepEqual(slim.Annotations, job.Annotations) || slim.UID != job.UID ||
+			!reflect.DeepEqual(slim.Spec.TTLSecondsAfterFinished, job.Spec.TTLSecondsAfterFinished) {
+			t.Errorf("%s: cached copy lost its status, labels, annotations, UID or TTL: %+v", kind, slim)
+		}
+		if slim.ManagedFields != nil {
+			t.Errorf("%s: cached copy keeps managed fields", kind)
+		}
+		var names []corev1.Container
+		for _, c := range job.Spec.Template.Spec.Containers {
+			names = append(names, corev1.Container{Name: c.Name})
+		}
+		want := corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: "cp-1", Containers: names}}
+		if !reflect.DeepEqual(slim.Spec.Template, want) {
+			t.Errorf("%s: cached pod template %+v, want only its node and container names", kind, slim.Spec.Template)
+		}
+	}
+
+	node := &corev1.Node{Name: "n"}
+	if out, err := SlimJob(node); err != nil || out != node {
+		t.Errorf("SlimJob(Node) = %v, %v; want it passed through", out, err)
 	}
 }
 
@@ -1679,6 +1753,107 @@ func TestAdapter_Preflight_ReplacesAnotherUpgradesJob(t *testing.T) {
 	job, ok := getPreflightJob(t, c, "w-1", target)
 	if !ok || job.Labels[groupUIDLabel] != "group-uid" {
 		t.Fatalf("expected a fresh job for this group, got %v (exists %v)", job.Labels, ok)
+	}
+}
+
+// TestAdapter_Preflight_ReadsItsJobsFromTheCacheOncePerPass: a pass costs
+// one List of the cached executor Jobs, not a request per node. The List
+// asks the cache not to copy its objects, so none is handed to a write,
+// which would change the cache's own copy in place. A delete refused
+// because the name holds a Job other than the one seen waits a pass.
+func TestAdapter_Preflight_ReadsItsJobsFromTheCacheOncePerPass(t *testing.T) {
+	const target = preflightTarget
+	old := buildPreflightJob("w-3", target, "node", pinnedChecksums{}, "")
+	old.Labels[groupUIDLabel] = "old-group"
+	store := fake.NewClientBuilder().WithScheme(adapterTestScheme()).WithObjects(
+		nodeAt("w-1", "v1.30.14"), nodeAt("w-2", "v1.30.14"), nodeAt("w-3", "v1.30.14"), old, kubeadmConfig(),
+	).Build()
+
+	// Like the cache's, each listed Job shares its maps and slices with an
+	// object the List keeps.
+	var cached []*batchv1.Job
+	sharedWith := func(obj client.Object) string {
+		labels := obj.GetLabels()
+		for _, job := range cached {
+			if labels != nil && reflect.ValueOf(labels).UnsafePointer() == reflect.ValueOf(job.Labels).UnsafePointer() {
+				return job.Name
+			}
+		}
+		return ""
+	}
+	lists, gets, conflicts := 0, 0, 1
+	c := interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, w client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			jobs, ok := list.(*batchv1.JobList)
+			if !ok {
+				return w.List(ctx, list, opts...)
+			}
+			lists++
+			if o := (&client.ListOptions{}).ApplyOptions(opts); o.UnsafeDisableDeepCopy == nil || !*o.UnsafeDisableDeepCopy {
+				t.Errorf("Jobs listed with the cache copying each one")
+			}
+			if err := w.List(ctx, jobs, opts...); err != nil {
+				return err
+			}
+			for i := range jobs.Items {
+				kept := jobs.Items[i].DeepCopy()
+				cached = append(cached, kept)
+				jobs.Items[i] = *kept
+			}
+			return nil
+		},
+		Get: func(ctx context.Context, w client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption) error {
+			if _, ok := obj.(*batchv1.Job); ok {
+				gets++
+			}
+			return w.Get(ctx, key, obj, opts...)
+		},
+		Patch: func(ctx context.Context, w client.WithWatch, obj client.Object, patch client.Patch,
+			opts ...client.PatchOption) error {
+			if name := sharedWith(obj); name != "" {
+				t.Errorf("Patch was handed the cache's own copy of %s", name)
+			}
+			return w.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if name := sharedWith(obj); name != "" {
+				t.Errorf("Delete was handed the cache's own copy of %s", name)
+			}
+			if conflicts > 0 {
+				conflicts--
+				return apierrors.NewConflict(batchv1.Resource("jobs"), obj.GetName(),
+					errors.New("Precondition failed: UID in precondition: a, UID in object meta: b"))
+			}
+			return w.Delete(ctx, obj, opts...)
+		},
+	})
+	uc := provider.UpgradeContext{
+		Client: c, Group: preflightGroup(upgradev1alpha1.RoleWorker, "w-1", "w-2", "w-3"), TargetVersion: target,
+	}
+	a := &Adapter{}
+
+	for pass, what := range []string{"refused delete of w-3's", "delete of w-3's", "creation of w-3's"} {
+		if done, failure, err := a.Preflight(context.Background(), uc); err != nil || done || failure != "" {
+			t.Fatalf("pass %d (%s job) = (%v, %q, %v), want still running", pass+1, what, done, failure, err)
+		}
+	}
+	if job, ok := getPreflightJob(t, store, "w-3", target); !ok || job.Labels[groupUIDLabel] != "group-uid" {
+		t.Fatalf("w-3's job %v (exists %v), want this group's", job.Labels, ok)
+	}
+	finishPreflightJob(t, store, "w-1", batchv1.JobComplete, "")
+	finishPreflightJob(t, store, "w-2", batchv1.JobFailed, "")
+	finishPreflightJob(t, store, "w-3", batchv1.JobComplete, "")
+
+	done, failure, err := a.Preflight(context.Background(), uc)
+	if err != nil || !done || !strings.Contains(failure, "node w-2") || strings.Contains(failure, "w-1") {
+		t.Fatalf("verdict = (%v, %q, %v), want w-2 refused", done, failure, err)
+	}
+	if failed, _ := getPreflightJob(t, store, "w-2", target); failed.Spec.TTLSecondsAfterFinished != nil {
+		t.Errorf("failed preflight job keeps its TTL, want it kept for its log")
+	}
+	if lists != 4 || gets != 0 {
+		t.Errorf("4 passes made %d Job Lists and %d Job Gets, want one List each and no Get", lists, gets)
 	}
 }
 

@@ -664,6 +664,30 @@ func jobNode(job *batchv1.Job) string {
 	return job.Spec.Template.Spec.NodeName
 }
 
+// SlimJob is the cache transform for executor Jobs. Of a Job's pod
+// template, a cached copy keeps only the node it runs on and its
+// containers' names, which are all that is read from a cached Job (see
+// jobNode and readOnlyJob). The rest of the template, the environment with
+// the pinned checksums, a control-plane node's ClusterConfiguration and
+// the volumes, is most of a Job's size, and a 1,000-node preflight has a
+// Job per node. Managed fields go too. Writes are unaffected: a Job is
+// created whole, deleted, or patched with a merge patch between two copies
+// of it, which sends only what changed.
+func SlimJob(obj any) (any, error) {
+	job, ok := obj.(*batchv1.Job)
+	if !ok {
+		return obj, nil
+	}
+	job.ManagedFields = nil
+	pod := job.Spec.Template.Spec
+	containers := make([]corev1.Container, len(pod.Containers))
+	for i, c := range pod.Containers {
+		containers[i] = corev1.Container{Name: c.Name}
+	}
+	job.Spec.Template = corev1.PodTemplateSpec{Spec: corev1.PodSpec{NodeName: pod.NodeName, Containers: containers}}
+	return job, nil
+}
+
 // sanitizeLabelValue fits v into a label value, which may be at most 63
 // characters and must end in a letter or digit. A longer value keeps its
 // start and ends in a hash of the whole, so two values that share a long
