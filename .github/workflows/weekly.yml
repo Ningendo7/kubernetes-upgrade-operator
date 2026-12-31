@@ -173,3 +173,34 @@ jobs:
           name: stress-chaos-manager-log
           path: ${{ runner.temp }}/manager.log
           retention-days: 14
+
+  # Each fuzz test on generated inputs, beyond the seeds make test runs.
+  # An input that fails is kept with the run; copied into the package's
+  # testdata/fuzz, go test runs it again.
+  fuzz:
+    permissions:
+      contents: read
+    name: Fuzz tests find no failing input
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Fuzz
+        run: make test-fuzz FUZZ_TIME=5m
+
+      - name: Keep the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-failing-inputs
+          path: "**/testdata/fuzz/"
+          retention-days: 14

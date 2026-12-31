@@ -494,6 +494,79 @@ func TestEtcdSnapshotRoomScript(t *testing.T) {
 	})
 }
 
+// FuzzEtcdSnapshotRoomScript: the room check's shell arithmetic agrees with
+// its rule for any sizes a filesystem and etcd can report. Writing the
+// snapshot (the database file's size, rounded up to a KiB) and kubeadm's
+// copy (all of etcd's data) must leave free on each filesystem the larger
+// of MIN_FREE_PERCENT of it and MIN_FREE_KIB, both copies counted against
+// one filesystem when they share it. df, du and ls -ln are stood in for, to
+// report the sizes; sizes stay below an exbibyte, which no disk reaches.
+func FuzzEtcdSnapshotRoomScript(f *testing.F) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		f.Skip("sh not available")
+	}
+	bin := f.TempDir()
+	for name, script := range map[string]string{
+		"df": "#!/bin/sh\necho 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n" +
+			"if [ \"$3\" = \"$KUBEADM_DIR\" ] && [ \"$SAME_FS\" != 1 ]; then\n" +
+			"  echo \"/dev/b $TOTAL_B_KIB 0 $AVAIL_B_KIB 0% /b\"\nelse\n" +
+			"  echo \"/dev/a $TOTAL_A_KIB 0 $AVAIL_A_KIB 0% /a\"\nfi\n",
+		"du": "#!/bin/sh\necho \"$DATA_KIB $3\"\n",
+		"ls": "#!/bin/sh\nif [ \"$1\" = -ln ]; then echo \"-rw------- 1 0 0 $DB_BYTES Dec 30 10:00 $3\"; " +
+			"else exec /bin/ls \"$@\"; fi\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+			f.Fatal(err)
+		}
+	}
+	const gib = 1 << 20 // KiB
+	f.Add(uint64(100*gib), uint64(30*gib), uint64(50*gib), uint64(50*gib), uint64(2<<30), uint64(2*gib), uint8(20),
+		uint64(2*gib), true)
+	f.Add(uint64(100*gib), uint64(21*gib), uint64(100*gib), uint64(80*gib), uint64(1<<30), uint64(gib), uint8(20),
+		uint64(2*gib), false)
+	// Exactly the room needed: 10 GiB and a KiB for the copies, and 20 GiB to keep.
+	f.Add(uint64(100*gib), uint64(30*gib+1), uint64(0), uint64(0), uint64(1023), uint64(10*gib), uint8(20),
+		uint64(0), true)
+	f.Add(uint64(10), uint64(10), uint64(10), uint64(10), uint64(0), uint64(0), uint8(0), uint64(0), true)
+	const huge = 1<<50 - 1
+	f.Add(uint64(huge), uint64(huge), uint64(huge), uint64(huge), uint64(huge*1024), uint64(huge), uint8(100),
+		uint64(huge), false)
+	f.Fuzz(func(t *testing.T, totalA, availA, totalB, availB, dbBytes, dataKiB uint64, percent uint8,
+		minFreeKiB uint64, sameFS bool) {
+		const maxKiB = 1 << 50 // an exbibyte
+		totalA, totalB = totalA%maxKiB, totalB%maxKiB
+		availA, availB = availA%(totalA+1), availB%(totalB+1)
+		dbBytes, dataKiB, minFreeKiB = dbBytes%(maxKiB*1024), dataKiB%maxKiB, minFreeKiB%maxKiB
+		pct := uint64(percent % 101)
+
+		snapshotKiB := dbBytes/1024 + 1
+		fits := func(total, avail, need uint64) bool {
+			return avail >= need+max(total*pct/100, minFreeKiB)
+		}
+		want := fits(totalA, availA, snapshotKiB+dataKiB)
+		if !sameFS {
+			want = fits(totalA, availA, snapshotKiB) && fits(totalB, availB, dataKiB)
+		}
+
+		same := "0"
+		if sameFS {
+			same = "1"
+		}
+		kubeadmDir := t.TempDir()
+		out, err := runRoomScript(t, sh, t.TempDir(), t.TempDir(), kubeadmDir,
+			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "SAME_FS="+same,
+			fmt.Sprintf("TOTAL_A_KIB=%d", totalA), fmt.Sprintf("AVAIL_A_KIB=%d", availA),
+			fmt.Sprintf("TOTAL_B_KIB=%d", totalB), fmt.Sprintf("AVAIL_B_KIB=%d", availB),
+			fmt.Sprintf("DB_BYTES=%d", dbBytes), fmt.Sprintf("DATA_KIB=%d", dataKiB),
+			fmt.Sprintf("MIN_FREE_PERCENT=%d", pct), fmt.Sprintf("MIN_FREE_KIB=%d", minFreeKiB))
+		refused := strings.Contains(out, "Not enough disk space")
+		if want == (err != nil) || want == refused {
+			t.Fatalf("room %v, want %v (refused %v)\n%s", err == nil, want, refused, out)
+		}
+	})
+}
+
 // runRoomScript runs the room check with sh against a snapshot directory,
 // an etcd data directory and a directory standing for /etc/kubernetes.
 func runRoomScript(t *testing.T, sh, dir, data, kubeadmDir string, env ...string) (string, error) {

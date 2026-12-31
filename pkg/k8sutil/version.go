@@ -18,6 +18,7 @@ package k8sutil
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
@@ -55,7 +56,8 @@ func CompareVersions(a, b string) (int, error) {
 // MinorDiff returns target's minor version number minus current's,
 // assuming both share the same major version. A non-zero error is
 // returned if the major versions differ, since that's not a supported
-// Kubernetes upgrade path.
+// Kubernetes upgrade path, and if the two minors are further apart than
+// an int holds: a minor version may have any number of digits.
 func MinorDiff(current, target string) (int, error) {
 	cv, err := ParseVersion(current)
 	if err != nil {
@@ -68,7 +70,17 @@ func MinorDiff(current, target string) (int, error) {
 	if cv.Major() != tv.Major() {
 		return 0, fmt.Errorf("major version change %d -> %d is not supported", cv.Major(), tv.Major())
 	}
-	return int(tv.Minor()) - int(cv.Minor()), nil
+	from, to := cv.Minor(), tv.Minor()
+	if to >= from {
+		if to-from > math.MaxInt {
+			return 0, fmt.Errorf("minor versions %d and %d are too far apart", from, to)
+		}
+		return int(to - from), nil
+	}
+	if from-to > math.MaxInt {
+		return 0, fmt.Errorf("minor versions %d and %d are too far apart", from, to)
+	}
+	return -int(from - to), nil
 }
 
 // IsSingleMinorHop reports whether target is exactly one minor version

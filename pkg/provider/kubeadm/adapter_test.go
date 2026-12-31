@@ -29,6 +29,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
@@ -1236,6 +1237,11 @@ func TestExplainingLine(t *testing.T) {
 		},
 		{in: "", want: ""},
 		{in: strings.Repeat("x", 400), want: strings.Repeat("x", 300) + "..."},
+		{in: strings.Repeat("x", 299) + "é", want: strings.Repeat("x", 299) + "..."},
+		{
+			in:   "fetching kubelet\n  0 81.6M    0     0\r 52 81.6M   52 42.4M\r100 81.6M  100 81.6M\n",
+			want: "100 81.6M  100 81.6M",
+		},
 	}
 	for _, tc := range cases {
 		in, want := tc.in, tc.want
@@ -1243,6 +1249,39 @@ func TestExplainingLine(t *testing.T) {
 			t.Errorf("explainingLine(%.40q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// FuzzExplainingLine: whatever a Job printed, the group's status gets one
+// line of at most 300 bytes and an ellipsis, as valid UTF-8 as the output
+// was, and kubeadm's [ERROR ...] lines whenever it printed any.
+func FuzzExplainingLine(f *testing.F) {
+	for _, seed := range []string{
+		"", "fetching kubeadm\nno pinned checksum\n", "[ERROR Swap]: on\n[ERROR Port-6443]: in use\n",
+		"a\n[upgrade/node] FATAL: boom\nTo see the stack trace of this error execute with --v=5 or higher",
+		"https://127.0.0.1:2379 is unhealthy: failed to commit proposal\nError: unhealthy cluster\n",
+		strings.Repeat("x", 299) + "é", strings.Repeat("[ERROR Swap]: é\n", 30), "\r\n\r\n", "0\r0",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, output string) {
+		got := explainingLine(output)
+		if len(got) > 300+len("...") {
+			t.Fatalf("explainingLine gave %d bytes, want at most 303", len(got))
+		}
+		if strings.ContainsAny(got, "\n\r") {
+			t.Fatalf("explainingLine gave more than one line: %q", got)
+		}
+		if utf8.ValidString(output) && !utf8.ValidString(got) {
+			t.Fatalf("explainingLine(%q) = %q, not valid UTF-8", output, got)
+		}
+		hasError := false
+		for line := range strings.SplitSeq(output, "\n") {
+			hasError = hasError || strings.HasPrefix(strings.TrimSpace(line), "[ERROR")
+		}
+		if hasError && !strings.HasPrefix(got, "[ERROR") {
+			t.Fatalf("explainingLine(%q) = %q, want kubeadm's [ERROR] lines", output, got)
+		}
+	})
 }
 
 func TestAdapter_StagesControlPlane(t *testing.T) {

@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -599,12 +600,20 @@ func mebibytes(b int64) string {
 
 // truncate shortens output quoted in a reason to its first 200 bytes.
 func truncate(s string) string {
-	const n = 200
-	s = strings.TrimSpace(s)
-	if len(s) > n {
-		return s[:n] + "..."
+	return shorten(strings.TrimSpace(s), 200)
+}
+
+// shorten cuts s to its first n bytes and an ellipsis when it is longer,
+// at the start of a character, so that a status message made of it stays
+// valid UTF-8.
+func shorten(s string, n int) string {
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "..."
 }
 
 // JobOutputVia reads a finished Job's container log through the API

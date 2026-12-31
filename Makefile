@@ -82,6 +82,20 @@ test-chaos: setup-envtest ## Upgrade in envtest while API requests fail and the 
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" STRESS_TEST=chaos \
 		go test -race ./internal/controller/ -run '^TestUpgradeUnderFaults$$' -v -count=1 -timeout 30m
 
+# make test runs each fuzz test on its seed inputs only. This runs every
+# one for FUZZ_TIME on inputs the fuzzer generates as well; the Weekly
+# workflow runs it. An input that fails is written under its package's
+# testdata/fuzz, from where go test runs it again.
+FUZZ_TIME ?= 2m
+.PHONY: test-fuzz
+test-fuzz: ## Run every fuzz test for FUZZ_TIME on generated inputs
+	@for pkg in $$(go list ./...); do \
+		for fuzz in $$(go test -list '^Fuzz' "$$pkg" | grep '^Fuzz'); do \
+			echo "Fuzzing $$fuzz in $$pkg for $(FUZZ_TIME)"; \
+			go test "$$pkg" -run '^$$' -fuzz "^$$fuzz\$$" -fuzztime $(FUZZ_TIME) || exit 1; \
+		done; \
+	done
+
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:

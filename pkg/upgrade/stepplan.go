@@ -87,20 +87,16 @@ func ComputeStepPlan(current, target string) ([]upgradev1alpha1.UpgradeStep, err
 	if err != nil {
 		return nil, err
 	}
-	major := int64(cv.Major())
-	minor := int64(cv.Minor())
-	patch := int64(cv.Patch())
-
 	steps := make([]upgradev1alpha1.UpgradeStep, 0, diff)
-	from := fmt.Sprintf("v%d.%d.%d", major, minor, patch)
-	for i := int64(1); i <= int64(diff); i++ {
+	from := "v" + cv.String()
+	for i := 1; i <= diff; i++ {
 		var to string
-		if i == int64(diff) {
+		if i == diff {
 			// Final hop lands exactly on the requested target, preserving
 			// the patch the caller asked for.
 			to = target
 		} else {
-			to = waypoint(uint64(major), uint64(minor+i))
+			to = waypoint(cv.Major(), cv.Minor()+uint64(i))
 		}
 		steps = append(steps, upgradev1alpha1.UpgradeStep{
 			FromVersion: from,

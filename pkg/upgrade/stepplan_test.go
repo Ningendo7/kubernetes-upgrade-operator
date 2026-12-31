@@ -18,10 +18,12 @@ package upgrade
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	upgradev1alpha1 "github.com/Ningendo7/kubernetes-upgrade-operator/api/v1alpha1"
 	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/checksums"
+	"github.com/Ningendo7/kubernetes-upgrade-operator/pkg/k8sutil"
 )
 
 func TestComputeStepPlan(t *testing.T) {
@@ -243,4 +245,73 @@ func TestComputeStepPlan_RejectsImplausibleHopCount(t *testing.T) {
 	if _, err := ComputeStepPlan("v1.30.14", "v1.36.0"); err == nil {
 		t.Fatal("6 hops should be rejected")
 	}
+}
+
+// FuzzComputeStepPlan: for any pair of versions the plan is refused or is
+// a chain of upgrades from current to exactly the target, each crossing at
+// most one minor version, and never more than MaxMinorHops of them.
+func FuzzComputeStepPlan(f *testing.F) {
+	for _, seed := range [][2]string{
+		{"v1.30.14", "v1.31.14"}, {"v1.30.14", "1.35.0"}, {"v1.31.2", "v1.31.2"}, {"v1.31.2", "v1.30.0"},
+		{"v1.31.0-rc.1", "v1.31.0"}, {"v1.0.0", "v1.9223372036854775808.0"}, {"v1.30.0", "v2.0.0"},
+		{"v1.30.0", " v1.33.1 "}, {"", "v1.30.0"}, {"v1.31.0-rc.1", "v1.33.0"},
+		{"v1.18446744073709551613.0", "v1.18446744073709551615.0"},
+	} {
+		f.Add(seed[0], seed[1])
+	}
+	f.Fuzz(func(t *testing.T, current, target string) {
+		steps, err := ComputeStepPlan(current, target)
+		if err != nil {
+			return
+		}
+		if len(steps) == 0 {
+			if cmp, _ := k8sutil.CompareVersions(current, target); cmp != 0 {
+				t.Fatalf("no steps from %q to %q, which differ", current, target)
+			}
+			return
+		}
+		if len(steps) > MaxMinorHops {
+			t.Fatalf("%d steps from %q to %q, want at most %d", len(steps), current, target, MaxMinorHops)
+		}
+		if cmp, err := k8sutil.CompareVersions(steps[0].FromVersion, current); err != nil || cmp != 0 {
+			t.Fatalf("plan from %q starts at %q", current, steps[0].FromVersion)
+		}
+		if last := steps[len(steps)-1].ToVersion; last != "v"+strings.TrimPrefix(strings.TrimSpace(target), "v") {
+			t.Fatalf("plan to %q ends at %q", target, last)
+		}
+		for i, s := range steps {
+			if i > 0 && s.FromVersion != steps[i-1].ToVersion {
+				t.Fatalf("step %d starts at %q, after a step to %q", i, s.FromVersion, steps[i-1].ToVersion)
+			}
+			if cmp, err := k8sutil.CompareVersions(s.FromVersion, s.ToVersion); err != nil || cmp >= 0 {
+				t.Fatalf("step %d from %q to %q is not an upgrade (%v)", i, s.FromVersion, s.ToVersion, err)
+			}
+			if diff, err := k8sutil.MinorDiff(s.FromVersion, s.ToVersion); err != nil || diff < 0 || diff > 1 {
+				t.Fatalf("step %d from %q to %q crosses %d minors (%v)", i, s.FromVersion, s.ToVersion, diff, err)
+			}
+		}
+	})
+}
+
+// FuzzNextGroupTarget: a group is never sent to an older version, nor more
+// than one minor version past its own.
+func FuzzNextGroupTarget(f *testing.F) {
+	for _, seed := range [][2]string{
+		{"v1.30.14", "v1.31.14"}, {"v1.29.1", "v1.31.14"}, {"v1.32.0", "v1.31.14"}, {"v1.31.14", "v1.31.14"},
+		{"v1.0.0", "v1.18446744073709551615.0"}, {"v1.30.0", "v2.0.0"},
+	} {
+		f.Add(seed[0], seed[1])
+	}
+	f.Fuzz(func(t *testing.T, groupCurrent, hopTarget string) {
+		next, err := NextGroupTarget(groupCurrent, hopTarget)
+		if err != nil {
+			return
+		}
+		if cmp, err := k8sutil.CompareVersions(groupCurrent, next); err != nil || cmp > 0 {
+			t.Fatalf("group at %q sent to %q (%v)", groupCurrent, next, err)
+		}
+		if diff, err := k8sutil.MinorDiff(groupCurrent, next); err != nil || diff > 1 {
+			t.Fatalf("group at %q sent %d minors on, to %q (%v)", groupCurrent, diff, next, err)
+		}
+	})
 }

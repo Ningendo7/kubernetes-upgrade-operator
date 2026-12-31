@@ -1030,11 +1030,13 @@ func keepFailedJob(ctx context.Context, uc provider.UpgradeContext, job *batchv1
 // member; otherwise the last line, which is where
 // the executor script and most tools report why they stopped. kubeadm
 // follows the real error with hints about ignoring preflight errors or
-// getting a stack trace, so the last line alone would hide it.
+// getting a stack trace, so the last line alone would hide it. A carriage
+// return ends a line too: a progress meter, such as curl's, redraws its
+// line with one, and in a status message it would garble kubectl's output.
 func explainingLine(output string) string {
 	var errs []string
 	fatal, last := "", ""
-	for line := range strings.SplitSeq(output, "\n") {
+	for line := range strings.FieldsFuncSeq(output, func(r rune) bool { return r == '\n' || r == '\r' }) {
 		line = strings.TrimSpace(line)
 		switch {
 		case line == "" || isKubeadmHint(line):
@@ -1055,11 +1057,7 @@ func explainingLine(output string) string {
 	case fatal != "":
 		pick = fatal
 	}
-	const maxLen = 300
-	if len(pick) > maxLen {
-		pick = pick[:maxLen] + "..."
-	}
-	return pick
+	return shorten(pick, 300)
 }
 
 // isKubeadmHint reports whether a line is advice kubeadm prints after an
